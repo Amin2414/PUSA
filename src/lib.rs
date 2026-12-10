@@ -16,6 +16,7 @@ pub mod core;
 pub mod extract;
 pub mod icon;
 pub mod icon_embed;
+pub mod metal;
 pub mod setup;
 pub mod tap;
 pub mod theme;

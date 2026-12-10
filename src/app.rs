@@ -51,6 +51,7 @@ pub struct PusaApp {
     t2_busy: bool,
     // Shared
     theme: ThemeKind,
+    metal_texture: Option<egui::TextureHandle>,
     log_text: String,
     log_sink: Log,
     tx: Sender<Msg>,
@@ -96,6 +97,7 @@ impl PusaApp {
             extra_keys: String::new(),
             t2_busy: false,
             theme,
+            metal_texture: None,
             log_text: String::new(),
             log_sink,
             tx,
@@ -105,6 +107,18 @@ impl PusaApp {
         app.write_log(&format!("Theme: {}.", app.theme.label()));
         app.load_apps();
         app
+    }
+
+    /// Load the brushed-metal plate the first time the Metallic Dark theme is
+    /// used. The texture is kept for the life of the process so switching
+    /// themes back and forth does not regenerate it.
+    fn ensure_metal_texture(&mut self, ctx: &egui::Context) {
+        if self.theme == ThemeKind::Metallic && self.metal_texture.is_none() {
+            let image = crate::metal::brushed_metal(1024);
+            let options =
+                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+            self.metal_texture = Some(ctx.load_texture("pusa-metallic-plate", image, options));
+        }
     }
 
     fn write_log(&mut self, line: &str) {
@@ -546,9 +560,126 @@ impl PusaApp {
     }
 }
 
+/// Source rectangle of the square metal texture that covers `rect` without
+/// stretching it, so the brushed grain keeps its proportions on wide or short
+/// panels.
+fn cover_uv(rect: egui::Rect) -> egui::Rect {
+    let aspect = rect.width() / rect.height().max(1.0);
+    if aspect >= 1.0 {
+        let height = 1.0 / aspect;
+        let top = (1.0 - height) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(1.0, top + height))
+    } else {
+        let width = aspect;
+        let left = (1.0 - width) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(left, 0.0), egui::pos2(left + width, 1.0))
+    }
+}
+
+/// A recessed screw head drawn at panel corners, crisp at any window size.
+fn paint_screw(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
+    use egui::{Color32, Stroke, Vec2};
+
+    painter.circle_filled(center, radius + 1.6, Color32::from_black_alpha(110));
+    painter.circle_filled(center, radius + 0.4, Color32::from_rgb(0x1a, 0x22, 0x26));
+    painter.circle_filled(
+        center + Vec2::new(-0.35, -0.35),
+        radius,
+        Color32::from_rgb(0x6f, 0x80, 0x8a),
+    );
+    painter.circle_filled(center, radius * 0.82, Color32::from_rgb(0x48, 0x57, 0x60));
+    painter.circle_stroke(
+        center,
+        radius * 0.82,
+        Stroke::new(0.7, Color32::from_rgb(0xa6, 0xb9, 0xc4)),
+    );
+    painter.line_segment(
+        [
+            center + Vec2::new(-radius * 0.55, -radius * 0.2),
+            center + Vec2::new(radius * 0.55, radius * 0.2),
+        ],
+        Stroke::new(1.2, Color32::from_black_alpha(210)),
+    );
+    painter.line_segment(
+        [
+            center + Vec2::new(-radius * 0.55, -radius * 0.2 + 1.2),
+            center + Vec2::new(radius * 0.55, radius * 0.2 + 1.2),
+        ],
+        Stroke::new(0.7, Color32::from_white_alpha(70)),
+    );
+}
+
+/// Paint the metallic plate behind the contents of a panel. The texture is
+/// cropped to cover the panel, then a bevelled edge and corner screws are drawn
+/// on top so the plate reads as a piece of machined metal at any window size.
+fn paint_metal_plate(ui: &egui::Ui, texture: Option<egui::TextureId>) {
+    let Some(texture) = texture else {
+        return;
+    };
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    painter.image(texture, rect, cover_uv(rect), egui::Color32::WHITE);
+
+    let light = egui::Color32::from_rgba_unmultiplied(196, 220, 234, 58);
+    let dark = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 165);
+    let faint_light = egui::Color32::from_rgba_unmultiplied(196, 220, 234, 26);
+    let faint_dark = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90);
+
+    // Outer bevel: the top and left catch the light, the bottom and right fall
+    // into shadow. A second pair of lines just inside makes the seam read as a
+    // deep groove instead of a plain border.
+    painter.line_segment(
+        [rect.left_top(), rect.right_top()],
+        egui::Stroke::new(1.2, light),
+    );
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        egui::Stroke::new(1.2, light),
+    );
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        egui::Stroke::new(1.2, dark),
+    );
+    painter.line_segment(
+        [rect.right_top(), rect.right_bottom()],
+        egui::Stroke::new(1.2, dark),
+    );
+
+    let seam = rect.shrink(3.5);
+    painter.line_segment(
+        [seam.left_top(), seam.right_top()],
+        egui::Stroke::new(0.8, faint_dark),
+    );
+    painter.line_segment(
+        [seam.left_top(), seam.left_bottom()],
+        egui::Stroke::new(0.8, faint_dark),
+    );
+    painter.line_segment(
+        [seam.left_bottom(), seam.right_bottom()],
+        egui::Stroke::new(0.8, faint_light),
+    );
+    painter.line_segment(
+        [seam.right_top(), seam.right_bottom()],
+        egui::Stroke::new(0.8, faint_light),
+    );
+
+    let inset = 13.0;
+    let radius = 4.4;
+    for center in [
+        egui::pos2(rect.left() + inset, rect.top() + inset),
+        egui::pos2(rect.right() - inset, rect.top() + inset),
+        egui::pos2(rect.left() + inset, rect.bottom() - inset),
+        egui::pos2(rect.right() - inset, rect.bottom() - inset),
+    ] {
+        paint_screw(painter, center, radius);
+    }
+}
+
 impl eframe::App for PusaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_messages();
+        self.ensure_metal_texture(ui.ctx());
+        let metal_texture = self.metal_texture.as_ref().map(|texture| texture.id());
         if self.t1_busy || self.t2_busy {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
@@ -558,6 +689,7 @@ impl eframe::App for PusaApp {
             .default_size(170.0)
             .min_size(80.0)
             .show(ui, |ui| {
+                paint_metal_plate(ui, metal_texture);
                 ui.add_space(2.0);
                 ui.label(egui::RichText::new("Log").strong());
                 egui::ScrollArea::vertical()
@@ -570,6 +702,7 @@ impl eframe::App for PusaApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
+            paint_metal_plate(ui, metal_texture);
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(self.tab == 0, "  1. Open a PickMeApp setup  ")

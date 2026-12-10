@@ -147,7 +147,9 @@ An optional `icon_rel` points at an icon inside the payload; the installer uses
 it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 
 The GUI offers several dark palettes (Dark, Midnight, Ocean, Metallic Dark) and
-light palettes (Light, Solarized Light, Warm Sand). The selection is stored in
+light palettes (Light, Solarized Light, Warm Sand). Metallic Dark adds a
+generated brushed-steel plate with hairlines, scratches, machined rings, corner
+screws and a faint embossed PUSA emblem. The selection is stored in
 `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
 
 When the setup installs into a different folder, captured absolute paths in

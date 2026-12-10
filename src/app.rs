@@ -25,6 +25,9 @@ enum Msg {
 
 pub struct PusaApp {
     tab: usize,
+    tab_anim_start: Option<f64>,
+    tab_anim_dir: f32,
+    opened_at: Option<f64>,
     // Tab 1
     t1_in: String,
     t1_app: String,
@@ -74,6 +77,9 @@ impl PusaApp {
 
         let mut app = Self {
             tab: 0,
+            tab_anim_start: None,
+            tab_anim_dir: 1.0,
+            opened_at: None,
             t1_in: String::new(),
             t1_app: String::new(),
             t1_scope: "user".to_string(),
@@ -119,6 +125,15 @@ impl PusaApp {
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
             self.metal_texture = Some(ctx.load_texture("pusa-metallic-plate", image, options));
         }
+    }
+
+    fn switch_tab(&mut self, tab: usize, now: f64) {
+        if tab == self.tab {
+            return;
+        }
+        self.tab_anim_dir = if tab > self.tab { 1.0 } else { -1.0 };
+        self.tab = tab;
+        self.tab_anim_start = Some(now);
     }
 
     fn write_log(&mut self, line: &str) {
@@ -690,37 +705,58 @@ impl eframe::App for PusaApp {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
 
+        let now = ui.input(|i| i.time);
+        let opened_at = *self.opened_at.get_or_insert(now);
+        let open_t = (((now - opened_at) / OPEN_ANIM_SECS) as f32).clamp(0.0, 1.0);
+        let open_eased = ease_out_cubic(open_t);
+        if open_t < 1.0 {
+            ui.ctx().request_repaint();
+        }
+
         egui::Panel::bottom("log_panel")
             .resizable(true)
             .default_size(170.0)
             .min_size(80.0)
             .show(ui, |ui| {
                 paint_metal_plate(ui, metal_texture);
-                ui.add_space(2.0);
-                ui.label(egui::RichText::new("Log").strong());
-                egui::ScrollArea::vertical()
-                    .id_salt("log_scroll")
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.monospace(self.log_text.as_str());
-                    });
+                ui.scope(|ui| {
+                    ui.set_opacity(open_eased);
+                    ui.with_visual_transform(
+                        egui::emath::TSTransform::from_translation(egui::vec2(
+                            0.0,
+                            (1.0 - open_eased) * 8.0,
+                        )),
+                        |ui| {
+                            ui.add_space(2.0);
+                            ui.label(egui::RichText::new("Log").strong());
+                            egui::ScrollArea::vertical()
+                                .id_salt("log_scroll")
+                                .auto_shrink([false, false])
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    ui.monospace(self.log_text.as_str());
+                                });
+                        },
+                    );
+                });
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
             paint_metal_plate(ui, metal_texture);
             ui.horizontal(|ui| {
+                // Nudge the two workflow tabs in from the panel edge.
+                ui.add_space(14.0);
                 if ui
                     .selectable_label(self.tab == 0, "  1. Open a PickMeApp setup  ")
                     .clicked()
                 {
-                    self.tab = 0;
+                    self.switch_tab(0, now);
                 }
                 if ui
                     .selectable_label(self.tab == 1, "  2. Capture an installed app  ")
                     .clicked()
                 {
-                    self.tab = 1;
+                    self.switch_tab(1, now);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -742,12 +778,41 @@ impl eframe::App for PusaApp {
                 });
             });
             ui.separator();
-            match self.tab {
-                0 => self.tab1(ui),
-                _ => self.tab2(ui),
+
+            let tab_t = self
+                .tab_anim_start
+                .map(|start| (((now - start) / TAB_ANIM_SECS) as f32).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            if tab_t >= 1.0 {
+                self.tab_anim_start = None;
+            } else {
+                ui.ctx().request_repaint();
             }
+            let tab_eased = ease_out_cubic(tab_t);
+            let opacity = open_eased * tab_eased;
+            let offset = egui::vec2(
+                (1.0 - tab_eased) * 18.0 * self.tab_anim_dir,
+                (1.0 - open_eased) * 10.0,
+            );
+            ui.scope(|ui| {
+                ui.set_opacity(opacity);
+                ui.with_visual_transform(
+                    egui::emath::TSTransform::from_translation(offset),
+                    |ui| match self.tab {
+                        0 => self.tab1(ui),
+                        _ => self.tab2(ui),
+                    },
+                );
+            });
         });
     }
+}
+
+const OPEN_ANIM_SECS: f64 = 0.40;
+const TAB_ANIM_SECS: f64 = 0.22;
+
+fn ease_out_cubic(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
 }
 
 fn desktop_dir() -> String {

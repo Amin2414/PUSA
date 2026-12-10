@@ -149,8 +149,11 @@ it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 The GUI offers several dark palettes (Dark, Midnight, Ocean, Metallic Dark) and
 light palettes (Light, Solarized Light, Warm Sand). Metallic Dark uses a
 scratched steel-plate texture, tone-mapped into dark gunmetal, with bevelled
-panel seams and recessed corner screws. The selection is stored in
-`%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
+panel seams and recessed corner screws. The two workflow tabs are inset
+slightly from the left edge. Content fades and slides in when the app opens,
+and switching tabs slides the new panel into place. The theme selection is
+stored in `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next
+launch.
 
 When the setup installs into a different folder, captured absolute paths in
 registry string values, scheduled-task XML and environment values are rewritten

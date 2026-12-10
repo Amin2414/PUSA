@@ -1,0 +1,35 @@
+[package]
+name = "pusa-installer"
+version = "0.1.0"
+edition = "2021"
+description = "Rust installer/uninstaller runtime embedded in PUSA setups"
+license = "MIT"
+
+[[bin]]
+name = "pusa-installer"
+path = "src/main.rs"
+
+[dependencies]
+pusa-shared = { path = "../shared" }
+serde_json = "1"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+winreg = "0.56"
+winapi = { version = "0.3", features = [
+    "winsvc",
+    "winnt",
+    "minwindef",
+] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_System_TaskScheduler",
+    "Win32_NetworkManagement_WindowsFirewall",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_ApplicationInstallationAndServicing",
+] }

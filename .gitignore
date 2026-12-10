@@ -1,0 +1,9 @@
+/target
+/pusa.log
+/selftest.txt
+/work
+/dist
+/build.log
+*.log
+.tmp.drivedownload/
+.tmp.driveupload/

@@ -1,0 +1,260 @@
+//! Extract an application icon to a cached PNG without external image tools.
+
+use std::collections::hash_map::DefaultHasher;
+use std::ffi::OsStr;
+use std::fs;
+use std::hash::{Hash, Hasher};
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr;
+
+use winapi::shared::minwindef::UINT;
+use winapi::shared::windef::{HBITMAP, HDC, HGDIOBJ, HICON};
+use winapi::um::shellapi::{ExtractAssociatedIconW, ExtractIconExW};
+use winapi::um::wingdi::{
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+};
+use winapi::um::winuser::{DestroyIcon, GetDC, GetIconInfo, ReleaseDC, ICONINFO};
+
+use crate::capture;
+use crate::core::Log;
+
+fn wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(Some(0)).collect()
+}
+
+fn parse_display_icon(value: &str) -> (String, i32) {
+    let s = value.trim().trim_matches('"').trim();
+    if s.is_empty() {
+        return (String::new(), 0);
+    }
+    if let Some(pos) = s.rfind(',') {
+        let path = s[..pos].trim().trim_matches('"').to_string();
+        let idx = s[pos + 1..].trim().parse::<i32>().unwrap_or(0);
+        (path, idx.max(0))
+    } else {
+        (s.to_string(), 0)
+    }
+}
+
+fn hicon_for(path: &str, index: i32) -> HICON {
+    let w = wide(path);
+    let mut large: HICON = ptr::null_mut();
+    unsafe {
+        let n = ExtractIconExW(w.as_ptr(), index, &mut large, ptr::null_mut(), 1);
+        if n > 0 && !large.is_null() {
+            return large;
+        }
+    }
+    let mut w = wide(path);
+    let mut idx: u16 = 0;
+    unsafe {
+        let h = ExtractAssociatedIconW(ptr::null_mut(), w.as_mut_ptr(), &mut idx);
+        if !h.is_null() {
+            return h;
+        }
+    }
+    ptr::null_mut()
+}
+
+fn save_bgra_as_png(buf: &[u8], width: usize, height: usize, out: &Path) -> Option<()> {
+    if width == 0 || height == 0 || buf.len() < width * height * 4 {
+        return None;
+    }
+    let mut rgba = vec![0u8; width * height * 4];
+    for y in 0..height {
+        let src_row = height - 1 - y;
+        for x in 0..width {
+            let si = (src_row * width + x) * 4;
+            let di = (y * width + x) * 4;
+            let b = buf[si] as f32;
+            let g = buf[si + 1] as f32;
+            let r = buf[si + 2] as f32;
+            let a = buf[si + 3];
+            let (rr, gg, bb) = if a == 0 {
+                (255u8, 255u8, 255u8)
+            } else if a == 255 {
+                (r as u8, g as u8, b as u8)
+            } else {
+                let f = a as f32 / 255.0;
+                (
+                    (r * f + 255.0 * (1.0 - f)) as u8,
+                    (g * f + 255.0 * (1.0 - f)) as u8,
+                    (b * f + 255.0 * (1.0 - f)) as u8,
+                )
+            };
+            rgba[di] = rr;
+            rgba[di + 1] = gg;
+            rgba[di + 2] = bb;
+            rgba[di + 3] = 255;
+        }
+    }
+    let img = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
+    img.save(out).ok()?;
+    Some(())
+}
+
+fn hicon_to_png(hicon: HICON, base: &str) -> Option<PathBuf> {
+    unsafe {
+        let mut info: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(hicon, &mut info) == 0 {
+            return None;
+        }
+        let color: HBITMAP = info.hbmColor;
+        let mask: HBITMAP = info.hbmMask;
+        if color.is_null() {
+            if !mask.is_null() {
+                DeleteObject(mask as HGDIOBJ);
+            }
+            return None;
+        }
+        let mut bm: BITMAP = std::mem::zeroed();
+        let got = GetObjectW(
+            color as HGDIOBJ,
+            std::mem::size_of::<BITMAP>() as i32,
+            &mut bm as *mut _ as *mut _,
+        );
+        if got == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            DeleteObject(color as HGDIOBJ);
+            if !mask.is_null() {
+                DeleteObject(mask as HGDIOBJ);
+            }
+            return None;
+        }
+        let width = bm.bmWidth as usize;
+        let height = bm.bmHeight as usize;
+
+        let hdc: HDC = GetDC(ptr::null_mut());
+        let mem: HDC = CreateCompatibleDC(hdc);
+        let old: HGDIOBJ = SelectObject(mem, color as HGDIOBJ);
+
+        let mut bih: BITMAPINFOHEADER = std::mem::zeroed();
+        bih.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bih.biWidth = width as i32;
+        bih.biHeight = height as i32; // bottom-up
+        bih.biPlanes = 1;
+        bih.biBitCount = 32;
+        bih.biCompression = BI_RGB;
+        bih.biSizeImage = (width * height * 4) as u32;
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = bih;
+
+        let mut buf = vec![0u8; width * height * 4];
+        let lines = GetDIBits(
+            mem,
+            color,
+            0,
+            height as UINT,
+            buf.as_mut_ptr() as *mut _,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+
+        SelectObject(mem, old);
+        DeleteDC(mem);
+        ReleaseDC(ptr::null_mut(), hdc);
+        DeleteObject(color as HGDIOBJ);
+        if !mask.is_null() {
+            DeleteObject(mask as HGDIOBJ);
+        }
+
+        if lines == 0 {
+            return None;
+        }
+        let dir = std::env::temp_dir().join("pusa_icons");
+        let _ = fs::create_dir_all(&dir);
+        let out = dir.join(format!("{}.png", base));
+        save_bgra_as_png(&buf, width, height, &out)?;
+        Some(out)
+    }
+}
+
+fn cache_key(text: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    format!("app_{:08x}", hasher.finish() as u32)
+}
+
+/// Return a cached PNG path for an app's icon.
+///
+/// Tries the DisplayIcon value first, then the app's detected main executable.
+pub fn extract_app_icon(
+    display_icon: &str,
+    app: Option<&capture::AppInfo>,
+    _log: &Log,
+) -> Option<PathBuf> {
+    let (path, index) = parse_display_icon(display_icon);
+    if !path.is_empty() && Path::new(&path).is_file() {
+        let base = cache_key(&format!("{}#{}", path, index));
+        let out = std::env::temp_dir()
+            .join("pusa_icons")
+            .join(format!("{}.png", base));
+        if out.is_file() {
+            return Some(out);
+        }
+        let h = hicon_for(&path, index);
+        if !h.is_null() {
+            let png = hicon_to_png(h, &base);
+            unsafe {
+                DestroyIcon(h);
+            }
+            if png.is_some() {
+                return png;
+            }
+        }
+    }
+
+    if let Some(info) = app {
+        let mut exe = capture::detect_main_exe(info, None);
+        if exe
+            .as_deref()
+            .map(|p| !Path::new(p).is_file())
+            .unwrap_or(true)
+        {
+            let folder = capture::guess_install_folder(info);
+            if !folder.is_empty() && Path::new(&folder).is_dir() {
+                let (pic, _) = parse_display_icon(display_icon);
+                let stem = Path::new(&pic)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let mut found = None;
+                if !stem.is_empty() {
+                    for entry in walkdir::WalkDir::new(&folder).into_iter().flatten() {
+                        if entry.file_type().is_file()
+                            && entry.file_name().to_string_lossy().to_lowercase()
+                                == format!("{}.exe", stem)
+                        {
+                            found = Some(entry.path().to_string_lossy().to_string());
+                            break;
+                        }
+                    }
+                }
+                exe = found.or_else(|| capture::best_exe(info, &folder));
+            }
+        }
+        if let Some(exe) = exe {
+            if Path::new(&exe).is_file() {
+                let base = cache_key(&format!("{}#0", exe));
+                let out = std::env::temp_dir()
+                    .join("pusa_icons")
+                    .join(format!("{}.png", base));
+                if out.is_file() {
+                    return Some(out);
+                }
+                let h = hicon_for(&exe, 0);
+                if !h.is_null() {
+                    let png = hicon_to_png(h, &base);
+                    unsafe {
+                        DestroyIcon(h);
+                    }
+                    if png.is_some() {
+                        return png;
+                    }
+                }
+            }
+        }
+    }
+    None
+}

@@ -1,0 +1,4 @@
+# Build fully self-contained executables: the C runtime is linked in, so the
+# app runs on Windows machines without the Visual C++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

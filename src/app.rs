@@ -1,0 +1,626 @@
+//! The egui front-end: two tabs mirroring the original tkinter layout.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui;
+
+use crate::capture::{self, AppInfo};
+use crate::core::{self, Log};
+use crate::icon;
+use crate::theme::{self, ThemeKind};
+use crate::unpack;
+
+enum Msg {
+    Log(String),
+    Done {
+        error_title: &'static str,
+        result: Result<String, String>,
+        open: Option<PathBuf>,
+    },
+}
+
+pub struct PusaApp {
+    tab: usize,
+    // Tab 1
+    t1_in: String,
+    t1_app: String,
+    t1_scope: String,
+    t1_out: String,
+    t1_status: String,
+    t1_busy: bool,
+    // Tab 2
+    apps: Vec<AppInfo>,
+    filtered: Vec<usize>,
+    search: String,
+    last_search: String,
+    selected: Option<usize>,
+    icons: HashMap<usize, egui::TextureHandle>,
+    icon_attempted: HashSet<usize>,
+    t2_folder: String,
+    t2_app: String,
+    t2_scope: String,
+    t2_out: String,
+    cap_appdata: bool,
+    cap_reg: bool,
+    cap_shortcuts: bool,
+    extra_keys: String,
+    t2_busy: bool,
+    // Shared
+    theme: ThemeKind,
+    log_text: String,
+    log_sink: Log,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+}
+
+impl PusaApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let theme = theme::load();
+        theme::apply(&cc.egui_ctx, theme);
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.spacing.item_spacing = egui::vec2(6.0, 6.0);
+        });
+
+        let (tx, rx) = channel::<Msg>();
+        let log_tx = tx.clone();
+        let log_sink: Log = Arc::new(move |line: &str| {
+            let _ = log_tx.send(Msg::Log(line.to_string()));
+        });
+
+        let mut app = Self {
+            tab: 0,
+            t1_in: String::new(),
+            t1_app: String::new(),
+            t1_scope: "user".to_string(),
+            t1_out: desktop_dir(),
+            t1_status: String::new(),
+            t1_busy: false,
+            apps: Vec::new(),
+            filtered: Vec::new(),
+            search: String::new(),
+            last_search: String::new(),
+            selected: None,
+            icons: HashMap::new(),
+            icon_attempted: HashSet::new(),
+            t2_folder: String::new(),
+            t2_app: String::new(),
+            t2_scope: "user".to_string(),
+            t2_out: desktop_dir(),
+            cap_appdata: true,
+            cap_reg: true,
+            cap_shortcuts: true,
+            extra_keys: String::new(),
+            t2_busy: false,
+            theme,
+            log_text: String::new(),
+            log_sink,
+            tx,
+            rx,
+        };
+        app.write_log("=== PUSA (Rust) started ===");
+        app.write_log(&format!("Theme: {}.", app.theme.label()));
+        app.load_apps();
+        app
+    }
+
+    fn write_log(&mut self, line: &str) {
+        self.log_text.push_str(line);
+        self.log_text.push('\n');
+        if self.log_text.len() > 1_000_000 {
+            let keep = self.log_text.len() - 500_000;
+            self.log_text.drain(..keep);
+        }
+        core::file_log(line);
+    }
+
+    fn load_apps(&mut self) {
+        match capture::list_installed_apps() {
+            Ok(apps) => {
+                self.write_log(&format!("Loaded {} installed application(s).", apps.len()));
+                self.apps = apps;
+                self.icons.clear();
+                self.icon_attempted.clear();
+                self.selected = None;
+                self.rebuild_filter();
+            }
+            Err(e) => {
+                self.apps.clear();
+                self.filtered.clear();
+                self.write_log(&format!("ERROR listing applications: {}", e));
+                error_dialog("Error listing applications", &e);
+            }
+        }
+    }
+
+    fn rebuild_filter(&mut self) {
+        let q = self.search.to_lowercase();
+        self.filtered = self
+            .apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| {
+                q.is_empty()
+                    || a.name.to_lowercase().contains(&q)
+                    || a.publisher.to_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        self.last_search = self.search.clone();
+    }
+
+    fn select_app(&mut self, idx: usize) {
+        self.selected = Some(idx);
+        let a = self.apps[idx].clone();
+        self.t2_app = a.name.clone();
+        self.t2_out = desktop_dir();
+        let folder = capture::guess_install_folder(&a);
+        self.t2_folder = folder.clone();
+        let low = folder.to_lowercase();
+        let pf = std::env::var("ProgramFiles")
+            .unwrap_or_default()
+            .to_lowercase();
+        let pf86 = std::env::var("ProgramFiles(x86)")
+            .unwrap_or_default()
+            .to_lowercase();
+        if (!pf.is_empty() && low.starts_with(&pf)) || (!pf86.is_empty() && low.starts_with(&pf86))
+        {
+            self.t2_scope = "admin".to_string();
+        }
+    }
+
+    fn ensure_icon(&mut self, ctx: &egui::Context, idx: usize) {
+        if self.icon_attempted.contains(&idx) {
+            return;
+        }
+        self.icon_attempted.insert(idx);
+        let app = self.apps[idx].clone();
+        if let Some(path) = icon::extract_app_icon(&app.display_icon, Some(&app), &self.log_sink) {
+            if let Ok(img) = image::open(&path) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let tex = ctx.load_texture(
+                    format!("app_icon_{}", idx),
+                    color,
+                    egui::TextureOptions::LINEAR,
+                );
+                self.icons.insert(idx, tex);
+            }
+        }
+    }
+
+    fn run_repack(&mut self) {
+        let packed = self.t1_in.trim().to_string();
+        if packed.is_empty() || !Path::new(&packed).is_file() {
+            error_dialog("Error", "Choose a valid setup file first.");
+            return;
+        }
+        let app = if self.t1_app.trim().is_empty() {
+            core::app_name_from_file(Path::new(&packed))
+        } else {
+            self.t1_app.trim().to_string()
+        };
+        let out_dir = PathBuf::from(self.t1_out.trim());
+        let out_exe = out_dir.join(format!("{}_Setup.exe", app));
+        core::ensure_dir(&out_dir);
+        self.t1_busy = true;
+        self.t1_status = "Working...".to_string();
+        self.write_log("==== Repack job started ====");
+
+        let log = self.log_sink.clone();
+        let tx = self.tx.clone();
+        let scope = self.t1_scope.clone();
+        std::thread::spawn(move || {
+            let packed = PathBuf::from(packed);
+            let result =
+                unpack::repack_packed_installer(&packed, &out_exe, Some(&app), &scope, &log);
+            let open = result.as_ref().ok().map(PathBuf::from);
+            let _ = tx.send(Msg::Done {
+                error_title: "Repack failed",
+                result,
+                open,
+            });
+        });
+    }
+
+    fn run_capture(&mut self) {
+        let Some(idx) = self.selected else {
+            error_dialog("Error", "Select an installed application first.");
+            return;
+        };
+        let a = self.apps[idx].clone();
+        let app = if self.t2_app.trim().is_empty() {
+            a.name.clone()
+        } else {
+            self.t2_app.trim().to_string()
+        };
+        let out_dir = PathBuf::from(self.t2_out.trim());
+        let out_exe = out_dir.join(format!("{}_Setup.exe", core::sanitize_name(&app)));
+        core::ensure_dir(&out_dir);
+        let folder = self.t2_folder.trim().to_string();
+        let install_folder = if !folder.is_empty() && Path::new(&folder).is_dir() {
+            Some(folder)
+        } else {
+            None
+        };
+        let extra: Vec<String> = self
+            .extra_keys
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        let use_reg = self.cap_reg;
+        let include_appdata = self.cap_appdata;
+        let shortcuts = self.cap_shortcuts;
+        let scope = self.t2_scope.clone();
+
+        self.t2_busy = true;
+        self.write_log(&format!("==== Capture job started: {} ====", app));
+
+        let log = self.log_sink.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let mut keys: Vec<String> = Vec::new();
+            if use_reg {
+                keys = capture::candidate_registry_keys(&a);
+                keys.retain(|k| capture::key_exists(k));
+            }
+            keys.extend(extra);
+            let result = capture::capture_app(
+                &a,
+                &out_exe,
+                &app,
+                &scope,
+                include_appdata,
+                shortcuts,
+                Some(keys),
+                &log,
+                install_folder,
+            );
+            let open = result.as_ref().ok().map(PathBuf::from);
+            let _ = tx.send(Msg::Done {
+                error_title: "Capture failed",
+                result,
+                open,
+            });
+        });
+    }
+
+    fn tab1(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Unpack a PickMeApp setup");
+        ui.label(
+            "Step 1: choose the PickMeApp-packed setup, then rebuild its payload as a \
+             standalone installer.",
+        );
+        ui.add_space(8.0);
+
+        ui.horizontal(|ui| {
+            if ui.button("Choose a PickMeApp setup file...").clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Pick the PickMeApp-packed setup file")
+                    .add_filter("PickMeApp setup", &["exe"])
+                    .add_filter("Executable", &["exe"])
+                    .add_filter("All files", &["*"])
+                    .pick_file()
+                {
+                    self.t1_in = path.to_string_lossy().to_string();
+                    self.t1_app = core::app_name_from_file(&path);
+                }
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.t1_in)
+                    .desired_width(f32::INFINITY)
+                    .hint_text(r"C:\path\to\App_packed_1.exe"),
+            );
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("App name:");
+            ui.add(egui::TextEdit::singleline(&mut self.t1_app).desired_width(200.0));
+            ui.add_space(12.0);
+            ui.label("Install scope:");
+            ui.radio_value(
+                &mut self.t1_scope,
+                "user".to_string(),
+                "Per-user (no admin)",
+            );
+            ui.radio_value(&mut self.t1_scope, "admin".to_string(), "All users (admin)");
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Output setup file:");
+            ui.add(egui::TextEdit::singleline(&mut self.t1_out).desired_width(f32::INFINITY));
+            if ui.button("Browse...").clicked() {
+                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                    self.t1_out = dir.to_string_lossy().to_string();
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let btn = egui::Button::new("Unpack & repack as standalone setup");
+            if ui.add_enabled(!self.t1_busy, btn).clicked() {
+                self.run_repack();
+            }
+            ui.label(
+                egui::RichText::new(self.t1_status.as_str())
+                    .color(egui::Color32::from_rgb(0, 140, 80)),
+            );
+        });
+    }
+
+    fn tab2(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.label("Search:");
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut self.search)
+                    .desired_width(300.0)
+                    .hint_text("name or publisher"),
+            );
+            if resp.changed() {
+                self.rebuild_filter();
+            }
+            if ui.button("Refresh app list").clicked() {
+                self.load_apps();
+            }
+            if self.last_search != self.search {
+                self.rebuild_filter();
+            }
+        });
+        ui.add_space(4.0);
+
+        let available = ui.available_height();
+        ui.horizontal_top(|ui| {
+            // Left: installed applications list.
+            ui.allocate_ui_with_layout(
+                egui::vec2(320.0, available),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.label("Installed applications:");
+                    let row_h = 22.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("app_list")
+                        .auto_shrink([false, false])
+                        .max_height(available - 28.0)
+                        .show_rows(ui, row_h, self.filtered.len(), |ui, range| {
+                            for row in range {
+                                let idx = self.filtered[row];
+                                self.ensure_icon(ui.ctx(), idx);
+                                let selected = self.selected == Some(idx);
+                                let mut clicked = false;
+                                ui.horizontal(|ui| {
+                                    if let Some(tex) = self.icons.get(&idx) {
+                                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                            tex.id(),
+                                            egui::vec2(16.0, 16.0),
+                                        )));
+                                    }
+                                    let name = &self.apps[idx].name;
+                                    if ui.selectable_label(selected, name).clicked() {
+                                        clicked = true;
+                                    }
+                                });
+                                if clicked {
+                                    self.select_app(idx);
+                                }
+                            }
+                        });
+                },
+            );
+            ui.separator();
+
+            // Right: selected app and capture options.
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), available),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.label("Selected application:");
+                    match self.selected {
+                        Some(idx) => {
+                            let a = &self.apps[idx];
+                            let mut title = a.name.clone();
+                            if !a.version.is_empty() {
+                                title.push_str(&format!("  (v{})", a.version));
+                            }
+                            ui.label(egui::RichText::new(title).strong());
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Publisher: {}\nLocation: {}",
+                                    if a.publisher.is_empty() {
+                                        "-"
+                                    } else {
+                                        &a.publisher
+                                    },
+                                    if a.install_location.is_empty() {
+                                        "-"
+                                    } else {
+                                        &a.install_location
+                                    }
+                                ))
+                                .color(egui::Color32::from_gray(100)),
+                            );
+                        }
+                        None => {
+                            ui.label("(none)");
+                        }
+                    }
+                    ui.add_space(4.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label("App folder (auto):");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.t2_folder)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if ui.button("Browse...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.t2_folder = dir.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+
+                    egui::Frame::group(ui.style())
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Capture options").strong());
+                            ui.checkbox(&mut self.cap_appdata, "Also capture AppData (settings)");
+                            ui.checkbox(&mut self.cap_reg, "Auto-detect & capture registry keys");
+                            ui.checkbox(
+                                &mut self.cap_shortcuts,
+                                "Create Desktop & Start-Menu shortcut to main app",
+                            );
+                            ui.label("Extra registry keys (one per line, e.g. HKCU\\Software\\X):");
+                            ui.add(
+                                egui::TextEdit::multiline(&mut self.extra_keys)
+                                    .desired_rows(2)
+                                    .desired_width(f32::INFINITY)
+                                    .code_editor(),
+                            );
+                        });
+
+                    ui.horizontal(|ui| {
+                        ui.label("App display name:");
+                        ui.add(egui::TextEdit::singleline(&mut self.t2_app).desired_width(180.0));
+                        ui.radio_value(&mut self.t2_scope, "user".to_string(), "Per-user");
+                        ui.radio_value(&mut self.t2_scope, "admin".to_string(), "All users");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Output setup file:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.t2_out)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if ui.button("Browse...").clicked() {
+                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                self.t2_out = dir.to_string_lossy().to_string();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(!self.t2_busy, egui::Button::new("Capture & build setup"))
+                            .clicked()
+                        {
+                            self.run_capture();
+                        }
+                    });
+                },
+            );
+        });
+    }
+
+    fn drain_messages(&mut self) {
+        while let Ok(msg) = self.rx.try_recv() {
+            match msg {
+                Msg::Log(line) => self.write_log(&line),
+                Msg::Done {
+                    error_title,
+                    result,
+                    open,
+                } => {
+                    self.t1_busy = false;
+                    self.t2_busy = false;
+                    self.t1_status.clear();
+                    match result {
+                        Ok(value) => {
+                            self.write_log(&format!("DONE: {}", value));
+                            if let Some(path) = open {
+                                core::open_in_explorer(&path);
+                            }
+                        }
+                        Err(e) => {
+                            self.write_log(&format!("ERROR: {}", e));
+                            error_dialog(error_title, &e);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for PusaApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.drain_messages();
+        if self.t1_busy || self.t2_busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+
+        egui::Panel::bottom("log_panel")
+            .resizable(true)
+            .default_size(170.0)
+            .min_size(80.0)
+            .show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.label(egui::RichText::new("Log").strong());
+                egui::ScrollArea::vertical()
+                    .id_salt("log_scroll")
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.monospace(self.log_text.as_str());
+                    });
+            });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.tab == 0, "  1. Open a PickMeApp setup  ")
+                    .clicked()
+                {
+                    self.tab = 0;
+                }
+                if ui
+                    .selectable_label(self.tab == 1, "  2. Capture an installed app  ")
+                    .clicked()
+                {
+                    self.tab = 1;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let before = self.theme;
+                    egui::ComboBox::from_id_salt("theme_combo")
+                        .selected_text(self.theme.label())
+                        .width(150.0)
+                        .show_ui(ui, |ui| {
+                            for option in ThemeKind::ALL {
+                                ui.selectable_value(&mut self.theme, option, option.label());
+                            }
+                        });
+                    ui.label("Theme:");
+                    if self.theme != before {
+                        theme::apply(ui.ctx(), self.theme);
+                        theme::save(self.theme);
+                        self.write_log(&format!("Theme changed to {}.", self.theme.label()));
+                    }
+                });
+            });
+            ui.separator();
+            match self.tab {
+                0 => self.tab1(ui),
+                _ => self.tab2(ui),
+            }
+        });
+    }
+}
+
+fn desktop_dir() -> String {
+    std::env::var("USERPROFILE")
+        .map(|p| format!(r"{}\Desktop", p))
+        .unwrap_or_else(|_| r"C:\Users\Public\Desktop".to_string())
+}
+
+fn error_dialog(title: &str, text: &str) {
+    let _ = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(title)
+        .set_description(text)
+        .show();
+}

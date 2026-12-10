@@ -1,0 +1,209 @@
+# PickUsSomeApp (PUSA) — Rust port
+
+A Rust rewrite of the Python/tkinter tool behind `PUSA.lnk`
+(`%LOCALAPPDATA%\PMA-Toolkit\app.py`). It keeps both original workflows:
+
+1. **Open a PickMeApp setup** — unpack a PickMeApp-packed `*_packed_*.exe`,
+   reverse its `.tap` payload and rebuild the contents as a standalone setup.
+2. **Capture an installed app** — enumerate installed applications, copy the
+   app folder (plus optional AppData and registry), detect services, drivers,
+   scheduled tasks, firewall rules and environment variables, then build a
+   standalone setup.
+
+The generated setups are fully Rust-native: the GUI embeds a small
+`pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
+payload. Installing and uninstalling call only Win32 APIs — no NSIS, no
+`reg.exe`, `sc.exe`, `robocopy`, PowerShell or `msiexec` helper processes.
+
+## Requirements
+
+- Windows 10/11 (x64). The released `pusa.exe` is self-contained: it has the
+  C runtime statically linked, so it runs without Rust, the Visual C++
+  redistributable, 7-Zip, Python or any other helper.
+- Rust toolchain (stable, 1.88 or newer) only if you want to build it yourself.
+- **7-Zip is optional.** PickMeApp `*_packed_*.exe` files are NSIS installers
+  and are decoded by a built-in pure-Rust parser. Other self-extracting
+  archives (RAR/ZIP/7z SFX) use the `tar.exe` that ships with Windows. If
+  neither can handle a file, an installed 7-Zip is tried as a last resort.
+- Admin rights when a setup is built with `All users` scope, when the captured
+  app needs services/drivers/tasks/firewall/machine env vars, or when the user
+  accepts the default `C:\Program Files` location. The installer re-launches
+  itself elevated through `ShellExecuteW("runas")`.
+
+## Portable use (no Rust installed)
+
+The release build is a single executable. Copy `pusa.exe` anywhere writable
+(for example a USB stick or `%USERPROFILE%\PUSA`) and run it. Its `work`
+folder and log live next to the executable, so the whole folder can be moved or
+deleted as a unit. When the executable sits in a read-only system folder such
+as `Program Files`, PUSA keeps those files in
+`%LOCALAPPDATA%\PickUsSomeApp` instead. The chosen theme is remembered in
+`%APPDATA%\PickUsSomeApp\ui-state.json`. `dist\PUSA-portable-win64.zip`
+contains such a ready-to-run folder.
+
+To build the portable package yourself:
+
+```powershell
+cargo build --release
+# optional: package target\release\pusa.exe into a zip
+```
+
+## Build the PUSA installer
+
+`examples\make_pusa_setup.rs` packages the release executable, the legacy PUSA
+icon and a short README into `dist\PUSA_Setup.exe`:
+
+```powershell
+cargo build --release
+cargo run --release --example make_pusa_setup
+```
+
+The resulting setup installs per user by default
+(`%LOCALAPPDATA%\Programs\PUSA`) when run silently, adds a **PUSA** entry to
+Apps & features, and creates Desktop and Start Menu shortcuts that use the old
+Python PUSA icon. Running it interactively still offers `C:\Program Files\PUSA`
+and requests elevation only when that location is chosen. Pass an explicit
+directory with `/D=<dir>` for unattended installs.
+
+The setup and its uninstaller show the same icon. The uninstaller removes the
+files, shortcuts and registry entry; use it from Apps & features or run
+`Uninstall.exe` in the install folder.
+
+## Build & run
+
+```powershell
+cd pusa-rs
+cargo build --release
+.\target\release\pusa.exe
+```
+
+`build.rs` compiles the `installer` crate in release mode (separate target
+directory) and embeds it into the GUI executable, so a plain `cargo build`
+produces a working setup builder.
+
+A debug build works too:
+
+```powershell
+cargo run
+```
+
+Headless sanity check (prints resolved paths, installer stub size, native
+extractor availability, installed app count and a sample icon extraction):
+
+```powershell
+cargo run -- --selftest
+```
+
+## Layout
+
+```
+pusa-rs/
+  assets/PUSA.png          window icon
+  assets/PUSA.ico          legacy PUSA icon used by setup and shortcuts
+  examples/make_pusa_setup.rs  builds dist\PUSA_Setup.exe from the release app
+  shared/                  pusa-shared: manifest types + package container format
+  installer/               pusa-installer: setup/uninstall runtime (Rust stub)
+  build.rs                 builds the installer stub with cargo and embeds it
+  src/
+    core.rs                pma_core.py  — paths, logging, process helpers
+    extract.rs             native NSIS / Windows-tar extraction for packed setups
+    tap.rs                 .tap payload parsers (legacy + new format)
+    icon.rs                Win32 icon extraction to PNG cache
+    icon_embed.rs          copies the app icon onto the setup/uninstaller stub
+    theme.rs               dark/light GUI palettes + persisted selection
+    capture.rs             skill_capture.py — app/registry/OS-integration capture
+    setup.rs               build_nsi.py — Rust setup builder (replaces NSIS)
+    unpack.rs              skill_unpack.py — unpack + repack flow
+    app.rs                 tkinter UI ported to egui/eframe
+    main.rs                entry point, window icon, --selftest
+  tests/build_setup.rs     end-to-end setup build + .tap round-trip tests
+```
+
+## Setup container format
+
+`[stub][manifest JSON][zip payload][48-byte footer]`
+
+The footer stores the stub length, manifest length, payload length, format
+version, flags and the magic bytes `PUSAINST`. The uninstaller written to
+`<install dir>\Uninstall.exe` is the same stub followed by an uninstall-mode
+manifest with the install directory recorded.
+
+Installer switches: `/S` or `--silent`, `/D=<dir>` or `--dir=<dir>` (exact
+install directory). Without a switch the setup first shows a confirmation
+dialog with the default location `C:\Program Files\<App>`. **OK** (the default
+button, also triggered by Enter) installs there; **Choose different location...**
+opens the folder picker (`SHBrowseForFolderW`) starting in `C:\Program Files`.
+The chosen location always gets its own subfolder named after the application
+(for example `C:\Program Files\FileZilla 3.71.1`), followed by a native progress
+dialog (COM `IProgressDialog`). Choosing a location under Program Files
+re-launches the setup elevated so the default works for per-user packages too.
+Silent installs without `/D` use the recorded default directory, so unattended
+restores keep the original path.
+
+The generated `setup.exe` carries the captured application's icon: the setup
+builder copies the `RT_GROUP_ICON`/`RT_ICON` resources from the payload's main
+executable (or from a supplied `.ico` file) onto the installer stub. The
+uninstaller is built from the same patched stub, so it shows the same icon.
+An optional `icon_rel` points at an icon inside the payload; the installer uses
+it for the Desktop/Start Menu shortcuts and the Apps & features entry.
+
+The GUI offers several dark palettes (Dark, Midnight, Ocean) and light
+palettes (Light, Solarized Light, Warm Sand). The selection is stored in
+`%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
+
+When the setup installs into a different folder, captured absolute paths in
+registry string values, scheduled-task XML and environment values are rewritten
+to the chosen directory, so shell extensions and App Paths keep working.
+
+Both the setup and the uninstaller refuse to touch protected locations: drive
+roots, `%USERPROFILE%`, Desktop, Documents, Downloads, `%ProgramData%`,
+`Program Files`, `%WINDIR%` and `%TEMP%`. Choosing one shows an error and the
+picker reopens; the uninstaller also only deletes a folder that still contains
+the `Uninstall.exe` it wrote.
+
+The uninstaller requests administrator rights automatically when its install
+folder is under `Program Files` or `ProgramData`, even for packages captured
+from a per-user location. If files are still locked (the application is
+running), it restores the Apps & features entry and the uninstaller file so the
+uninstall can be retried after closing the application.
+
+Data and work directories resolve to the executable's folder (or the project
+root in `cargo run`/`cargo test`), with `PUSA_HOME` overriding the data dir and
+`PUSA_TOOLS` overriding the tools dir. Logs go to `<data dir>\pusa.log` with
+2 MB rotation; intermediate files go to `<data dir>\work\{unpack,capture}`.
+
+## Tests
+
+```powershell
+cargo test
+```
+
+- `builds_a_real_rust_installer` builds a payload with `setup::build_setup`,
+  verifies the appended trailer/magic and decodes the manifest back.
+- `extracts_embedded_tap_from_nsis_setup` parses a real NSIS fixture and checks
+  that the embedded `.tap` is recovered without external tools.
+- `legacy_tap_parser_roundtrip` writes a synthetic `.tap` record and verifies
+  extraction.
+- Unit tests cover GUID packing, service `ImagePath` parsing, name sanitising
+  and UTF-16 decoding.
+
+## Notes / differences from the Python original
+
+- The GUI is egui instead of tkinter; labels, options and both workflows match.
+- `--selftest` is an addition for headless diagnostics.
+- Registry capture produces structured JSON (`RegKeyData`) in the manifest and
+  is applied with `winreg`, skipping `…\Uninstall\` subkeys so stale Control
+  Panel entries are never recreated.
+- MSI self-containment probing and MSI install/uninstall use `msi.dll`
+  directly; payload staging is a pure-Rust recursive copy. Re-running a setup
+  when its product is already installed performs a full maintenance reinstall
+  from the bundled package, using the file name recorded in the MSI
+  registration, so it no longer fails with 1603 when the original source file
+  has been deleted.
+- Task Scheduler, Windows Firewall and environment variables are read/written
+  through COM and the registry, not PowerShell.
+- Shortcuts use `IShellLink`; "open in Explorer" uses
+  `SHOpenFolderAndSelectItems`.
+- Unpacking no longer needs 7-Zip. The outer NSIS container is read by the
+  pure-Rust `nsis` crate, other self-extractors by Windows `tar.exe`, and
+  7-Zip is only an optional fallback.

@@ -1,0 +1,1893 @@
+//! Discover installed applications, capture their files/registry/OS integration
+//! and drive the Rust setup builder.
+
+use std::collections::{HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use pusa_shared::{RegKeyData, RegRoot, RegValueData, RegValueKind};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use winreg::enums::*;
+use winreg::{RegKey, RegValue, HKEY};
+
+use windows::core::{Interface, BSTR, HSTRING, VARIANT};
+use windows::Win32::NetworkManagement::WindowsFirewall::{
+    INetFwPolicy2, INetFwRule, NetFwPolicy2, NET_FW_PROFILE2_ALL, NET_FW_PROFILE2_DOMAIN,
+    NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC, NET_FW_RULE_DIR_IN,
+};
+use windows::Win32::System::ApplicationInstallationAndServicing::{
+    MsiInstallProductW, MsiSetInternalUI, INSTALLUILEVEL_NONE,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::Ole::IEnumVARIANT;
+use windows::Win32::System::TaskScheduler::{
+    ITaskFolder, ITaskService, TaskScheduler, TASK_ENUM_HIDDEN,
+};
+
+use crate::core::{self, Log};
+use crate::setup;
+
+// ---------------------------------------------------------------- data model
+
+#[derive(Clone, Debug, Default)]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+    pub publisher: String,
+    pub install_location: String,
+    pub uninstall_string: String,
+    pub display_icon: String,
+    pub hive: String,
+    pub uninstall_key: String,
+    pub reg_path: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TaskInfo {
+    pub name: String,
+    pub path: String,
+    pub file: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FirewallRule {
+    pub name: String,
+    pub direction: String,
+    pub action: String,
+    pub enabled: String,
+    pub profile: String,
+    pub protocol: String,
+    pub localport: String,
+    pub remoteport: String,
+    pub program: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct EnvVar {
+    pub kind: String,
+    pub scope: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DriverInfo {
+    pub name: String,
+    pub sys: String,
+    pub file: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ServiceInfo {
+    pub name: String,
+    pub image_rel: String,
+    pub args: String,
+    pub display_name: String,
+    pub object_name: String,
+    pub description: String,
+    pub group: String,
+    #[serde(rename = "type")]
+    pub service_type: Option<u32>,
+    pub start: Option<u32>,
+    pub error_control: Option<u32>,
+    pub tag: Option<u32>,
+    pub delayed: Option<u32>,
+    pub sid_type: Option<u32>,
+    pub failure_flag: Option<u32>,
+    pub failure_actions: Vec<u8>,
+    pub depend: Vec<String>,
+    pub privileges: Vec<String>,
+    pub driver: bool,
+    pub file: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MsiProduct {
+    pub product_code: String,
+    pub msi: String,
+    pub transforms: Vec<String>,
+    pub display_name: String,
+    pub version: String,
+}
+
+// ------------------------------------------------------------- registry utils
+
+fn raw_to_string(rv: &RegValue) -> String {
+    match rv.vtype {
+        REG_SZ | REG_EXPAND_SZ => {
+            let units: Vec<u16> = rv
+                .bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+                .trim_end_matches('\0')
+                .to_string()
+        }
+        REG_MULTI_SZ => {
+            let units: Vec<u16> = rv
+                .bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16_lossy(&units)
+        }
+        _ => String::new(),
+    }
+}
+
+fn multi_string(rv: &RegValue) -> Vec<String> {
+    let s = raw_to_string(rv);
+    s.split('\0')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn reg_dword(rv: &RegValue) -> Option<u32> {
+    if rv.bytes.len() >= 4 {
+        Some(u32::from_le_bytes([
+            rv.bytes[0],
+            rv.bytes[1],
+            rv.bytes[2],
+            rv.bytes[3],
+        ]))
+    } else {
+        None
+    }
+}
+
+fn reg_read_string(key: &RegKey, name: &str) -> String {
+    key.get_raw_value(name)
+        .map(|v| raw_to_string(&v))
+        .unwrap_or_default()
+}
+
+fn reg_read_dword(key: &RegKey, name: &str) -> Option<u32> {
+    key.get_raw_value(name).ok().and_then(|v| reg_dword(&v))
+}
+
+fn open_key(root: HKEY, path: &str) -> Option<RegKey> {
+    RegKey::predef(root)
+        .open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
+        .ok()
+}
+
+const UNINSTALL_PATHS: [(HKEY, &str); 3] = [
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_LOCAL_MACHINE,
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+    (
+        HKEY_CURRENT_USER,
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+    ),
+];
+
+fn norm_key(name: &str) -> String {
+    let s = name.to_lowercase();
+    let re1 = Regex::new(r"\b\d+(?:\.\d+)+\b").unwrap();
+    let s = re1.replace_all(&s, "");
+    let re2 = Regex::new(r"\b(?:x\d+|\d+bit|beta|rc?|release|version)\b").unwrap();
+    let s = re2.replace_all(&s, "");
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
+}
+
+fn clean_name(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub fn list_installed_apps() -> Result<Vec<AppInfo>, String> {
+    let mut apps = Vec::new();
+    for (hk, base) in UNINSTALL_PATHS {
+        let hive_name = if hk == HKEY_LOCAL_MACHINE {
+            "HKLM"
+        } else {
+            "HKCU"
+        };
+        let Some(root) = open_key(hk, base) else {
+            continue;
+        };
+        for name in root.enum_keys().flatten() {
+            let full = format!("{}\\{}", base, name);
+            let Some(k) = open_key(hk, &full) else {
+                continue;
+            };
+            let display = reg_read_string(&k, "DisplayName");
+            if display.trim().is_empty() {
+                continue;
+            }
+            apps.push(AppInfo {
+                name: display,
+                version: reg_read_string(&k, "DisplayVersion"),
+                publisher: reg_read_string(&k, "Publisher"),
+                install_location: reg_read_string(&k, "InstallLocation"),
+                uninstall_string: reg_read_string(&k, "UninstallString"),
+                display_icon: reg_read_string(&k, "DisplayIcon"),
+                hive: hive_name.to_string(),
+                uninstall_key: name,
+                reg_path: format!("{}\\{}", hive_name, full),
+            });
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for a in apps {
+        if seen.insert((a.name.to_lowercase(), a.version.clone())) {
+            out.push(a);
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    Ok(dedupe_apps(out))
+}
+
+fn dedupe_apps(apps: Vec<AppInfo>) -> Vec<AppInfo> {
+    let mut group: HashMap<String, AppInfo> = HashMap::new();
+    let mut order: Vec<String> = Vec::new();
+    for a in apps {
+        let key = {
+            let k = norm_key(&a.name);
+            if k.is_empty() {
+                a.name.to_lowercase()
+            } else {
+                k
+            }
+        };
+        if !group.contains_key(&key) {
+            order.push(key.clone());
+            group.insert(key, a);
+            continue;
+        }
+        let cur = group.get(&key).unwrap();
+        let a_folder = guess_install_folder(&a);
+        let cur_folder = guess_install_folder(cur);
+        let a_has = folder_has_exe(Path::new(&a_folder), 3);
+        let cur_has = folder_has_exe(Path::new(&cur_folder), 3);
+        if a_has && !cur_has
+            || (a_has
+                && cur_has
+                && core::dir_size(Path::new(&a_folder)) > core::dir_size(Path::new(&cur_folder)))
+        {
+            group.insert(key, a);
+        }
+    }
+    order.into_iter().filter_map(|k| group.remove(&k)).collect()
+}
+
+// ---------------------------------------------------------- folder discovery
+
+const BIN_DIRS: [&str; 9] = [
+    "bin", "bin32", "bin64", "32bit", "64bit", "amd64", "x64", "ia64", "arm64",
+];
+
+fn pub_root(dirpath: &Path) -> PathBuf {
+    let mut dir = dirpath.to_path_buf();
+    for _ in 0..3 {
+        let is_bin = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| BIN_DIRS.contains(&s.to_lowercase().as_str()))
+            .unwrap_or(false);
+        if is_bin {
+            if let Some(parent) = dir.parent() {
+                dir = parent.to_path_buf();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    dir
+}
+
+fn program_files() -> Vec<PathBuf> {
+    ["ProgramFiles", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|v| env::var(v).ok())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn folder_has_exe(folder: &Path, depth: u32) -> bool {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    let entries: Vec<_> = entries.flatten().collect();
+    for e in &entries {
+        if e.path().is_file()
+            && e.file_name()
+                .to_string_lossy()
+                .to_lowercase()
+                .ends_with(".exe")
+        {
+            return true;
+        }
+    }
+    if depth > 1 {
+        for e in &entries {
+            if e.path().is_dir() && folder_has_exe(&e.path(), depth - 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_programfiles_match(app_info: &AppInfo) -> String {
+    let want = clean_name(&app_info.name);
+    if want.is_empty() {
+        return String::new();
+    }
+    let mut folders: Vec<(String, PathBuf)> = Vec::new();
+    for pf in program_files() {
+        if let Ok(entries) = fs::read_dir(&pf) {
+            for e in entries.flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    folders.push((clean_name(&e.file_name().to_string_lossy()), path));
+                }
+            }
+        }
+    }
+    folders.sort_by(|a, b| a.0.cmp(&b.0));
+    for test in [0u8, 1, 2] {
+        for (d, folder) in &folders {
+            let hit = match test {
+                0 => d == &want,
+                1 => want.contains(d),
+                _ => d.contains(&want),
+            };
+            if hit && folder_has_exe(folder, 3) {
+                return folder.to_string_lossy().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn guess_install_folder(app_info: &AppInfo) -> String {
+    let loc = &app_info.install_location;
+    if !loc.is_empty() && Path::new(loc).is_dir() {
+        return core::normalize_path(Path::new(loc))
+            .to_string_lossy()
+            .to_string();
+    }
+    let un = app_info.uninstall_string.replace('"', "");
+    for token in un.split_whitespace() {
+        if token.to_lowercase().ends_with(".exe") && Path::new(token).is_file() {
+            return pub_root(Path::new(token).parent().unwrap_or(Path::new(".")))
+                .to_string_lossy()
+                .to_string();
+        }
+    }
+    let icon = &app_info.display_icon;
+    if let Ok(re) = Regex::new(r#"^"?([^",]+\.exe)"#) {
+        if let Some(m) = re.captures(icon) {
+            let p = m.get(1).map(|m| m.as_str()).unwrap_or("");
+            if Path::new(p).is_file() {
+                return pub_root(Path::new(p).parent().unwrap_or(Path::new(".")))
+                    .to_string_lossy()
+                    .to_string();
+            }
+        }
+    }
+    find_programfiles_match(app_info)
+}
+
+pub fn best_exe(app_info: &AppInfo, folder: &str) -> Option<String> {
+    let want = clean_name(&app_info.name);
+    let mut best: Option<String> = None;
+    let mut best_score = -1i32;
+    for entry in walkdir::WalkDir::new(folder).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy();
+        if !name.to_lowercase().ends_with(".exe") {
+            continue;
+        }
+        let stem = clean_name(
+            Path::new(&*name)
+                .file_stem()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default()
+                .as_ref(),
+        );
+        let score =
+            if !want.is_empty() && (stem == want || want.contains(&stem) || stem.contains(&want)) {
+                2
+            } else {
+                1
+            };
+        if score > best_score {
+            best = Some(entry.path().to_string_lossy().to_string());
+            best_score = score;
+        }
+        if best_score == 2 {
+            break;
+        }
+    }
+    best
+}
+
+pub fn detect_main_exe(app_info: &AppInfo, folder: Option<&str>) -> Option<String> {
+    let icon = &app_info.display_icon;
+    if let Ok(re) = Regex::new(r#"^"?([^",]+\.exe)"#) {
+        if let Some(m) = re.captures(icon) {
+            let p = m.get(1).map(|m| m.as_str()).unwrap_or("");
+            if Path::new(p).is_file() {
+                return Some(p.to_string());
+            }
+        }
+    }
+    let loc = folder
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| app_info.install_location.clone());
+    if !loc.is_empty() && Path::new(&loc).is_dir() {
+        return best_exe(app_info, &loc);
+    }
+    None
+}
+
+// --------------------------------------------------------------- services
+
+fn split_image_path(img: &str) -> (String, String) {
+    let img = img.trim();
+    if img.is_empty() {
+        return (String::new(), String::new());
+    }
+    if let Some(rest) = img.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            return (rest[..end].to_string(), rest[end + 1..].trim().to_string());
+        }
+    }
+    if let Some(sp) = img.find(' ') {
+        (img[..sp].to_string(), img[sp + 1..].trim().to_string())
+    } else {
+        (img.to_string(), String::new())
+    }
+}
+
+pub fn find_services_for_folder(folder: &str) -> Vec<ServiceInfo> {
+    let folder = core::normalize_path(Path::new(folder))
+        .to_string_lossy()
+        .to_string();
+    if folder.is_empty() || !Path::new(&folder).is_dir() {
+        return Vec::new();
+    }
+    let base = folder.trim_end_matches('\\').to_lowercase();
+    let Some(root) = open_key(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services") else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for name in root.enum_keys().flatten() {
+        let Some(sk) = open_key(
+            HKEY_LOCAL_MACHINE,
+            &format!(r"SYSTEM\CurrentControlSet\Services\{}", name),
+        ) else {
+            continue;
+        };
+        let img = reg_read_string(&sk, "ImagePath");
+        if img.is_empty() {
+            continue;
+        }
+        let (exe, args) = split_image_path(&img);
+        let exe = core::normalize_path(Path::new(&core::expand_env_vars(&exe)))
+            .to_string_lossy()
+            .to_string();
+        let exe_low = exe.to_lowercase();
+        if exe_low != base && !exe_low.starts_with(&format!("{}\\", base)) {
+            continue;
+        }
+        let rel = core::strip_prefix_ci(&exe, &folder)
+            .unwrap_or("")
+            .to_string();
+        let display_name = reg_read_string(&sk, "DisplayName");
+        let object_name = reg_read_string(&sk, "ObjectName");
+        let service_type = reg_read_dword(&sk, "Type");
+        let depend = sk
+            .get_raw_value("DependOnService")
+            .map(|v| multi_string(&v))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.to_lowercase() != name.to_lowercase())
+            .collect();
+        let privileges = sk
+            .get_raw_value("RequiredPrivileges")
+            .map(|v| multi_string(&v))
+            .unwrap_or_default();
+        let failure_actions = sk
+            .get_raw_value("FailureActions")
+            .map(|v| v.bytes.to_vec())
+            .unwrap_or_default();
+        found.push(ServiceInfo {
+            name: name.clone(),
+            image_rel: rel.replace('/', "\\"),
+            args,
+            display_name: if display_name.is_empty() {
+                name.clone()
+            } else {
+                display_name
+            },
+            object_name: if object_name.is_empty() {
+                "LocalSystem".to_string()
+            } else {
+                object_name
+            },
+            description: reg_read_string(&sk, "Description"),
+            group: reg_read_string(&sk, "Group"),
+            service_type,
+            start: reg_read_dword(&sk, "Start"),
+            error_control: reg_read_dword(&sk, "ErrorControl"),
+            tag: reg_read_dword(&sk, "Tag"),
+            delayed: reg_read_dword(&sk, "DelayedAutostart"),
+            sid_type: reg_read_dword(&sk, "ServiceSidType"),
+            failure_flag: reg_read_dword(&sk, "FailureActionsOnNonCrashFailures"),
+            failure_actions,
+            depend,
+            privileges,
+            driver: matches!(service_type, Some(1) | Some(2)),
+            file: Path::new(&exe)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+        });
+    }
+    found
+}
+
+// ------------------------------------------------------------------- MSI
+
+fn pack_guid(guid: &str) -> Option<String> {
+    let s: String = guid
+        .trim()
+        .trim_matches(['{', '}'])
+        .chars()
+        .filter(|c| *c != '-')
+        .collect();
+    if s.len() != 32 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rev = |part: &str| part.chars().rev().collect::<String>();
+    let mut out = String::new();
+    out.push_str(&rev(&s[0..8]));
+    out.push_str(&rev(&s[8..12]));
+    out.push_str(&rev(&s[12..16]));
+    for i in (16..32).step_by(2) {
+        out.push_str(&rev(&s[i..i + 2]));
+    }
+    Some(out.to_uppercase())
+}
+
+fn unpack_guid(packed: &str) -> Option<String> {
+    let p = packed.to_uppercase();
+    if p.len() != 32 || !p.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let rev = |part: &str| part.chars().rev().collect::<String>();
+    let mut s = String::new();
+    s.push_str(&rev(&p[0..8]));
+    s.push_str(&rev(&p[8..12]));
+    s.push_str(&rev(&p[12..16]));
+    for i in (16..32).step_by(2) {
+        s.push_str(&rev(&p[i..i + 2]));
+    }
+    Some(format!(
+        "{{{}-{}-{}-{}-{}}}",
+        &s[0..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..32]
+    ))
+}
+
+fn is_msi_app(app_info: &AppInfo) -> bool {
+    let key = app_info.uninstall_key.trim();
+    let guid = Regex::new(r"^\{[0-9a-fA-F-]{36}\}$").unwrap();
+    guid.is_match(key) || app_info.uninstall_string.to_lowercase().contains("msiexec")
+}
+
+#[derive(Default)]
+struct InstallProps {
+    local_package: String,
+    display_name: String,
+    display_version: String,
+}
+
+fn msi_install_properties(product_code: &str) -> Option<InstallProps> {
+    let packed = pack_guid(product_code)?;
+    let root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData";
+    let mut sids = Vec::new();
+    if let Some(k) = open_key(HKEY_LOCAL_MACHINE, root) {
+        for sid in k.enum_keys().flatten() {
+            sids.push(sid);
+        }
+    }
+    if sids.is_empty() {
+        sids.push("S-1-5-18".to_string());
+    }
+    if let Some(pos) = sids.iter().position(|s| s == "S-1-5-18") {
+        let sid = sids.remove(pos);
+        sids.insert(0, sid);
+    }
+    for sid in sids {
+        let path = format!(r"{}\{}\Products\{}\InstallProperties", root, sid, packed);
+        let Some(k) = open_key(HKEY_LOCAL_MACHINE, &path) else {
+            continue;
+        };
+        return Some(InstallProps {
+            local_package: reg_read_string(&k, "LocalPackage"),
+            display_name: reg_read_string(&k, "DisplayName"),
+            display_version: reg_read_string(&k, "DisplayVersion"),
+        });
+    }
+    None
+}
+
+pub fn find_msi_product(app_info: &AppInfo) -> Option<MsiProduct> {
+    let mut candidates: Vec<String> = Vec::new();
+    let key = app_info.uninstall_key.trim();
+    let guid = Regex::new(r"^\{[0-9a-fA-F-]{36}\}$").unwrap();
+    if guid.is_match(key) {
+        candidates.push(key.to_string());
+        if msi_install_properties(key).is_none() {
+            candidates.pop();
+        }
+    }
+
+    let name = app_info.name.trim().to_lowercase();
+    let mut packed_keys = Vec::new();
+    for (hive, root) in [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes\Installer\Products"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SOFTWARE\WOW6432Node\Classes\Installer\Products",
+        ),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Classes\Installer\Products"),
+    ] {
+        let Some(k) = open_key(hive, root) else {
+            continue;
+        };
+        for sub in k.enum_keys().flatten() {
+            let Some(sk) = open_key(hive, &format!(r"{}\{}", root, sub)) else {
+                continue;
+            };
+            let pname = reg_read_string(&sk, "ProductName");
+            if pname.trim().to_lowercase() == name {
+                packed_keys.push(sub);
+            }
+        }
+    }
+    for packed in packed_keys {
+        if let Some(code) = unpack_guid(&packed) {
+            if !candidates.contains(&code) {
+                candidates.push(code);
+            }
+        }
+    }
+
+    for code in candidates {
+        let Some(props) = msi_install_properties(&code) else {
+            continue;
+        };
+        let msi = props.local_package;
+        if msi.is_empty() || !Path::new(&msi).is_file() {
+            continue;
+        }
+        let mut transforms = Vec::new();
+        let stem = Path::new(&msi).with_extension("mst");
+        if stem.is_file() {
+            transforms.push(stem.to_string_lossy().to_string());
+        }
+        let in_dir = Path::new(&msi)
+            .parent()
+            .unwrap_or(Path::new("."))
+            .join(format!("{}.mst", code));
+        if in_dir.is_file() {
+            transforms.push(in_dir.to_string_lossy().to_string());
+        }
+        return Some(MsiProduct {
+            product_code: code,
+            msi,
+            transforms,
+            display_name: props.display_name,
+            version: props.display_version,
+        });
+    }
+    None
+}
+
+pub fn msi_is_selfcontained(msi_path: &str, log: &Log) -> bool {
+    let tmp = core::workflow_dir("msi_check");
+    let _ = fs::remove_dir_all(&tmp);
+    core::ensure_dir(&tmp);
+    log("Checking that the cached MSI is self-contained (this takes a moment)...");
+    let command = format!("ACTION=ADMIN TARGETDIR=\"{}\"", tmp.to_string_lossy());
+    let code = unsafe {
+        MsiSetInternalUI(INSTALLUILEVEL_NONE, None);
+        MsiInstallProductW(&HSTRING::from(msi_path), &HSTRING::from(command))
+    };
+    let count = core::file_count(&tmp);
+    let _ = fs::remove_dir_all(&tmp);
+    if matches!(code, 0 | 3010 | 1641) && count > 0 {
+        log(&format!(
+            "Cached MSI is self-contained ({} files) - the setup will use it.",
+            count
+        ));
+        true
+    } else {
+        log(&format!(
+            "Cached MSI needs its original source (code {}, {} files) - using file capture.",
+            code, count
+        ));
+        false
+    }
+}
+
+// -------------------------------------------------------- environment vars
+
+pub fn find_env_vars(folder: &str, log: &Log) -> Vec<EnvVar> {
+    let folder = core::normalize_path(Path::new(folder))
+        .to_string_lossy()
+        .to_string();
+    if folder.is_empty() {
+        return Vec::new();
+    }
+    let base = folder.trim_end_matches('\\').to_lowercase();
+    let mut out = Vec::new();
+    for (hive, path, scope) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            "machine",
+        ),
+        (HKEY_CURRENT_USER, r"Environment", "user"),
+    ] {
+        let Some(k) = open_key(hive, path) else {
+            continue;
+        };
+        for (name, rv) in k.enum_values().flatten() {
+            if rv.vtype != REG_SZ && rv.vtype != REG_EXPAND_SZ {
+                continue;
+            }
+            let val = raw_to_string(&rv);
+            if val.is_empty() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case("path") {
+                let mut entries = Vec::new();
+                for part in val.split(';') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let p = core::normalize_path(Path::new(&core::expand_env_vars(part)))
+                        .to_string_lossy()
+                        .to_string();
+                    let low = p.to_lowercase();
+                    if low == base || low.starts_with(&format!("{}\\", base)) {
+                        if let Some(rel) = core::rel_if_inside(Path::new(&folder), Path::new(&p)) {
+                            entries.push(rel.to_string_lossy().to_string());
+                        }
+                    }
+                }
+                if !entries.is_empty() {
+                    out.push(EnvVar {
+                        kind: "path".to_string(),
+                        scope: scope.to_string(),
+                        name: "Path".to_string(),
+                        value: None,
+                        original: None,
+                        entries: Some(entries),
+                    });
+                }
+            } else {
+                let expanded = core::expand_env_vars(&val).to_lowercase();
+                if expanded.contains(&base) {
+                    out.push(EnvVar {
+                        kind: "value".to_string(),
+                        scope: scope.to_string(),
+                        name,
+                        value: Some(val),
+                        original: Some(folder.clone()),
+                        entries: None,
+                    });
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        log(&format!("Environment variables: {}", out.len()));
+    }
+    out
+}
+
+// ------------------------------------------------------ scheduled tasks
+
+fn com_ready() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+fn task_folder_of(path: &str) -> String {
+    match path.rfind('\\') {
+        Some(0) => "\\".to_string(),
+        Some(pos) => format!("{}\\", &path[..pos]),
+        None => "\\".to_string(),
+    }
+}
+
+fn safe_task_file(path: &str, name: &str) -> String {
+    let mut file: String = format!("{}{}", path, name)
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            other => other,
+        })
+        .collect();
+    if !file.to_lowercase().ends_with(".xml") {
+        file.push_str(".xml");
+    }
+    file.chars().take(120).collect()
+}
+
+fn collect_tasks(
+    folder: &ITaskFolder,
+    base: &str,
+    dest_dir: &Path,
+    out: &mut Vec<TaskInfo>,
+    log: &Log,
+    depth: usize,
+) {
+    unsafe {
+        if let Ok(tasks) = folder.GetTasks(TASK_ENUM_HIDDEN.0) {
+            if let Ok(count) = tasks.Count() {
+                for i in 0..count {
+                    let Ok(task) = tasks.get_Item(&VARIANT::from(i)) else {
+                        continue;
+                    };
+                    let Ok(xml) = task.Xml() else {
+                        continue;
+                    };
+                    let xml_text = xml.to_string();
+                    if !xml_text.to_lowercase().contains(base) {
+                        continue;
+                    }
+                    let name = task.Name().map(|n| n.to_string()).unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let full_path = task.Path().map(|p| p.to_string()).unwrap_or_default();
+                    let path = task_folder_of(&full_path);
+                    let file = safe_task_file(&path, &name);
+                    if fs::write(dest_dir.join(&file), xml_text.as_bytes()).is_ok() {
+                        out.push(TaskInfo { name, path, file });
+                    }
+                }
+            }
+        }
+        if depth >= 3 {
+            return;
+        }
+        if let Ok(folders) = folder.GetFolders(0) {
+            if let Ok(count) = folders.Count() {
+                for i in 0..count {
+                    if let Ok(sub) = folders.get_Item(&VARIANT::from(i)) {
+                        collect_tasks(&sub, base, dest_dir, out, log, depth + 1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn find_scheduled_tasks(folder: &str, dest_dir: &Path, log: &Log) -> Vec<TaskInfo> {
+    let folder = core::normalize_path(Path::new(folder))
+        .to_string_lossy()
+        .to_string();
+    if folder.is_empty() || !dest_dir.is_dir() {
+        return Vec::new();
+    }
+    let base = folder.trim_end_matches('\\').to_lowercase();
+    com_ready();
+    let mut out = Vec::new();
+    unsafe {
+        let service: ITaskService =
+            match CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) {
+                Ok(service) => service,
+                Err(e) => {
+                    log(&format!("Task Scheduler unavailable: {}", e));
+                    return Vec::new();
+                }
+            };
+        let empty = VARIANT::default();
+        if let Err(e) = service.Connect(&empty, &empty, &empty, &empty) {
+            log(&format!("Task Scheduler connect failed: {}", e));
+            return Vec::new();
+        }
+        match service.GetFolder(&BSTR::from("\\")) {
+            Ok(root) => collect_tasks(&root, &base, dest_dir, &mut out, log, 0),
+            Err(e) => log(&format!("Cannot open the task folder: {}", e)),
+        }
+    }
+    if !out.is_empty() {
+        log(&format!("Scheduled tasks: {}", out.len()));
+    }
+    out
+}
+
+// -------------------------------------------------------------- firewall
+
+fn firewall_profiles(mask: i32) -> String {
+    if mask <= 0 || mask == NET_FW_PROFILE2_ALL.0 {
+        return "Any".to_string();
+    }
+    let mut names = Vec::new();
+    if mask & NET_FW_PROFILE2_DOMAIN.0 != 0 {
+        names.push("Domain");
+    }
+    if mask & NET_FW_PROFILE2_PRIVATE.0 != 0 {
+        names.push("Private");
+    }
+    if mask & NET_FW_PROFILE2_PUBLIC.0 != 0 {
+        names.push("Public");
+    }
+    if names.is_empty() {
+        "Any".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn firewall_protocol(value: i32) -> String {
+    match value {
+        6 => "TCP".to_string(),
+        17 => "UDP".to_string(),
+        1 => "ICMPv4".to_string(),
+        58 => "ICMPv6".to_string(),
+        256 | 0 => "Any".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn ports(value: BSTR) -> String {
+    let text = value.to_string();
+    let text = text.trim();
+    if text.is_empty() || text == "*" || text.eq_ignore_ascii_case("any") {
+        "Any".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+pub fn find_firewall_rules(folder: &str, log: &Log) -> Vec<FirewallRule> {
+    let folder = core::normalize_path(Path::new(folder))
+        .to_string_lossy()
+        .to_string();
+    if folder.is_empty() {
+        return Vec::new();
+    }
+    let base = folder.trim_end_matches('\\').to_lowercase();
+    com_ready();
+    let mut out: Vec<FirewallRule> = Vec::new();
+    let mut seen = HashSet::new();
+    unsafe {
+        let policy: INetFwPolicy2 =
+            match CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER) {
+                Ok(policy) => policy,
+                Err(e) => {
+                    log(&format!("Windows Firewall unavailable: {}", e));
+                    return Vec::new();
+                }
+            };
+        let rules = match policy.Rules() {
+            Ok(rules) => rules,
+            Err(e) => {
+                log(&format!("Windows Firewall rules unavailable: {}", e));
+                return Vec::new();
+            }
+        };
+        let Ok(unknown) = rules._NewEnum() else {
+            return Vec::new();
+        };
+        let Ok(enumerator) = unknown.cast::<IEnumVARIANT>() else {
+            return Vec::new();
+        };
+        loop {
+            let mut item = [VARIANT::default()];
+            let mut fetched = 0u32;
+            let hr = enumerator.Next(&mut item, &mut fetched);
+            if hr.is_err() || fetched == 0 {
+                break;
+            }
+            let rule = match windows::core::IUnknown::try_from(&item[0])
+                .map(|unknown| unknown.cast::<INetFwRule>())
+            {
+                Ok(Ok(rule)) => rule,
+                _ => continue,
+            };
+            let Ok(program) = rule.ApplicationName() else {
+                continue;
+            };
+            let program = program.to_string();
+            if program.is_empty() {
+                continue;
+            }
+            let program_low = program.to_lowercase();
+            if program_low != base && !program_low.starts_with(&format!("{}\\", base)) {
+                continue;
+            }
+            let name = rule.Name().map(|n| n.to_string()).unwrap_or_default();
+            if name.is_empty() {
+                continue;
+            }
+            let direction = match rule.Direction() {
+                Ok(dir) if dir.0 == NET_FW_RULE_DIR_IN.0 => "Inbound",
+                _ => "Outbound",
+            };
+            let action = match rule.Action() {
+                Ok(action) if action.0 == 0 => "Block",
+                _ => "Allow",
+            };
+            let enabled = rule
+                .Enabled()
+                .map(|value| if value.0 != 0 { "True" } else { "False" })
+                .unwrap_or("True");
+            let profile = rule
+                .Profiles()
+                .map(firewall_profiles)
+                .unwrap_or_else(|_| "Any".to_string());
+            let protocol = rule
+                .Protocol()
+                .map(firewall_protocol)
+                .unwrap_or_else(|_| "Any".to_string());
+            let local_port = rule
+                .LocalPorts()
+                .map(ports)
+                .unwrap_or_else(|_| "Any".to_string());
+            let remote_port = rule
+                .RemotePorts()
+                .map(ports)
+                .unwrap_or_else(|_| "Any".to_string());
+            let program_rel = program[base.len()..].to_string();
+            let key = format!(
+                "{}|{}|{}|{}|{}|{}",
+                name, direction, program_rel, protocol, local_port, remote_port
+            );
+            if seen.insert(key) {
+                out.push(FirewallRule {
+                    name,
+                    direction: direction.to_string(),
+                    action: action.to_string(),
+                    enabled: enabled.to_string(),
+                    profile,
+                    protocol,
+                    localport: local_port,
+                    remoteport: remote_port,
+                    program: program_rel,
+                });
+            }
+        }
+    }
+    if !out.is_empty() {
+        log(&format!("Firewall rules: {}", out.len()));
+    }
+    out
+}
+
+// ---------------------------------------------------------------- drivers
+
+pub fn find_drivers_for_app(
+    app: &str,
+    publisher: &str,
+    _folder: &str,
+    log: &Log,
+) -> Vec<DriverInfo> {
+    let sysroot = env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+    let drv_dir = Path::new(&sysroot).join("System32").join("drivers");
+    let low = drv_dir.to_string_lossy().to_lowercase();
+    let tokens: Vec<String> = Regex::new(r"[\s\-_,.]+")
+        .unwrap()
+        .split(&format!("{} {}", app, publisher))
+        .filter(|t| t.len() >= 4)
+        .map(|t| t.to_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let Some(root) = open_key(HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Services") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for name in root.enum_keys().flatten() {
+        let Some(sk) = open_key(
+            HKEY_LOCAL_MACHINE,
+            &format!(r"SYSTEM\CurrentControlSet\Services\{}", name),
+        ) else {
+            continue;
+        };
+        let (Some(stype), img) = (
+            reg_read_dword(&sk, "Type"),
+            reg_read_string(&sk, "ImagePath"),
+        ) else {
+            continue;
+        };
+        if stype != 1 && stype != 2 {
+            continue;
+        }
+        let (exe, _) = split_image_path(&img);
+        let exe = exe.replace(r"\SystemRoot\", &format!("{}\\", sysroot));
+        let exe = core::normalize_path(Path::new(&core::expand_env_vars(&exe)))
+            .to_string_lossy()
+            .to_string();
+        let exe_low = exe.to_lowercase();
+        if !exe_low.starts_with(&format!("{}\\", low)) {
+            continue;
+        }
+        let mut blob = format!("{} {}", name, exe).to_lowercase();
+        blob.push(' ');
+        blob.push_str(&reg_read_string(&sk, "DisplayName").to_lowercase());
+        blob.push(' ');
+        blob.push_str(&reg_read_string(&sk, "Description").to_lowercase());
+        if !tokens.iter().any(|t| blob.contains(t)) {
+            continue;
+        }
+        if !Path::new(&exe).is_file() || !exe_lower_ends_with_sys(&exe) {
+            continue;
+        }
+        out.push(DriverInfo {
+            name: name.clone(),
+            sys: exe.clone(),
+            file: Path::new(&exe)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            display_name: name,
+        });
+        if out.len() >= 8 {
+            break;
+        }
+    }
+    if !out.is_empty() {
+        log(&format!(
+            "Kernel drivers: {}",
+            out.iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    out
+}
+
+fn exe_lower_ends_with_sys(exe: &str) -> bool {
+    exe.to_lowercase().ends_with(".sys")
+}
+
+// ------------------------------------------------------- Classes registry
+
+struct ClassScan {
+    count: usize,
+    hits: Vec<String>,
+    seen: HashSet<String>,
+    start: Instant,
+    budget: Duration,
+    max_keys: usize,
+    max_hits: usize,
+    needle: String,
+    skip: Vec<&'static str>,
+}
+
+fn walk_classes(hive: HKEY, rel: &str, depth: usize, tag: &str, scan: &mut ClassScan) {
+    if depth > 6
+        || scan.count >= scan.max_keys
+        || scan.hits.len() >= scan.max_hits
+        || scan.start.elapsed() > scan.budget
+    {
+        return;
+    }
+    let Some(key) = RegKey::predef(hive)
+        .open_subkey_with_flags(rel, KEY_READ)
+        .ok()
+    else {
+        return;
+    };
+    scan.count += 1;
+    let rel_low = rel.to_lowercase();
+    let mut matched_here = false;
+    for (_name, rv) in key.enum_values().flatten() {
+        if let Some(s) = {
+            let v = raw_to_string(&rv);
+            if v.is_empty() {
+                None
+            } else {
+                Some(v)
+            }
+        } {
+            if core::expand_env_vars(&s)
+                .to_lowercase()
+                .contains(&scan.needle)
+            {
+                if !scan.skip.iter().any(|s| rel_low.contains(s)) {
+                    let full = format!("{}\\{}", tag, rel);
+                    if scan.seen.insert(full.clone()) {
+                        scan.hits.push(full);
+                    }
+                }
+                matched_here = true;
+                break;
+            }
+        }
+    }
+    let _ = matched_here;
+    let subs: Vec<String> = key.enum_keys().flatten().collect();
+    drop(key);
+    for s in subs {
+        walk_classes(hive, &format!("{}\\{}", rel, s), depth + 1, tag, scan);
+        if scan.hits.len() >= scan.max_hits
+            || scan.count >= scan.max_keys
+            || scan.start.elapsed() > scan.budget
+        {
+            break;
+        }
+    }
+}
+
+pub fn find_class_registry_refs(folder: &str, log: &Log) -> Vec<String> {
+    let folder = core::normalize_path(Path::new(folder))
+        .to_string_lossy()
+        .to_string();
+    if folder.is_empty() {
+        return Vec::new();
+    }
+    let mut scan = ClassScan {
+        count: 0,
+        hits: Vec::new(),
+        seen: HashSet::new(),
+        start: Instant::now(),
+        budget: Duration::from_secs(25),
+        max_keys: 40000,
+        max_hits: 25,
+        needle: folder.to_lowercase(),
+        skip: vec![
+            "muicache",
+            "recentdocs",
+            "\\shell\\",
+            "\\mru",
+            "\\installer\\",
+            "\\windows\\currentversion\\explorer",
+            "\\appdata\\",
+            "\\temporary",
+        ],
+    };
+    for (hive, root, tag) in [
+        (HKEY_LOCAL_MACHINE, r"SOFTWARE\Classes", "HKLM"),
+        (HKEY_CURRENT_USER, r"SOFTWARE\Classes", "HKCU"),
+    ] {
+        walk_classes(hive, root, 0, tag, &mut scan);
+    }
+    if !scan.hits.is_empty() {
+        log(&format!(
+            "Extra registry keys referencing the app: {}",
+            scan.hits.len()
+        ));
+    }
+    scan.hits
+}
+
+// ------------------------------------------------------- registry candidates
+
+fn clean_reg_text(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '_' | ' ' | '.' | '-'))
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn candidate_registry_keys(app_info: &AppInfo) -> Vec<String> {
+    let mut keys = Vec::new();
+    let name = &app_info.name;
+    let publisher = &app_info.publisher;
+    let loc = &app_info.install_location;
+
+    if !app_info.reg_path.is_empty() {
+        keys.push(app_info.reg_path.clone());
+    } else if !app_info.uninstall_key.is_empty() {
+        keys.push(format!(
+            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}",
+            app_info.uninstall_key
+        ));
+    }
+
+    if let Some(main) = detect_main_exe(app_info, None) {
+        let exe_name = Path::new(&main)
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !exe_name.is_empty() {
+            keys.push(format!(
+                r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{}",
+                exe_name
+            ));
+        }
+    }
+
+    let name_tok = clean_reg_text(name).to_lowercase();
+    let pub_tok = clean_reg_text(publisher).to_lowercase();
+    let name_words: Vec<String> = Regex::new(r"[\s\-_,.]+")
+        .unwrap()
+        .split(name)
+        .filter(|w| w.len() >= 4)
+        .map(|w| w.to_lowercase())
+        .collect();
+    if !pub_tok.is_empty() || !name_tok.is_empty() {
+        if let Some(root) = open_key(HKEY_LOCAL_MACHINE, "SOFTWARE") {
+            for sub in root.enum_keys().flatten() {
+                let low = sub.to_lowercase();
+                if (!pub_tok.is_empty() && low.contains(&pub_tok))
+                    || (!loc.is_empty() && low.contains(&loc.to_lowercase()))
+                    || name_words.iter().any(|w| w == &low)
+                {
+                    keys.push(format!(r"HKLM\SOFTWARE\{}", sub));
+                }
+            }
+        }
+    }
+    keys
+}
+
+pub fn key_exists(full_path: &str) -> bool {
+    let roots: [(&str, HKEY); 4] = [
+        ("HKLM", HKEY_LOCAL_MACHINE),
+        ("HKCU", HKEY_CURRENT_USER),
+        ("HKCR", HKEY_CLASSES_ROOT),
+        ("HKU", HKEY_USERS),
+    ];
+    let upper = full_path.to_uppercase();
+    for (prefix, root) in roots {
+        if upper.starts_with(&format!("{}\\", prefix)) {
+            let sub = &full_path[prefix.len() + 1..];
+            return RegKey::predef(root)
+                .open_subkey_with_flags(sub, KEY_READ)
+                .is_ok();
+        }
+    }
+    false
+}
+
+fn reg_target(full_path: &str) -> Option<(HKEY, RegRoot, String, String)> {
+    let text = full_path.trim().trim_end_matches('\\');
+    let (hive, rest) = text.split_once('\\')?;
+    let rest = rest.trim_start_matches('\\').to_string();
+    match hive.to_uppercase().as_str() {
+        "HKLM" => Some((HKEY_LOCAL_MACHINE, RegRoot::Hklm, rest.clone(), rest)),
+        "HKCU" => Some((HKEY_CURRENT_USER, RegRoot::Hkcu, rest.clone(), rest)),
+        "HKCR" => {
+            let write = if rest.is_empty() {
+                r"SOFTWARE\Classes".to_string()
+            } else {
+                format!(r"SOFTWARE\Classes\{}", rest)
+            };
+            Some((HKEY_CLASSES_ROOT, RegRoot::Hklm, rest, write))
+        }
+        _ => None,
+    }
+}
+
+fn is_uninstall_path(path: &str) -> bool {
+    let low = path.to_lowercase();
+    low.starts_with(r"software\microsoft\windows\currentversion\uninstall\")
+        || low.starts_with(r"software\wow6432node\microsoft\windows\currentversion\uninstall\")
+}
+
+fn value_kind(rv: &RegValue) -> RegValueKind {
+    match rv.vtype {
+        REG_SZ => RegValueKind::Sz(raw_to_string(rv)),
+        REG_EXPAND_SZ => RegValueKind::ExpandSz(raw_to_string(rv)),
+        REG_MULTI_SZ => RegValueKind::MultiSz(multi_string(rv)),
+        REG_DWORD => reg_dword(rv)
+            .map(RegValueKind::Dword)
+            .unwrap_or_else(|| RegValueKind::Binary(rv.bytes.to_vec())),
+        REG_QWORD => {
+            if rv.bytes.len() >= 8 {
+                let mut buf = [0u8; 8];
+                buf.copy_from_slice(&rv.bytes[..8]);
+                RegValueKind::Qword(u64::from_le_bytes(buf))
+            } else {
+                RegValueKind::Binary(rv.bytes.to_vec())
+            }
+        }
+        _ => RegValueKind::Binary(rv.bytes.to_vec()),
+    }
+}
+
+fn collect_reg(
+    hk: HKEY,
+    read_path: &str,
+    write_path: &str,
+    root: RegRoot,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<RegKeyData>,
+) {
+    if depth > 16 || *budget == 0 || is_uninstall_path(write_path) {
+        return;
+    }
+    *budget -= 1;
+    let Ok(key) = RegKey::predef(hk).open_subkey_with_flags(read_path, KEY_READ | KEY_WOW64_64KEY)
+    else {
+        return;
+    };
+    let values: Vec<RegValueData> = key
+        .enum_values()
+        .flatten()
+        .map(|(name, rv)| RegValueData {
+            name,
+            value: value_kind(&rv),
+        })
+        .collect();
+    if !values.is_empty() {
+        out.push(RegKeyData {
+            root,
+            path: write_path.to_string(),
+            values,
+        });
+    }
+    let children: Vec<String> = key.enum_keys().flatten().collect();
+    drop(key);
+    for child in children {
+        let read = if read_path.is_empty() {
+            child.clone()
+        } else {
+            format!("{}\\{}", read_path, child)
+        };
+        let write = if write_path.is_empty() {
+            child.clone()
+        } else {
+            format!("{}\\{}", write_path, child)
+        };
+        collect_reg(hk, &read, &write, root, depth + 1, budget, out);
+    }
+}
+
+/// Read a registry tree natively, producing structured data for the manifest.
+pub fn export_reg_key(full_path: &str, log: &Log) -> Vec<RegKeyData> {
+    if !key_exists(full_path) {
+        log(&format!(
+            " - registry key not present, skipped: {}",
+            full_path
+        ));
+        return Vec::new();
+    }
+    let Some((hk, root, read_path, write_path)) = reg_target(full_path) else {
+        log(&format!(
+            " - registry hive not supported, skipped: {}",
+            full_path
+        ));
+        return Vec::new();
+    };
+    if is_uninstall_path(&write_path) {
+        log(&format!(
+            " - uninstall entry skipped (the setup writes its own): {}",
+            full_path
+        ));
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut budget = 8192usize;
+    collect_reg(hk, &read_path, &write_path, root, 0, &mut budget, &mut out);
+    if out.is_empty() {
+        log(&format!(" - no readable values under {}", full_path));
+    } else {
+        log(&format!(
+            " - captured {} key(s) below {}",
+            out.len(),
+            full_path
+        ));
+    }
+    out
+}
+
+// ---------------------------------------------------------------- copy utils
+
+fn copy_tree(src: &Path, dst: &Path, log: &Log) -> bool {
+    core::ensure_dir(dst);
+    let mut ok = true;
+    let mut failures = 0usize;
+    for entry in walkdir::WalkDir::new(src)
+        .into_iter()
+        .filter_map(Result::ok)
+    {
+        let rel = match entry.path().strip_prefix(src) {
+            Ok(rel) if !rel.as_os_str().is_empty() => rel,
+            _ => continue,
+        };
+        let target = dst.join(rel);
+        if entry.file_type().is_dir() {
+            let _ = fs::create_dir_all(&target);
+            continue;
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(e) = fs::copy(entry.path(), &target) {
+            ok = false;
+            failures += 1;
+            if failures <= 10 {
+                log(&format!(
+                    "WARNING: could not copy {} ({})",
+                    entry.path().display(),
+                    e
+                ));
+            }
+        }
+    }
+    if failures > 10 {
+        log(&format!(
+            "WARNING: {} more file(s) could not be copied.",
+            failures - 10
+        ));
+    }
+    ok
+}
+
+fn copy_into(src: &str, payload: &Path, rel_name: &str, log: &Log, copied: &mut usize) {
+    if src.is_empty() || !Path::new(src).is_dir() {
+        return;
+    }
+    let dst = payload.join(rel_name);
+    let display = if rel_name == "." {
+        "$INSTDIR".to_string()
+    } else {
+        format!("$INSTDIR\\{}", rel_name.replace('/', "\\"))
+    };
+    log(&format!("Copying {} -> {}", src, display));
+    if copy_tree(Path::new(src), &dst, log) {
+        *copied += 1;
+    } else {
+        log(&format!(
+            "WARNING: some files could not be copied from {}",
+            src
+        ));
+    }
+}
+
+// ------------------------------------------------------------- capture flow
+
+#[allow(clippy::too_many_arguments)]
+pub fn capture_app(
+    app_info: &AppInfo,
+    out_exe: &Path,
+    app_display: &str,
+    scope: &str,
+    include_appdata: bool,
+    create_shortcuts: bool,
+    reg_keys: Option<Vec<String>>,
+    log: &Log,
+    install_folder: Option<String>,
+) -> Result<String, String> {
+    let app = if app_display.trim().is_empty() {
+        app_info.name.clone()
+    } else {
+        app_display.to_string()
+    };
+    let mut scope = scope.to_string();
+    let loc = install_folder
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let g = guess_install_folder(app_info);
+            if g.is_empty() {
+                None
+            } else {
+                Some(g)
+            }
+        })
+        .unwrap_or_default();
+    if !loc.is_empty() {
+        log(&format!("Install folder: {}", loc));
+    }
+
+    // Preferred path for MSI apps: reinstall the original cached package.
+    if is_msi_app(app_info) {
+        if let Some(msi) = find_msi_product(app_info) {
+            log(&format!(
+                "Windows Installer product found: {}",
+                msi.product_code
+            ));
+            log(&format!("Cached package: {}", msi.msi));
+            if msi_is_selfcontained(&msi.msi, log) {
+                log("Building an exact installer from the original MSI.");
+                let opts = setup::SetupOptions {
+                    app_name: app,
+                    publisher: if app_info.publisher.is_empty() {
+                        app_info.name.clone()
+                    } else {
+                        app_info.publisher.clone()
+                    },
+                    version: if app_info.version.is_empty() {
+                        msi.version.clone()
+                    } else {
+                        app_info.version.clone()
+                    },
+                    scope: "admin".to_string(),
+                    out_exe: out_exe.to_path_buf(),
+                    msi: Some(msi),
+                    icon_source: detect_main_exe(app_info, None).map(PathBuf::from),
+                    ..Default::default()
+                };
+                setup::build_setup(opts, log)?;
+                return Ok(out_exe.to_string_lossy().to_string());
+            }
+        } else {
+            log("No cached MSI found - using file capture.");
+        }
+    }
+
+    let work = core::workflow_dir("capture");
+    let payload = work.join("payload");
+    let _ = fs::remove_dir_all(&payload);
+    core::ensure_dir(&payload);
+    let mut copied = 0usize;
+
+    copy_into(&loc, &payload, ".", log, &mut copied);
+
+    let app_name_safe = clean_reg_text(&app);
+    if include_appdata {
+        for (var, rel) in [
+            ("APPDATA", "AppData\\Roaming"),
+            ("LOCALAPPDATA", "AppData\\Local"),
+        ] {
+            if let Ok(base) = env::var(var) {
+                if base.is_empty() {
+                    continue;
+                }
+                let cand = Path::new(&base).join(&app_name_safe);
+                if cand.is_dir() {
+                    copy_into(
+                        &cand.to_string_lossy(),
+                        &payload,
+                        &format!("{}\\{}", rel, app_name_safe),
+                        log,
+                        &mut copied,
+                    );
+                }
+            }
+        }
+    }
+
+    core::purge_unreadable(&payload, Some(log));
+
+    // Registry capture.
+    let keys = reg_keys.unwrap_or_else(|| candidate_registry_keys(app_info));
+    let mut exported: Vec<RegKeyData> = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    if !keys.is_empty() {
+        log("Capturing registry:");
+    }
+    let mut add_registry = |full: &str, exported: &mut Vec<RegKeyData>| {
+        let data = export_reg_key(full, log);
+        for key in data {
+            if seen_keys.insert(format!("{:?}\\{}", key.root, key.path.to_lowercase())) {
+                exported.push(key);
+            }
+        }
+    };
+    for full in &keys {
+        add_registry(full, &mut exported);
+    }
+
+    // Class registrations that point at the install folder (bounded scan).
+    if !loc.is_empty() && Path::new(&loc).is_dir() {
+        let extra = find_class_registry_refs(&loc, log);
+        let mut known: HashSet<String> = keys.iter().map(|k| k.to_uppercase()).collect();
+        for full in extra {
+            if !known.insert(full.to_uppercase()) {
+                continue;
+            }
+            add_registry(&full, &mut exported);
+        }
+    }
+
+    if !keys.is_empty() || !exported.is_empty() {
+        log(&format!("Registry captured: {} key(s)", exported.len()));
+    }
+
+    let total_payload = core::file_count(&payload);
+    if total_payload == 0 && exported.is_empty() {
+        return Err(
+            "Nothing captured. The app did not expose an install folder or registry keys \
+             (installer may keep files under Program Files only in the running service). \
+             Try another application."
+                .to_string(),
+        );
+    }
+
+    let main_exe = detect_main_exe(app_info, if loc.is_empty() { None } else { Some(&loc) });
+    let main_rel = main_exe.as_deref().and_then(|exe| {
+        if !loc.is_empty() && Path::new(exe).is_absolute() {
+            core::rel_if_inside(Path::new(&loc), Path::new(exe))
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        } else {
+            None
+        }
+    });
+
+    let services = if loc.is_empty() {
+        Vec::new()
+    } else {
+        find_services_for_folder(&loc)
+    };
+    if !services.is_empty() {
+        log(&format!(
+            "Captured {} Windows service(s): {}",
+            services.len(),
+            services
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        if scope != "admin" {
+            log("Service apps need administrator rights - installer will ask for them.");
+            scope = "admin".to_string();
+        }
+    }
+
+    let mut drivers: Vec<DriverInfo> = Vec::new();
+    let mut tasks: Vec<TaskInfo> = Vec::new();
+    let mut firewall: Vec<FirewallRule> = Vec::new();
+    let mut env_vars: Vec<EnvVar> = Vec::new();
+    if !loc.is_empty() && Path::new(&loc).is_dir() {
+        drivers = find_drivers_for_app(&app, &app_info.publisher, &loc, log);
+        if !drivers.is_empty() {
+            let drv_dir = payload.join("_pusa").join("drivers");
+            core::ensure_dir(&drv_dir);
+            let mut staged = Vec::new();
+            for d in drivers {
+                match fs::copy(&d.sys, drv_dir.join(&d.file)) {
+                    Ok(_) => staged.push(d),
+                    Err(e) => log(&format!(
+                        "WARNING: could not copy driver {} ({})",
+                        d.file, e
+                    )),
+                }
+            }
+            drivers = staged;
+        }
+        let tasks_dir = payload.join("_pusa").join("tasks");
+        core::ensure_dir(&tasks_dir);
+        tasks = find_scheduled_tasks(&loc, &tasks_dir, log);
+        firewall = find_firewall_rules(&loc, log);
+        env_vars = find_env_vars(&loc, log);
+        if !drivers.is_empty() || !tasks.is_empty() || !firewall.is_empty() || !env_vars.is_empty()
+        {
+            if scope != "admin" {
+                scope = "admin".to_string();
+            }
+        }
+    }
+
+    let mut shortcuts = Vec::new();
+    if create_shortcuts && main_rel.is_some() {
+        shortcuts.push(setup::Shortcut {
+            kind: "startmenu".to_string(),
+            name: app.clone(),
+            target_rel: String::new(),
+            args: String::new(),
+        });
+        shortcuts.push(setup::Shortcut {
+            kind: "desktop".to_string(),
+            name: app.clone(),
+            target_rel: String::new(),
+            args: String::new(),
+        });
+    }
+    if create_shortcuts && main_rel.is_none() {
+        log("Shortcuts requested but no main executable was detected - skipped.");
+    }
+    log(&format!(
+        "Main executable: {}",
+        main_rel.as_deref().unwrap_or("not detected")
+    ));
+
+    let opts = setup::SetupOptions {
+        app_name: app,
+        publisher: if app_info.publisher.is_empty() {
+            app_info.name.clone()
+        } else {
+            app_info.publisher.clone()
+        },
+        version: if app_info.version.is_empty() {
+            "1.0.0.0".to_string()
+        } else {
+            app_info.version.clone()
+        },
+        scope,
+        payload_dir: Some(payload),
+        reg_keys: exported,
+        main_exe_rel: main_rel,
+        icon_rel: None,
+        icon_source: None,
+        uninstall_key: None,
+        shortcuts,
+        out_exe: out_exe.to_path_buf(),
+        services,
+        install_folder: if loc.is_empty() { None } else { Some(loc) },
+        drivers,
+        tasks,
+        firewall,
+        env: env_vars,
+        msi: None,
+    };
+    setup::build_setup(opts, log)?;
+    Ok(out_exe.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_guid_roundtrip() {
+        let guid = "{D0C64307-D24A-4826-8827-F4C339E4063A}";
+        let packed = pack_guid(guid).unwrap();
+        assert_eq!(packed.len(), 32);
+        assert_eq!(unpack_guid(&packed).unwrap(), guid);
+    }
+
+    #[test]
+    fn splits_service_image() {
+        let (exe, args) = split_image_path(r#""C:\Program Files\X\svc.exe" -k run"#);
+        assert_eq!(exe, r"C:\Program Files\X\svc.exe");
+        assert_eq!(args, "-k run");
+    }
+}

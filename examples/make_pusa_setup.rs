@@ -65,7 +65,7 @@ fn run(root: &Path, exe: &Path, out: &Path) -> Result<(), String> {
     let log: core::Log = Arc::new(|line: &str| println!("{line}"));
     let opts = SetupOptions {
         app_name: "PUSA".to_string(),
-        publisher: "PickUsSomeApp".to_string(),
+        publisher: "Amen".to_string(),
         version: env!("CARGO_PKG_VERSION").to_string(),
         scope: "user".to_string(),
         payload_dir: Some(payload),

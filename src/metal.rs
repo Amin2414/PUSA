@@ -55,9 +55,29 @@ pub fn metallic_plate() -> ColorImage {
     ColorImage::new([width as usize, height as usize], pixels)
 }
 
+/// Tone-map the embedded Metallica cover so it can sit behind the GUI without
+/// hiding text. The orange field, black rays and red fist stay recognisable,
+/// but the whole image is compressed into a dark, ember-like range.
+pub fn metallica_cover() -> Option<ColorImage> {
+    let image = image::load_from_memory(include_bytes!("../assets/metallica.png"))
+        .ok()?
+        .to_rgba8();
+    let (width, height) = image.dimensions();
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for (x, y, pixel) in image.enumerate_pixels() {
+        let [r, g, b, _] = pixel.0;
+        let noise = dither(x as usize, y as usize);
+        let channel = |value: u8| {
+            (4.0 + (value as f32 / 255.0).powf(1.15) * 80.0 + noise).clamp(0.0, 255.0) as u8
+        };
+        pixels.push(Color32::from_rgb(channel(r), channel(g), channel(b)));
+    }
+    Some(ColorImage::new([width as usize, height as usize], pixels))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::metallic_plate;
+    use super::{metallic_plate, metallica_cover};
 
     #[test]
     fn plate_is_dark_and_detailed() {
@@ -85,5 +105,25 @@ mod tests {
             "plate lacks detail: stddev {variance}"
         );
         assert!((20.0..80.0).contains(&mean), "plate tone is wrong: {mean}");
+    }
+
+    #[test]
+    fn metallica_cover_is_dark_but_keeps_its_colours() {
+        let image = metallica_cover().expect("embedded cover");
+        assert!(image.width() >= 400 && image.height() >= 400);
+
+        let mean = image
+            .pixels()
+            .iter()
+            .map(|c| c.r() as f32 * 0.2126 + c.g() as f32 * 0.7152 + c.b() as f32 * 0.0722)
+            .sum::<f32>()
+            / image.pixels().len() as f32;
+        assert!(mean < 45.0, "cover is too bright: {mean}");
+
+        let has_warm_pixels = image
+            .pixels()
+            .iter()
+            .any(|c| c.r() as u16 > c.b() as u16 + 18 && c.r() > 24);
+        assert!(has_warm_pixels, "cover lost its orange/red tones");
     }
 }

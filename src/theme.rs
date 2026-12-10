@@ -22,17 +22,19 @@ pub enum ThemeKind {
     Ocean,
     #[default]
     Metallic,
+    Metallica,
     Light,
     Solarized,
     Sand,
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 7] = [
+    pub const ALL: [ThemeKind; 8] = [
         ThemeKind::Dark,
         ThemeKind::Midnight,
         ThemeKind::Ocean,
         ThemeKind::Metallic,
+        ThemeKind::Metallica,
         ThemeKind::Light,
         ThemeKind::Solarized,
         ThemeKind::Sand,
@@ -44,6 +46,7 @@ impl ThemeKind {
             ThemeKind::Midnight => "Midnight",
             ThemeKind::Ocean => "Ocean",
             ThemeKind::Metallic => "Metallic Dark",
+            ThemeKind::Metallica => "Metallica",
             ThemeKind::Light => "Light",
             ThemeKind::Solarized => "Solarized Light",
             ThemeKind::Sand => "Warm Sand",
@@ -53,7 +56,11 @@ impl ThemeKind {
     pub fn is_dark(self) -> bool {
         matches!(
             self,
-            ThemeKind::Dark | ThemeKind::Midnight | ThemeKind::Ocean | ThemeKind::Metallic
+            ThemeKind::Dark
+                | ThemeKind::Midnight
+                | ThemeKind::Ocean
+                | ThemeKind::Metallic
+                | ThemeKind::Metallica
         )
     }
 
@@ -184,6 +191,22 @@ fn palette(theme: ThemeKind) -> Palette {
             border: rgb(0x40, 0x51, 0x59),
             accent: rgb(0x70, 0xba, 0xe8),
         },
+        ThemeKind::Metallica => Palette {
+            // Inspired by the St. Anger cover: charred brown-black metal,
+            // blazing orange highlights and red-hot selection.
+            dark: true,
+            panel: rgb(0x1b, 0x0f, 0x0b),
+            window: rgb(0x2a, 0x14, 0x0d),
+            extreme: rgb(0x0c, 0x05, 0x03),
+            faint: rgb(0x3a, 0x1a, 0x10),
+            widget: rgb(0x4d, 0x1f, 0x12),
+            widget_hover: rgb(0x6b, 0x2a, 0x16),
+            widget_active: rgb(0x8e, 0x34, 0x19),
+            text: rgb(0xff, 0xe4, 0xcf),
+            weak_text: rgb(0xd3, 0xa4, 0x88),
+            border: rgb(0x7a, 0x34, 0x18),
+            accent: rgb(0xff, 0x6b, 0x1a),
+        },
         ThemeKind::Light => Palette {
             dark: false,
             panel: rgb(0xf4, 0xf4, 0xf4),
@@ -296,7 +319,14 @@ mod tests {
     fn metallic_is_a_dark_theme() {
         assert!(ThemeKind::Metallic.is_dark());
         assert_eq!(ThemeKind::Metallic.label(), "Metallic Dark");
-        assert_eq!(ThemeKind::ALL.len(), 7);
+        assert_eq!(ThemeKind::ALL.len(), 8);
+    }
+
+    #[test]
+    fn metallica_is_a_dark_theme() {
+        assert!(ThemeKind::Metallica.is_dark());
+        assert_eq!(ThemeKind::Metallica.label(), "Metallica");
+        assert!(!ThemeKind::Metallica.uses_metal_plate());
     }
 
     #[test]

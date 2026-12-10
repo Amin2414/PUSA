@@ -59,10 +59,10 @@ cargo run --release --example make_pusa_setup
 
 The resulting setup installs per user by default
 (`%LOCALAPPDATA%\Programs\PUSA`) when run silently, adds a **PUSA** entry to
-Apps & features, and creates Desktop and Start Menu shortcuts that use the old
-Python PUSA icon. Running it interactively still offers `C:\Program Files\PUSA`
-and requests elevation only when that location is chosen. Pass an explicit
-directory with `/D=<dir>` for unattended installs.
+Apps & features with **Amen** as the publisher, and creates Desktop and Start
+Menu shortcuts that use the old Python PUSA icon. Running it interactively still
+offers `C:\Program Files\PUSA` and requests elevation only when that location is
+chosen. Pass an explicit directory with `/D=<dir>` for unattended installs.
 
 The setup and its uninstaller show the same icon. The uninstaller removes the
 files, shortcuts and registry entry; use it from Apps & features or run
@@ -147,11 +147,13 @@ An optional `icon_rel` points at an icon inside the payload; the installer uses
 it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 
 The GUI opens with **Metallic Dark** by default and also offers other dark
-palettes (Dark, Midnight, Ocean) and light palettes (Light, Solarized Light,
-Warm Sand). Metallic Dark uses a scratched steel-plate texture, tone-mapped
-into dark gunmetal, with bevelled panel seams and recessed corner screws. The
-flat dark themes (Dark, Midnight, Ocean) get their own brushed grain, diagonal
-hairlines and faint construction lines so they no longer look like solid fills.
+palettes (Dark, Midnight, Ocean, Metallica) and light palettes (Light,
+Solarized Light, Warm Sand). Metallic Dark uses a scratched steel-plate texture,
+tone-mapped into dark gunmetal, with bevelled panel seams and recessed corner
+screws. The Metallica theme embeds the St. Anger cover and tone-maps it into a
+dark ember background. The flat dark themes (Dark, Midnight, Ocean) get their
+own brushed grain, diagonal hairlines and faint construction lines so they no
+longer look like solid fills.
 The tab row sits just below the top edge, and the log text and installed-app
 list are padded clear of the corner screws. Content fades and slides in when the
 app opens, and switching tabs slides the new panel into place. The installed-app

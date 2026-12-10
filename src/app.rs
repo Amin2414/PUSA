@@ -56,6 +56,7 @@ pub struct PusaApp {
     // Shared
     theme: ThemeKind,
     metal_texture: Option<egui::TextureHandle>,
+    metallica_texture: Option<egui::TextureHandle>,
     log_text: String,
     log_sink: Log,
     tx: Sender<Msg>,
@@ -106,6 +107,7 @@ impl PusaApp {
             t2_busy: false,
             theme,
             metal_texture: None,
+            metallica_texture: None,
             log_text: String::new(),
             log_sink,
             tx,
@@ -126,6 +128,17 @@ impl PusaApp {
             let options =
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
             self.metal_texture = Some(ctx.load_texture("pusa-metallic-plate", image, options));
+        }
+    }
+
+    fn ensure_metallica_texture(&mut self, ctx: &egui::Context) {
+        if self.theme == ThemeKind::Metallica && self.metallica_texture.is_none() {
+            if let Some(image) = crate::metal::metallica_cover() {
+                let options = egui::TextureOptions::LINEAR
+                    .with_mipmap_mode(Some(egui::TextureFilter::Linear));
+                self.metallica_texture =
+                    Some(ctx.load_texture("pusa-metallica-cover", image, options));
+            }
         }
     }
 
@@ -511,110 +524,120 @@ impl PusaApp {
                     egui::vec2(ui.available_width(), available),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        ui.label("Selected application:");
-                        match self.selected {
-                            Some(idx) => {
-                                let a = &self.apps[idx];
-                                let mut title = a.name.clone();
-                                if !a.version.is_empty() {
-                                    title.push_str(&format!("  (v{})", a.version));
+                        // Nudge the details pane right so it does not crowd
+                        // the application list on the left.
+                        ui.indent("capture_details", |ui| {
+                            ui.label("Selected application:");
+                            match self.selected {
+                                Some(idx) => {
+                                    let a = &self.apps[idx];
+                                    let mut title = a.name.clone();
+                                    if !a.version.is_empty() {
+                                        title.push_str(&format!("  (v{})", a.version));
+                                    }
+                                    ui.label(egui::RichText::new(title).strong());
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "Publisher: {}\nLocation: {}",
+                                            if a.publisher.is_empty() {
+                                                "-"
+                                            } else {
+                                                &a.publisher
+                                            },
+                                            if a.install_location.is_empty() {
+                                                "-"
+                                            } else {
+                                                &a.install_location
+                                            }
+                                        ))
+                                        .color(egui::Color32::from_gray(100)),
+                                    );
                                 }
-                                ui.label(egui::RichText::new(title).strong());
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "Publisher: {}\nLocation: {}",
-                                        if a.publisher.is_empty() {
-                                            "-"
-                                        } else {
-                                            &a.publisher
-                                        },
-                                        if a.install_location.is_empty() {
-                                            "-"
-                                        } else {
-                                            &a.install_location
-                                        }
-                                    ))
-                                    .color(egui::Color32::from_gray(100)),
-                                );
-                            }
-                            None => {
-                                ui.label("(none)");
-                            }
-                        }
-                        ui.add_space(4.0);
-
-                        ui.horizontal(|ui| {
-                            ui.label("App folder (auto):");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.t2_folder)
-                                    .desired_width(260.0),
-                            );
-                            if ui.button("Browse...").clicked() {
-                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                    self.t2_folder = dir.to_string_lossy().to_string();
+                                None => {
+                                    ui.label("(none)");
                                 }
                             }
-                        });
+                            ui.add_space(4.0);
 
-                        egui::Frame::group(ui.style())
-                            .inner_margin(egui::Margin::same(6))
-                            .show(ui, |ui| {
-                                ui.label(egui::RichText::new("Capture options").strong());
-                                ui.checkbox(
-                                    &mut self.cap_appdata,
-                                    "Also capture AppData (settings)",
-                                );
-                                ui.checkbox(
-                                    &mut self.cap_reg,
-                                    "Auto-detect & capture registry keys",
-                                );
-                                ui.checkbox(
-                                    &mut self.cap_shortcuts,
-                                    "Create Desktop & Start-Menu shortcut to main app",
-                                );
-                                ui.label(
-                                    "Extra registry keys (one per line, e.g. HKCU\\Software\\X):",
-                                );
+                            ui.horizontal(|ui| {
+                                ui.label("App folder (auto):");
                                 ui.add(
-                                    egui::TextEdit::multiline(&mut self.extra_keys)
-                                        .desired_rows(2)
-                                        .desired_width(360.0)
-                                        .code_editor(),
+                                    egui::TextEdit::singleline(&mut self.t2_folder)
+                                        .desired_width(260.0),
                                 );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                        self.t2_folder = dir.to_string_lossy().to_string();
+                                    }
+                                }
                             });
 
-                        ui.horizontal(|ui| {
-                            ui.label("App display name:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.t2_app).desired_width(180.0),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.radio_value(&mut self.t2_scope, "user".to_string(), "Per-user");
-                            ui.radio_value(&mut self.t2_scope, "admin".to_string(), "All users");
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Output setup file:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.t2_out).desired_width(260.0),
-                            );
-                            if ui.button("Browse...").clicked() {
-                                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                    self.t2_out = dir.to_string_lossy().to_string();
+                            egui::Frame::group(ui.style())
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new("Capture options").strong());
+                                    ui.checkbox(
+                                        &mut self.cap_appdata,
+                                        "Also capture AppData (settings)",
+                                    );
+                                    ui.checkbox(
+                                        &mut self.cap_reg,
+                                        "Auto-detect & capture registry keys",
+                                    );
+                                    ui.checkbox(
+                                        &mut self.cap_shortcuts,
+                                        "Create Desktop & Start-Menu shortcut to main app",
+                                    );
+                                    ui.label(
+                                    "Extra registry keys (one per line, e.g. HKCU\\Software\\X):",
+                                );
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut self.extra_keys)
+                                            .desired_rows(2)
+                                            .desired_width(360.0)
+                                            .code_editor(),
+                                    );
+                                });
+
+                            ui.horizontal(|ui| {
+                                ui.label("App display name:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.t2_app)
+                                        .desired_width(180.0),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.radio_value(&mut self.t2_scope, "user".to_string(), "Per-user");
+                                ui.radio_value(
+                                    &mut self.t2_scope,
+                                    "admin".to_string(),
+                                    "All users",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Output setup file:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.t2_out)
+                                        .desired_width(260.0),
+                                );
+                                if ui.button("Browse...").clicked() {
+                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                                        self.t2_out = dir.to_string_lossy().to_string();
+                                    }
                                 }
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(
-                                    !self.t2_busy,
-                                    egui::Button::new("Capture & build setup"),
-                                )
-                                .clicked()
-                            {
-                                self.run_capture();
-                            }
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.t2_busy,
+                                        egui::Button::new("Capture & build setup"),
+                                    )
+                                    .clicked()
+                                {
+                                    self.run_capture();
+                                }
+                            });
                         });
                     },
                 );
@@ -782,6 +805,33 @@ fn dark_hash(n: u32) -> f32 {
     (h & 0xffff) as f32 / 65_535.0
 }
 
+/// The Metallica theme paints the embedded album cover behind the panels. The
+/// cover is tone-mapped to a dark ember range at load time; if that texture is
+/// unavailable, faint radial ink rays stand in for it.
+fn paint_metallica(ui: &egui::Ui, texture: Option<egui::TextureId>) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+    if let Some(texture) = texture {
+        painter.image(texture, rect, cover_uv(rect), egui::Color32::WHITE);
+        return;
+    }
+
+    let center = rect.center();
+    let reach = rect.width().hypot(rect.height());
+    let rays = 84;
+    for i in 0..rays {
+        let angle = i as f32 / rays as f32 * std::f32::consts::TAU;
+        let (sin, cos) = angle.sin_cos();
+        let end = center + egui::vec2(cos, sin) * reach;
+        let (color, width) = if i % 2 == 0 {
+            (egui::Color32::from_black_alpha(34), 1.5)
+        } else {
+            (egui::Color32::from_rgba_unmultiplied(255, 106, 26, 13), 0.8)
+        };
+        painter.line_segment([center, end], egui::Stroke::new(width, color));
+    }
+}
+
 /// Paint the metallic plate behind the contents of a panel. The texture is
 /// cropped to cover the panel, then a bevelled edge and corner screws are drawn
 /// on top so the plate reads as a piece of machined metal at any window size.
@@ -852,6 +902,7 @@ impl eframe::App for PusaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_messages();
         self.ensure_metal_texture(ui.ctx());
+        self.ensure_metallica_texture(ui.ctx());
         // Only paint the plate for the Metallic Dark theme. Other themes must
         // keep their own flat panel colours even after Metallic has been used.
         let metal_texture = if self.theme.uses_metal_plate() {
@@ -859,7 +910,15 @@ impl eframe::App for PusaApp {
         } else {
             None
         };
-        let dark_mode_texture = self.theme.is_dark() && !self.theme.uses_metal_plate();
+        let dark_mode_texture = self.theme.is_dark()
+            && !self.theme.uses_metal_plate()
+            && self.theme != ThemeKind::Metallica;
+        let metallica_active = self.theme == ThemeKind::Metallica;
+        let metallica_texture = if metallica_active {
+            self.metallica_texture.as_ref().map(|texture| texture.id())
+        } else {
+            None
+        };
         if self.t1_busy || self.t2_busy {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
@@ -880,6 +939,9 @@ impl eframe::App for PusaApp {
                 paint_metal_plate(ui, metal_texture);
                 if dark_mode_texture {
                     paint_dark_mode(ui);
+                }
+                if metallica_active {
+                    paint_metallica(ui, metallica_texture);
                 }
                 // Keep the log text clear of the corner screws that the
                 // Metallic Dark plate draws along the panel edges.
@@ -918,6 +980,9 @@ impl eframe::App for PusaApp {
             paint_metal_plate(ui, metal_texture);
             if dark_mode_texture {
                 paint_dark_mode(ui);
+            }
+            if metallica_active {
+                paint_metallica(ui, metallica_texture);
             }
             // Drop the tab row below the top edge so it clears the plate screws.
             ui.add_space(18.0);

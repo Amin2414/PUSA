@@ -17,13 +17,13 @@ fn main() -> eframe::Result<()> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([860.0, 700.0])
             .with_min_inner_size([720.0, 560.0])
-            .with_title("PickUsSomeApp (PUSA) - Rust")
+            .with_title("PickUsSomeApp")
             .with_icon(window_icon()),
         ..Default::default()
     };
 
     eframe::run_native(
-        "PickUsSomeApp (PUSA) - Rust",
+        "PickUsSomeApp",
         options,
         Box::new(|cc| Ok(Box::new(app::PusaApp::new(cc)))),
     )

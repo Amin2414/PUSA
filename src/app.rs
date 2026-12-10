@@ -405,144 +405,158 @@ impl PusaApp {
         ui.add_space(4.0);
 
         let available = ui.available_height();
-        ui.horizontal_top(|ui| {
-            // Left: installed applications list.
-            ui.allocate_ui_with_layout(
-                egui::vec2(320.0, available),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.label("Installed applications:");
-                    let row_h = 22.0;
-                    egui::ScrollArea::vertical()
-                        .id_salt("app_list")
-                        .auto_shrink([false, false])
-                        .max_height(available - 28.0)
-                        .show_rows(ui, row_h, self.filtered.len(), |ui, range| {
-                            for row in range {
-                                let idx = self.filtered[row];
-                                self.ensure_icon(ui.ctx(), idx);
-                                let selected = self.selected == Some(idx);
-                                let mut clicked = false;
-                                ui.horizontal(|ui| {
-                                    if let Some(tex) = self.icons.get(&idx) {
-                                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                                            tex.id(),
-                                            egui::vec2(16.0, 16.0),
-                                        )));
-                                    }
-                                    let name = &self.apps[idx].name;
-                                    if ui.selectable_label(selected, name).clicked() {
-                                        clicked = true;
-                                    }
-                                });
-                                if clicked {
-                                    self.select_app(idx);
+        // Left: installed applications list. A resizable panel keeps the list
+        // width fixed while scrolling, and still lets the user drag the edge.
+        egui::Panel::left("app_list_panel")
+            .resizable(true)
+            .default_size(320.0)
+            .size_range(220.0..=620.0)
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                left: 8,
+                right: 8,
+                top: 4,
+                bottom: 4,
+            }))
+            .show(ui, |ui| {
+                ui.label("Installed applications:");
+                let row_h = 22.0;
+                egui::ScrollArea::vertical()
+                    .id_salt("app_list")
+                    .auto_shrink([false, false])
+                    .max_height(ui.available_height())
+                    .show_rows(ui, row_h, self.filtered.len(), |ui, range| {
+                        for row in range {
+                            let idx = self.filtered[row];
+                            self.ensure_icon(ui.ctx(), idx);
+                            let selected = self.selected == Some(idx);
+                            let mut clicked = false;
+                            ui.horizontal(|ui| {
+                                if let Some(tex) = self.icons.get(&idx) {
+                                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                        tex.id(),
+                                        egui::vec2(16.0, 16.0),
+                                    )));
                                 }
+                                let name = &self.apps[idx].name;
+                                let label_width = ui.available_width();
+                                if ui
+                                    .add(
+                                        egui::Button::selectable(
+                                            selected,
+                                            (name, egui::Atom::grow()),
+                                        )
+                                        .min_size(egui::vec2(label_width, row_h - 3.0))
+                                        .truncate(),
+                                    )
+                                    .clicked()
+                                {
+                                    clicked = true;
+                                }
+                            });
+                            if clicked {
+                                self.select_app(idx);
                             }
-                        });
-                },
-            );
-            ui.separator();
-
-            // Right: selected app and capture options.
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), available),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.label("Selected application:");
-                    match self.selected {
-                        Some(idx) => {
-                            let a = &self.apps[idx];
-                            let mut title = a.name.clone();
-                            if !a.version.is_empty() {
-                                title.push_str(&format!("  (v{})", a.version));
-                            }
-                            ui.label(egui::RichText::new(title).strong());
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Publisher: {}\nLocation: {}",
-                                    if a.publisher.is_empty() {
-                                        "-"
-                                    } else {
-                                        &a.publisher
-                                    },
-                                    if a.install_location.is_empty() {
-                                        "-"
-                                    } else {
-                                        &a.install_location
-                                    }
-                                ))
-                                .color(egui::Color32::from_gray(100)),
-                            );
                         }
-                        None => {
-                            ui.label("(none)");
+                    });
+            });
+
+        // Right: selected app and capture options.
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), available),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.label("Selected application:");
+                match self.selected {
+                    Some(idx) => {
+                        let a = &self.apps[idx];
+                        let mut title = a.name.clone();
+                        if !a.version.is_empty() {
+                            title.push_str(&format!("  (v{})", a.version));
+                        }
+                        ui.label(egui::RichText::new(title).strong());
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Publisher: {}\nLocation: {}",
+                                if a.publisher.is_empty() {
+                                    "-"
+                                } else {
+                                    &a.publisher
+                                },
+                                if a.install_location.is_empty() {
+                                    "-"
+                                } else {
+                                    &a.install_location
+                                }
+                            ))
+                            .color(egui::Color32::from_gray(100)),
+                        );
+                    }
+                    None => {
+                        ui.label("(none)");
+                    }
+                }
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    ui.label("App folder (auto):");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.t2_folder)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.t2_folder = dir.to_string_lossy().to_string();
                         }
                     }
-                    ui.add_space(4.0);
+                });
 
-                    ui.horizontal(|ui| {
-                        ui.label("App folder (auto):");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.t2_folder)
-                                .desired_width(f32::INFINITY),
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Capture options").strong());
+                        ui.checkbox(&mut self.cap_appdata, "Also capture AppData (settings)");
+                        ui.checkbox(&mut self.cap_reg, "Auto-detect & capture registry keys");
+                        ui.checkbox(
+                            &mut self.cap_shortcuts,
+                            "Create Desktop & Start-Menu shortcut to main app",
                         );
-                        if ui.button("Browse...").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.t2_folder = dir.to_string_lossy().to_string();
-                            }
-                        }
-                    });
-
-                    egui::Frame::group(ui.style())
-                        .inner_margin(egui::Margin::same(6))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Capture options").strong());
-                            ui.checkbox(&mut self.cap_appdata, "Also capture AppData (settings)");
-                            ui.checkbox(&mut self.cap_reg, "Auto-detect & capture registry keys");
-                            ui.checkbox(
-                                &mut self.cap_shortcuts,
-                                "Create Desktop & Start-Menu shortcut to main app",
-                            );
-                            ui.label("Extra registry keys (one per line, e.g. HKCU\\Software\\X):");
-                            ui.add(
-                                egui::TextEdit::multiline(&mut self.extra_keys)
-                                    .desired_rows(2)
-                                    .desired_width(f32::INFINITY)
-                                    .code_editor(),
-                            );
-                        });
-
-                    ui.horizontal(|ui| {
-                        ui.label("App display name:");
-                        ui.add(egui::TextEdit::singleline(&mut self.t2_app).desired_width(180.0));
-                        ui.radio_value(&mut self.t2_scope, "user".to_string(), "Per-user");
-                        ui.radio_value(&mut self.t2_scope, "admin".to_string(), "All users");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Output setup file:");
+                        ui.label("Extra registry keys (one per line, e.g. HKCU\\Software\\X):");
                         ui.add(
-                            egui::TextEdit::singleline(&mut self.t2_out)
-                                .desired_width(f32::INFINITY),
+                            egui::TextEdit::multiline(&mut self.extra_keys)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .code_editor(),
                         );
-                        if ui.button("Browse...").clicked() {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                self.t2_out = dir.to_string_lossy().to_string();
-                            }
-                        }
                     });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!self.t2_busy, egui::Button::new("Capture & build setup"))
-                            .clicked()
-                        {
-                            self.run_capture();
+
+                ui.horizontal(|ui| {
+                    ui.label("App display name:");
+                    ui.add(egui::TextEdit::singleline(&mut self.t2_app).desired_width(180.0));
+                    ui.radio_value(&mut self.t2_scope, "user".to_string(), "Per-user");
+                    ui.radio_value(&mut self.t2_scope, "admin".to_string(), "All users");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output setup file:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.t2_out).desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.t2_out = dir.to_string_lossy().to_string();
                         }
-                    });
-                },
-            );
-        });
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.t2_busy, egui::Button::new("Capture & build setup"))
+                        .clicked()
+                    {
+                        self.run_capture();
+                    }
+                });
+            },
+        );
     }
 
     fn drain_messages(&mut self) {
@@ -719,33 +733,44 @@ impl eframe::App for PusaApp {
             .min_size(80.0)
             .show(ui, |ui| {
                 paint_metal_plate(ui, metal_texture);
-                ui.scope(|ui| {
-                    ui.set_opacity(open_eased);
-                    ui.with_visual_transform(
-                        egui::emath::TSTransform::from_translation(egui::vec2(
-                            0.0,
-                            (1.0 - open_eased) * 8.0,
-                        )),
-                        |ui| {
-                            ui.add_space(2.0);
-                            ui.label(egui::RichText::new("Log").strong());
-                            egui::ScrollArea::vertical()
-                                .id_salt("log_scroll")
-                                .auto_shrink([false, false])
-                                .stick_to_bottom(true)
-                                .show(ui, |ui| {
-                                    ui.monospace(self.log_text.as_str());
-                                });
-                        },
-                    );
-                });
+                // Keep the log text clear of the corner screws that the
+                // Metallic Dark plate draws along the panel edges.
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin {
+                        left: 22,
+                        right: 22,
+                        top: 18,
+                        bottom: 18,
+                    })
+                    .show(ui, |ui| {
+                        ui.scope(|ui| {
+                            ui.set_opacity(open_eased);
+                            ui.with_visual_transform(
+                                egui::emath::TSTransform::from_translation(egui::vec2(
+                                    0.0,
+                                    (1.0 - open_eased) * 8.0,
+                                )),
+                                |ui| {
+                                    ui.add_space(2.0);
+                                    ui.label(egui::RichText::new("Log").strong());
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("log_scroll")
+                                        .auto_shrink([false, false])
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.monospace(self.log_text.as_str());
+                                        });
+                                },
+                            );
+                        });
+                    });
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
             paint_metal_plate(ui, metal_texture);
             ui.horizontal(|ui| {
                 // Nudge the two workflow tabs in from the panel edge.
-                ui.add_space(14.0);
+                ui.add_space(22.0);
                 if ui
                     .selectable_label(self.tab == 0, "  1. Open a PickMeApp setup  ")
                     .clicked()

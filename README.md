@@ -1,7 +1,6 @@
 # PickUsSomeApp (PUSA) — Rust port
 
-A Rust rewrite of the Python/tkinter tool behind `PUSA.lnk`
-(`%LOCALAPPDATA%\PMA-Toolkit\app.py`). It keeps both original workflows:
+It keeps both original workflows:
 
 1. **Open a PickMeApp setup** — unpack a PickMeApp-packed `*_packed_*.exe`,
    reverse its `.tap` payload and rebuild the contents as a standalone setup.
@@ -30,7 +29,7 @@ payload. Installing and uninstalling call only Win32 APIs — no NSIS, no
   accepts the default `C:\Program Files` location. The installer re-launches
   itself elevated through `ShellExecuteW("runas")`.
 
-## Portable use (no Rust installed)
+## Portable use
 
 The release build is a single executable. Copy `pusa.exe` anywhere writable
 (for example a USB stick or `%USERPROFILE%\PUSA`) and run it. Its `work`

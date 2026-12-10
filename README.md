@@ -1,4 +1,4 @@
-# PickUsSomeApp (PUSA) — Rust port
+# PickUsSomeApp (PUSA)
 
 It keeps both original workflows:
 

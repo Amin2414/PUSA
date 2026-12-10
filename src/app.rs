@@ -109,12 +109,12 @@ impl PusaApp {
         app
     }
 
-    /// Load the brushed-metal plate the first time the Metallic Dark theme is
-    /// used. The texture is kept for the life of the process so switching
-    /// themes back and forth does not regenerate it.
+    /// Load the metal plate the first time the Metallic Dark theme is used.
+    /// The texture is kept for the life of the process so switching themes
+    /// back and forth does not regenerate it.
     fn ensure_metal_texture(&mut self, ctx: &egui::Context) {
-        if self.theme == ThemeKind::Metallic && self.metal_texture.is_none() {
-            let image = crate::metal::brushed_metal(1024);
+        if self.theme.uses_metal_plate() && self.metal_texture.is_none() {
+            let image = crate::metal::metallic_plate();
             let options =
                 egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
             self.metal_texture = Some(ctx.load_texture("pusa-metallic-plate", image, options));
@@ -679,7 +679,13 @@ impl eframe::App for PusaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_messages();
         self.ensure_metal_texture(ui.ctx());
-        let metal_texture = self.metal_texture.as_ref().map(|texture| texture.id());
+        // Only paint the plate for the Metallic Dark theme. Other themes must
+        // keep their own flat panel colours even after Metallic has been used.
+        let metal_texture = if self.theme.uses_metal_plate() {
+            self.metal_texture.as_ref().map(|texture| texture.id())
+        } else {
+            None
+        };
         if self.t1_busy || self.t2_busy {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }

@@ -56,6 +56,11 @@ impl ThemeKind {
             ThemeKind::Dark | ThemeKind::Midnight | ThemeKind::Ocean | ThemeKind::Metallic
         )
     }
+
+    /// Whether the theme paints the metal-plate texture behind its panels.
+    pub fn uses_metal_plate(self) -> bool {
+        self == ThemeKind::Metallic
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -292,6 +297,18 @@ mod tests {
         assert!(ThemeKind::Metallic.is_dark());
         assert_eq!(ThemeKind::Metallic.label(), "Metallic Dark");
         assert_eq!(ThemeKind::ALL.len(), 7);
+    }
+
+    #[test]
+    fn only_metallic_uses_the_metal_plate() {
+        for theme in ThemeKind::ALL {
+            assert_eq!(
+                theme.uses_metal_plate(),
+                theme == ThemeKind::Metallic,
+                "{:?}",
+                theme
+            );
+        }
     }
 
     #[test]

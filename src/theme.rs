@@ -20,6 +20,7 @@ pub enum ThemeKind {
     Dark,
     Midnight,
     Ocean,
+    Metallic,
     #[default]
     Light,
     Solarized,
@@ -27,10 +28,11 @@ pub enum ThemeKind {
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 6] = [
+    pub const ALL: [ThemeKind; 7] = [
         ThemeKind::Dark,
         ThemeKind::Midnight,
         ThemeKind::Ocean,
+        ThemeKind::Metallic,
         ThemeKind::Light,
         ThemeKind::Solarized,
         ThemeKind::Sand,
@@ -41,6 +43,7 @@ impl ThemeKind {
             ThemeKind::Dark => "Dark",
             ThemeKind::Midnight => "Midnight",
             ThemeKind::Ocean => "Ocean",
+            ThemeKind::Metallic => "Metallic Dark",
             ThemeKind::Light => "Light",
             ThemeKind::Solarized => "Solarized Light",
             ThemeKind::Sand => "Warm Sand",
@@ -50,7 +53,7 @@ impl ThemeKind {
     pub fn is_dark(self) -> bool {
         matches!(
             self,
-            ThemeKind::Dark | ThemeKind::Midnight | ThemeKind::Ocean
+            ThemeKind::Dark | ThemeKind::Midnight | ThemeKind::Ocean | ThemeKind::Metallic
         )
     }
 }
@@ -159,6 +162,23 @@ fn palette(theme: ThemeKind) -> Palette {
             border: rgb(0x2a, 0x4c, 0x5f),
             accent: rgb(0x34, 0xc3, 0xc9),
         },
+        ThemeKind::Metallic => Palette {
+            // Gunmetal and brushed-steel tones sampled from the PUSA icon:
+            // near-black shadow, blue-grey panels and the arrow's steel-blue
+            // highlight for selection and focus.
+            dark: true,
+            panel: rgb(0x12, 0x18, 0x1a),
+            window: rgb(0x1a, 0x22, 0x25),
+            extreme: rgb(0x08, 0x0c, 0x0e),
+            faint: rgb(0x21, 0x2b, 0x2f),
+            widget: rgb(0x28, 0x34, 0x39),
+            widget_hover: rgb(0x35, 0x44, 0x4b),
+            widget_active: rgb(0x42, 0x53, 0x5c),
+            text: rgb(0xde, 0xe7, 0xeb),
+            weak_text: rgb(0x94, 0xa8, 0xb1),
+            border: rgb(0x40, 0x51, 0x59),
+            accent: rgb(0x70, 0xba, 0xe8),
+        },
         ThemeKind::Light => Palette {
             dark: false,
             panel: rgb(0xf4, 0xf4, 0xf4),
@@ -265,6 +285,13 @@ mod tests {
     #[test]
     fn default_is_light() {
         assert_eq!(ThemeKind::default(), ThemeKind::Light);
+    }
+
+    #[test]
+    fn metallic_is_a_dark_theme() {
+        assert!(ThemeKind::Metallic.is_dark());
+        assert_eq!(ThemeKind::Metallic.label(), "Metallic Dark");
+        assert_eq!(ThemeKind::ALL.len(), 7);
     }
 
     #[test]

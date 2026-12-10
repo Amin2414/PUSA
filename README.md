@@ -146,8 +146,8 @@ uninstaller is built from the same patched stub, so it shows the same icon.
 An optional `icon_rel` points at an icon inside the payload; the installer uses
 it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 
-The GUI offers several dark palettes (Dark, Midnight, Ocean) and light
-palettes (Light, Solarized Light, Warm Sand). The selection is stored in
+The GUI offers several dark palettes (Dark, Midnight, Ocean, Metallic Dark) and
+light palettes (Light, Solarized Light, Warm Sand). The selection is stored in
 `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
 
 When the setup installs into a different folder, captured absolute paths in

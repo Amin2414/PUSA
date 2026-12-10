@@ -425,15 +425,9 @@ mod tests {
             exe_rel: "pusa.exe".to_string(),
             ..Default::default()
         };
-        assert_eq!(
-            manifest.display_icon_path(&dir),
-            Some(dir.join("PUSA.ico"))
-        );
+        assert_eq!(manifest.display_icon_path(&dir), Some(dir.join("PUSA.ico")));
         std::fs::remove_file(dir.join("PUSA.ico")).unwrap();
-        assert_eq!(
-            manifest.display_icon_path(&dir),
-            Some(dir.join("pusa.exe"))
-        );
+        assert_eq!(manifest.display_icon_path(&dir), Some(dir.join("pusa.exe")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

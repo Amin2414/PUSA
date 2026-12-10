@@ -100,10 +100,7 @@ fn product_is_installed(product_code: &str) -> bool {
 
 /// If the installed product remembers a different package file name, put the
 /// bundled package next to itself under that name and return the new path.
-fn prepare_repair_package(
-    package: &Path,
-    product_code: &str,
-) -> Result<PathBuf, String> {
+fn prepare_repair_package(package: &Path, product_code: &str) -> Result<PathBuf, String> {
     let Some(name) = registered_package_name(product_code) else {
         return Ok(package.to_path_buf());
     };
@@ -144,10 +141,7 @@ fn registered_package_name(product_code: &str) -> Option<String> {
             )
         };
         if code == ERROR_SUCCESS.0 {
-            let end = buffer
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(buffer.len());
+            let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
             let name = String::from_utf16_lossy(&buffer[..end]);
             return if name.trim().is_empty() {
                 None

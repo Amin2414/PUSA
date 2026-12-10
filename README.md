@@ -150,16 +150,20 @@ The GUI opens with **Metallic Dark** by default and also offers other dark
 palettes (Dark, Midnight, Ocean) and light palettes (Light, Solarized Light,
 Warm Sand). Metallic Dark uses a scratched steel-plate texture, tone-mapped
 into dark gunmetal, with bevelled panel seams and recessed corner screws. The
-tab row sits just below the top edge, and the log text and installed-app list
-are padded clear of the corner screws. Content fades and slides in when the app
-opens, and switching tabs slides the new panel into place. The installed-app
+flat dark themes (Dark, Midnight, Ocean) get their own brushed grain, diagonal
+hairlines and faint construction lines so they no longer look like solid fills.
+The tab row sits just below the top edge, and the log text and installed-app
+list are padded clear of the corner screws. Content fades and slides in when the
+app opens, and switching tabs slides the new panel into place. The installed-app
 list keeps a fixed width while scrolling and can be widened or narrowed by
-dragging its edge. Application icons keep their transparency instead of being
-drawn on a white square. The capture tab can show **Installed applications**
-(ordinary apps only) or **All applications** (including runtimes, SDKs and other
-system components), and it hides system dependencies by default. The theme
-selection is stored in `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on
-the next launch.
+dragging its edge.
+Application icons keep their transparency instead of being drawn on a white
+square. The capture tab can show **Installed applications** (ordinary apps only)
+or **All applications** (including runtimes, SDKs and other system components),
+and it hides system dependencies by default. The log reports the total number of
+applications, how many are ordinary installed apps, and how many system
+components are hidden. The theme selection is stored in
+`%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
 
 When the setup installs into a different folder, captured absolute paths in
 registry string values, scheduled-task XML and environment values are rewritten

@@ -151,12 +151,23 @@ impl PusaApp {
     fn load_apps(&mut self) {
         match capture::list_installed_apps() {
             Ok(apps) => {
-                self.write_log(&format!("Loaded {} installed application(s).", apps.len()));
                 self.apps = apps;
                 self.icons.clear();
                 self.icon_attempted.clear();
                 self.selected = None;
                 self.rebuild_filter();
+                let total = self.apps.len();
+                let installed = self
+                    .apps
+                    .iter()
+                    .filter(|a| !a.system_component && !is_system_dependency(a))
+                    .count();
+                self.write_log(&format!(
+                    "Loaded {} application(s): {} installed, {} system component(s).",
+                    total,
+                    installed,
+                    total - installed
+                ));
             }
             Err(e) => {
                 self.apps.clear();
@@ -421,6 +432,18 @@ impl PusaApp {
                         .on_hover_text("Also shows runtimes, SDKs and other system components.");
                     if self.show_all_apps != before {
                         self.rebuild_filter();
+                        if self.show_all_apps {
+                            self.write_log(&format!(
+                                "Showing all applications ({} total).",
+                                self.apps.len()
+                            ));
+                        } else {
+                            self.write_log(&format!(
+                                "Showing {} installed application(s) ({} total).",
+                                self.filtered.len(),
+                                self.apps.len()
+                            ));
+                        }
                     }
                 });
                 ui.add_space(4.0);
@@ -677,6 +700,88 @@ fn paint_screw(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
     );
 }
 
+/// A faint brushed grain plus construction lines for the flat Dark theme, so it
+/// reads like a machined panel instead of a solid fill. Everything is drawn
+/// procedurally with very low alpha so body text stays readable.
+fn paint_dark_mode(ui: &egui::Ui) {
+    let rect = ui.max_rect();
+    let painter = ui.painter();
+
+    // Horizontal brushed grain: alternating light and dark hairlines with
+    // deterministic noise so the pattern does not shimmer between frames.
+    let mut y = rect.top();
+    let mut row = 0u32;
+    while y < rect.bottom() {
+        let noise = dark_hash(row);
+        let color = if row % 2 == 0 {
+            egui::Color32::from_white_alpha(3 + (noise * 6.0) as u8)
+        } else {
+            egui::Color32::from_black_alpha(6 + (noise * 9.0) as u8)
+        };
+        painter.line_segment(
+            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
+            egui::Stroke::new(1.0, color),
+        );
+        y += 3.0;
+        row += 1;
+    }
+
+    // Sparse diagonal hairlines give the panel a technical, engraved look.
+    let step = 58.0;
+    let mut x = rect.left() - rect.height();
+    let mut index = 0i32;
+    while x < rect.right() {
+        let alpha = if index % 4 == 0 { 14 } else { 7 };
+        painter.line_segment(
+            [
+                egui::pos2(x, rect.top()),
+                egui::pos2(x + rect.height(), rect.bottom()),
+            ],
+            egui::Stroke::new(0.8, egui::Color32::from_white_alpha(alpha)),
+        );
+        x += step;
+        index += 1;
+    }
+
+    // Faint vertical construction lines complete the panel grid.
+    let mut vx = rect.left() + 30.0;
+    while vx < rect.right() {
+        painter.line_segment(
+            [egui::pos2(vx, rect.top()), egui::pos2(vx, rect.bottom())],
+            egui::Stroke::new(0.7, egui::Color32::from_white_alpha(5)),
+        );
+        vx += 112.0;
+    }
+
+    // Bevelled edge: light on the top/left, shadow on the bottom/right.
+    let light = egui::Color32::from_rgba_unmultiplied(210, 216, 224, 22);
+    let dark = egui::Color32::from_black_alpha(70);
+    painter.line_segment(
+        [rect.left_top(), rect.right_top()],
+        egui::Stroke::new(1.0, light),
+    );
+    painter.line_segment(
+        [rect.left_top(), rect.left_bottom()],
+        egui::Stroke::new(1.0, light),
+    );
+    painter.line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        egui::Stroke::new(1.0, dark),
+    );
+    painter.line_segment(
+        [rect.right_top(), rect.right_bottom()],
+        egui::Stroke::new(1.0, dark),
+    );
+}
+
+fn dark_hash(n: u32) -> f32 {
+    let mut h = n.wrapping_mul(0x9e37_79b1);
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x7feb_352d);
+    h ^= h >> 15;
+    (h & 0xffff) as f32 / 65_535.0
+}
+
 /// Paint the metallic plate behind the contents of a panel. The texture is
 /// cropped to cover the panel, then a bevelled edge and corner screws are drawn
 /// on top so the plate reads as a piece of machined metal at any window size.
@@ -754,6 +859,7 @@ impl eframe::App for PusaApp {
         } else {
             None
         };
+        let dark_mode_texture = self.theme.is_dark() && !self.theme.uses_metal_plate();
         if self.t1_busy || self.t2_busy {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
@@ -772,6 +878,9 @@ impl eframe::App for PusaApp {
             .min_size(80.0)
             .show(ui, |ui| {
                 paint_metal_plate(ui, metal_texture);
+                if dark_mode_texture {
+                    paint_dark_mode(ui);
+                }
                 // Keep the log text clear of the corner screws that the
                 // Metallic Dark plate draws along the panel edges.
                 egui::Frame::NONE
@@ -807,6 +916,9 @@ impl eframe::App for PusaApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             paint_metal_plate(ui, metal_texture);
+            if dark_mode_texture {
+                paint_dark_mode(ui);
+            }
             // Drop the tab row below the top edge so it clears the plate screws.
             ui.add_space(18.0);
             ui.horizontal(|ui| {

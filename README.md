@@ -154,8 +154,12 @@ tab row sits just below the top edge, and the log text and installed-app list
 are padded clear of the corner screws. Content fades and slides in when the app
 opens, and switching tabs slides the new panel into place. The installed-app
 list keeps a fixed width while scrolling and can be widened or narrowed by
-dragging its edge. The theme selection is stored in
-`%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
+dragging its edge. Application icons keep their transparency instead of being
+drawn on a white square. The capture tab can show **Installed applications**
+(ordinary apps only) or **All applications** (including runtimes, SDKs and other
+system components), and it hides system dependencies by default. The theme
+selection is stored in `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on
+the next launch.
 
 When the setup installs into a different folder, captured absolute paths in
 registry string values, scheduled-task XML and environment values are rewritten

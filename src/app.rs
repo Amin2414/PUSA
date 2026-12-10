@@ -40,6 +40,7 @@ pub struct PusaApp {
     filtered: Vec<usize>,
     search: String,
     last_search: String,
+    show_all_apps: bool,
     selected: Option<usize>,
     icons: HashMap<usize, egui::TextureHandle>,
     icon_attempted: HashSet<usize>,
@@ -90,6 +91,7 @@ impl PusaApp {
             filtered: Vec::new(),
             search: String::new(),
             last_search: String::new(),
+            show_all_apps: false,
             selected: None,
             icons: HashMap::new(),
             icon_attempted: HashSet::new(),
@@ -172,9 +174,10 @@ impl PusaApp {
             .iter()
             .enumerate()
             .filter(|(_, a)| {
-                q.is_empty()
-                    || a.name.to_lowercase().contains(&q)
-                    || a.publisher.to_lowercase().contains(&q)
+                (self.show_all_apps || (!a.system_component && !is_system_dependency(a)))
+                    && (q.is_empty()
+                        || a.name.to_lowercase().contains(&q)
+                        || a.publisher.to_lowercase().contains(&q))
             })
             .map(|(i, _)| i)
             .collect();
@@ -407,6 +410,16 @@ impl PusaApp {
                         self.load_apps();
                     }
                     if self.last_search != self.search {
+                        self.rebuild_filter();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Show:");
+                    let before = self.show_all_apps;
+                    ui.radio_value(&mut self.show_all_apps, false, "Installed applications");
+                    ui.radio_value(&mut self.show_all_apps, true, "All applications")
+                        .on_hover_text("Also shows runtimes, SDKs and other system components.");
+                    if self.show_all_apps != before {
                         self.rebuild_filter();
                     }
                 });
@@ -813,6 +826,8 @@ impl eframe::App for PusaApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // Match the 22 px inset on the left so the theme row is symmetric.
+                    ui.add_space(22.0);
                     let before = self.theme;
                     egui::ComboBox::from_id_salt("theme_combo")
                         .selected_text(self.theme.label())
@@ -872,6 +887,162 @@ fn desktop_dir() -> String {
     std::env::var("USERPROFILE")
         .map(|p| format!(r"{}\Desktop", p))
         .unwrap_or_else(|_| r"C:\Users\Public\Desktop".to_string())
+}
+
+/// Whether an entry is a runtime, SDK, redistributable or other system
+/// component that most people do not want to see in the installed-app list.
+/// These entries remain available through the "All applications" filter.
+fn is_system_dependency(app: &AppInfo) -> bool {
+    let name = app.name.to_lowercase();
+    let publisher = app.publisher.to_lowercase();
+    const MARKERS: &[&str] = &[
+        ".net",
+        "dotnet",
+        "asp.net",
+        "openjdk",
+        "windows desktop runtime",
+        "windows app runtime",
+        "windows app sdk",
+        "windows software development kit",
+        "windows sdk",
+        "windows driver kit",
+        "windows assessment and deployment kit",
+        "application verifier",
+        "diagnosticshub",
+        "microsoft 365",
+        "office 365",
+        "click-to-run",
+        "webview2",
+        "edge webview",
+        "edge update",
+        "teams meeting add-in",
+        "visual c++",
+        "vc_redist",
+        "vcredist",
+        "microsoft visual studio installer",
+        "microsoft visual studio setup",
+        "visual studio tools",
+        "visual studio build tools",
+        "visual basic for applications",
+        "microsoft update health",
+        "microsoft xna",
+        "microsoft silverlight",
+        "microsoft directx",
+        "microsoft xml parser",
+        "msxml",
+        "sql server",
+        "odbc driver",
+        "ole db driver",
+        "system clr types",
+        "application compatibility",
+        "compatibility fix",
+        "windows installer xml",
+        "windows subsystem for",
+        "windows 11 installation assistant",
+        "pywin32",
+        "setuptools",
+        "android sdk",
+        "fast node manager",
+        "node.js",
+        "npcap",
+        "tap-windows",
+        "kits configuration",
+        "msi development tools",
+        "vs script debugging",
+        "vcpp_crt",
+        "universal crt",
+        "winappdeploy",
+        "windows app certification kit",
+        "extension sdk",
+        "winrt intellisense",
+        "sdk arm64",
+        "update_server",
+    ];
+    if MARKERS.iter().any(|marker| name.contains(marker)) {
+        return true;
+    }
+    // `vs_communitymsires` and friends are internal Visual Studio packages.
+    if name.starts_with("vs_") {
+        return true;
+    }
+    // Short tokens use word matching so names like "JavaScript" and
+    // "Thrustmaster" are not mistaken for Java and Rust components.
+    [
+        "java", "jre", "jdk", "python", "pip", "rust", "rustup", "cargo",
+    ]
+    .iter()
+    .any(|word| contains_word(&name, word))
+        || (publisher == "microsoft corporation"
+            && ["runtime", "redistributable", "sdk", "framework"]
+                .iter()
+                .any(|word| contains_word(&name, word)))
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(name: &str) -> AppInfo {
+        AppInfo {
+            name: name.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn system_dependencies_are_hidden_from_the_installed_filter() {
+        for name in [
+            "Microsoft .NET Host - 8.0.22 (x64)",
+            "Java 8 Update 503 (64-bit)",
+            "Application Verifier x64 External Package",
+            "DiagnosticsHub_CollectionService",
+            "Microsoft 365 - en-us",
+            "Microsoft ASP.NET Core 8.0.11 Shared Framework",
+            "Microsoft Edge WebView2 Runtime",
+            "Microsoft Teams Meeting Add-in for Microsoft Office",
+            "Microsoft Visual C++ 2015-2022 Redistributable (x64)",
+            "Microsoft Office 16 Click-to-Run Extensibility Component",
+            "Python 3.13.5 (64-bit)",
+            "Rustup",
+            "Windows Software Development Kit - Windows 10.0.26100.3916",
+            "Android SDK Platform-Tools",
+            "Fast Node Manager",
+            "Node.js",
+            "Npcap",
+            "Universal CRT Tools x64",
+            "WinRT Intellisense Desktop - en-us",
+            "Visual Studio Build Tools 2022",
+            "vs_communitymsires",
+        ] {
+            assert!(is_system_dependency(&app(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn ordinary_apps_survive_the_installed_filter() {
+        for name in [
+            "7-Zip 26.03 (x64 edition)",
+            "Brave",
+            "Git",
+            "Google Drive",
+            "Microsoft Visual Studio Code",
+            "Visual Studio Code",
+        ] {
+            assert!(!is_system_dependency(&app(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn short_tokens_use_word_boundaries() {
+        assert!(!is_system_dependency(&app("Thrustmaster Control Panel")));
+        assert!(!is_system_dependency(&app("JavaScript IDE")));
+    }
 }
 
 fn error_dialog(title: &str, text: &str) {

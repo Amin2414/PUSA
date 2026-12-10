@@ -45,6 +45,8 @@ pub struct AppInfo {
     pub hive: String,
     pub uninstall_key: String,
     pub reg_path: String,
+    /// True when Windows marks the entry as a system component.
+    pub system_component: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -246,6 +248,7 @@ pub fn list_installed_apps() -> Result<Vec<AppInfo>, String> {
                 hive: hive_name.to_string(),
                 uninstall_key: name,
                 reg_path: format!("{}\\{}", hive_name, full),
+                system_component: reg_read_dword(&k, "SystemComponent").unwrap_or(0) == 1,
             });
         }
     }

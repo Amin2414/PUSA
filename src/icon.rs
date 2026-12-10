@@ -12,8 +12,8 @@ use winapi::shared::minwindef::UINT;
 use winapi::shared::windef::{HBITMAP, HDC, HGDIOBJ, HICON};
 use winapi::um::shellapi::{ExtractAssociatedIconW, ExtractIconExW};
 use winapi::um::wingdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, SelectObject, BITMAP,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetBitmapBits, GetDIBits, GetObjectW, SelectObject,
+    BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
 };
 use winapi::um::winuser::{DestroyIcon, GetDC, GetIconInfo, ReleaseDC, ICONINFO};
 
@@ -58,36 +58,51 @@ fn hicon_for(path: &str, index: i32) -> HICON {
     ptr::null_mut()
 }
 
-fn save_bgra_as_png(buf: &[u8], width: usize, height: usize, out: &Path) -> Option<()> {
+const ICON_CACHE_DIR: &str = "pusa_icons_v2";
+
+fn save_bgra_as_png(
+    buf: &[u8],
+    mask: Option<(&[u8], usize)>,
+    width: usize,
+    height: usize,
+    out: &Path,
+) -> Option<()> {
     if width == 0 || height == 0 || buf.len() < width * height * 4 {
         return None;
     }
+    let has_alpha = buf.chunks_exact(4).any(|pixel| pixel[3] != 0);
     let mut rgba = vec![0u8; width * height * 4];
     for y in 0..height {
         let src_row = height - 1 - y;
         for x in 0..width {
             let si = (src_row * width + x) * 4;
             let di = (y * width + x) * 4;
-            let b = buf[si] as f32;
-            let g = buf[si + 1] as f32;
-            let r = buf[si + 2] as f32;
-            let a = buf[si + 3];
-            let (rr, gg, bb) = if a == 0 {
-                (255u8, 255u8, 255u8)
-            } else if a == 255 {
-                (r as u8, g as u8, b as u8)
+            let b = buf[si];
+            let g = buf[si + 1];
+            let r = buf[si + 2];
+            // Keep the icon's alpha channel instead of compositing it onto
+            // white. Colour-less 32-bit icons fall back to their AND mask so
+            // legacy icons still get transparent backgrounds.
+            let alpha = if has_alpha {
+                buf[si + 3]
             } else {
-                let f = a as f32 / 255.0;
-                (
-                    (r * f + 255.0 * (1.0 - f)) as u8,
-                    (g * f + 255.0 * (1.0 - f)) as u8,
-                    (b * f + 255.0 * (1.0 - f)) as u8,
-                )
+                match mask {
+                    Some((bits, stride)) => {
+                        let byte = bits.get(src_row * stride + x / 8).copied().unwrap_or(0);
+                        if byte & (0x80u8 >> (x % 8)) != 0 {
+                            0
+                        } else {
+                            255
+                        }
+                    }
+                    None => 255,
+                }
             };
+            let (rr, gg, bb) = if alpha == 0 { (0, 0, 0) } else { (r, g, b) };
             rgba[di] = rr;
             rgba[di + 1] = gg;
             rgba[di + 2] = bb;
-            rgba[di + 3] = 255;
+            rgba[di + 3] = alpha;
         }
     }
     let img = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
@@ -151,6 +166,25 @@ fn hicon_to_png(hicon: HICON, base: &str) -> Option<PathBuf> {
             DIB_RGB_COLORS,
         );
 
+        // The colour bitmap may have no usable alpha channel; read the AND
+        // mask as a fallback so legacy icons keep transparent backgrounds.
+        let mut mask_storage: Option<(Vec<u8>, usize)> = None;
+        if !mask.is_null() {
+            let mut mbm: BITMAP = std::mem::zeroed();
+            let got_mask = GetObjectW(
+                mask as HGDIOBJ,
+                std::mem::size_of::<BITMAP>() as i32,
+                &mut mbm as *mut _ as *mut _,
+            );
+            if got_mask != 0 && mbm.bmWidthBytes > 0 {
+                let len = mbm.bmWidthBytes as usize * height;
+                let mut bits = vec![0u8; len];
+                if GetBitmapBits(mask, len as i32, bits.as_mut_ptr() as *mut _) > 0 {
+                    mask_storage = Some((bits, mbm.bmWidthBytes as usize));
+                }
+            }
+        }
+
         SelectObject(mem, old);
         DeleteDC(mem);
         ReleaseDC(ptr::null_mut(), hdc);
@@ -162,10 +196,13 @@ fn hicon_to_png(hicon: HICON, base: &str) -> Option<PathBuf> {
         if lines == 0 {
             return None;
         }
-        let dir = std::env::temp_dir().join("pusa_icons");
+        let dir = std::env::temp_dir().join(ICON_CACHE_DIR);
         let _ = fs::create_dir_all(&dir);
         let out = dir.join(format!("{}.png", base));
-        save_bgra_as_png(&buf, width, height, &out)?;
+        let mask_ref = mask_storage
+            .as_ref()
+            .map(|(bits, stride)| (bits.as_slice(), *stride));
+        save_bgra_as_png(&buf, mask_ref, width, height, &out)?;
         Some(out)
     }
 }
@@ -188,7 +225,7 @@ pub fn extract_app_icon(
     if !path.is_empty() && Path::new(&path).is_file() {
         let base = cache_key(&format!("{}#{}", path, index));
         let out = std::env::temp_dir()
-            .join("pusa_icons")
+            .join(ICON_CACHE_DIR)
             .join(format!("{}.png", base));
         if out.is_file() {
             return Some(out);
@@ -238,7 +275,7 @@ pub fn extract_app_icon(
             if Path::new(&exe).is_file() {
                 let base = cache_key(&format!("{}#0", exe));
                 let out = std::env::temp_dir()
-                    .join("pusa_icons")
+                    .join(ICON_CACHE_DIR)
                     .join(format!("{}.png", base));
                 if out.is_file() {
                     return Some(out);

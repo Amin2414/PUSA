@@ -20,8 +20,8 @@ pub enum ThemeKind {
     Dark,
     Midnight,
     Ocean,
-    Metallic,
     #[default]
+    Metallic,
     Light,
     Solarized,
     Sand,
@@ -80,7 +80,7 @@ fn config_path() -> PathBuf {
     core::data_dir().join("ui-state.json")
 }
 
-/// Load the last theme, falling back to the light theme.
+/// Load the last theme, falling back to Metallic Dark for a fresh install.
 pub fn load() -> ThemeKind {
     fs::read_to_string(config_path())
         .ok()
@@ -288,8 +288,8 @@ mod tests {
     }
 
     #[test]
-    fn default_is_light() {
-        assert_eq!(ThemeKind::default(), ThemeKind::Light);
+    fn default_is_metallic_dark() {
+        assert_eq!(ThemeKind::default(), ThemeKind::Metallic);
     }
 
     #[test]

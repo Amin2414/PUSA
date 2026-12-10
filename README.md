@@ -146,16 +146,16 @@ uninstaller is built from the same patched stub, so it shows the same icon.
 An optional `icon_rel` points at an icon inside the payload; the installer uses
 it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 
-The GUI offers several dark palettes (Dark, Midnight, Ocean, Metallic Dark) and
-light palettes (Light, Solarized Light, Warm Sand). Metallic Dark uses a
-scratched steel-plate texture, tone-mapped into dark gunmetal, with bevelled
-panel seams and recessed corner screws. The two workflow tabs are inset
-slightly from the left edge, and the log text is padded so it never touches the
-corner screws. Content fades and slides in when the app opens, and switching
-tabs slides the new panel into place. The installed-app list keeps a fixed
-width while scrolling and can be widened or narrowed by dragging its edge. The
-theme selection is stored in `%APPDATA%\PickUsSomeApp\ui-state.json` and
-restored on the next launch.
+The GUI opens with **Metallic Dark** by default and also offers other dark
+palettes (Dark, Midnight, Ocean) and light palettes (Light, Solarized Light,
+Warm Sand). Metallic Dark uses a scratched steel-plate texture, tone-mapped
+into dark gunmetal, with bevelled panel seams and recessed corner screws. The
+tab row sits just below the top edge, and the log text and installed-app list
+are padded clear of the corner screws. Content fades and slides in when the app
+opens, and switching tabs slides the new panel into place. The installed-app
+list keeps a fixed width while scrolling and can be widened or narrowed by
+dragging its edge. The theme selection is stored in
+`%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
 
 When the setup installs into a different folder, captured absolute paths in
 registry string values, scheduled-task XML and environment values are rewritten

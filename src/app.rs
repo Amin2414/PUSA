@@ -222,6 +222,72 @@ impl PusaApp {
         }
     }
 
+    /// Primary action for the current tab, placed on the right side of the log
+    /// panel so it stays visible and clickable even when the window is short.
+    fn action_pane(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            egui::RichText::new("Action")
+                .strong()
+                .color(theme::heading_color(self.theme)),
+        );
+        ui.add_space(4.0);
+        match self.tab {
+            0 => {
+                if ui
+                    .add_enabled(
+                        !self.t1_busy,
+                        egui::Button::new("Unpack & repack as standalone setup"),
+                    )
+                    .clicked()
+                {
+                    self.run_repack();
+                }
+                self.action_status(ui, self.t1_status.clone());
+            }
+            1 if self.t2_backup => {
+                let label = if self.b3_all {
+                    format!(
+                        "Create backup ({} applications)",
+                        self.backup_candidates().len()
+                    )
+                } else {
+                    format!("Create backup ({} selected)", self.b3_selected.len())
+                };
+                if ui
+                    .add_enabled(!self.b3_busy, egui::Button::new(label))
+                    .clicked()
+                {
+                    self.run_backup();
+                }
+                self.action_status(ui, self.b3_status.clone());
+            }
+            1 => {
+                if ui
+                    .add_enabled(!self.t2_busy, egui::Button::new("Capture & build setup"))
+                    .clicked()
+                {
+                    self.run_capture();
+                }
+            }
+            _ => {
+                let enabled = !self.imp_busy && !self.imp_selected.is_empty();
+                let label = format!("Install selected apps ({})", self.imp_selected.len());
+                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                    self.run_import();
+                }
+                self.action_status(ui, self.imp_status.clone());
+            }
+        }
+    }
+
+    /// Green progress note shown under the primary action.
+    fn action_status(&self, ui: &mut egui::Ui, text: String) {
+        if !text.is_empty() {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(0, 140, 80)));
+        }
+    }
+
     fn switch_tab(&mut self, tab: usize, now: f64) {
         if tab == self.tab {
             return;
@@ -493,18 +559,6 @@ impl PusaApp {
                         }
                     }
                 });
-
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let btn = egui::Button::new("Unpack & repack as standalone setup");
-                    if ui.add_enabled(!self.t1_busy, btn).clicked() {
-                        self.run_repack();
-                    }
-                    ui.label(
-                        egui::RichText::new(self.t1_status.as_str())
-                            .color(egui::Color32::from_rgb(0, 140, 80)),
-                    );
-                });
             });
     }
 
@@ -659,121 +713,122 @@ impl PusaApp {
                     egui::vec2(ui.available_width(), available),
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
-                        // Nudge the details pane right so it does not crowd
-                        // the application list on the left.
-                        ui.indent("capture_details", |ui| {
-                            ui.label("Selected application:");
-                            match self.selected {
-                                Some(idx) => {
-                                    let a = &self.apps[idx];
-                                    let mut title = a.name.clone();
-                                    if !a.version.is_empty() {
-                                        title.push_str(&format!("  (v{})", a.version));
-                                    }
-                                    ui.label(egui::RichText::new(title).strong());
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "Publisher: {}\nLocation: {}",
-                                            if a.publisher.is_empty() {
-                                                "-"
-                                            } else {
-                                                &a.publisher
-                                            },
-                                            if a.install_location.is_empty() {
-                                                "-"
-                                            } else {
-                                                &a.install_location
+                        egui::ScrollArea::vertical()
+                            .id_salt("capture_details_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                // Nudge the details pane right so it does not crowd
+                                // the application list on the left.
+                                ui.indent("capture_details", |ui| {
+                                    ui.label("Selected application:");
+                                    match self.selected {
+                                        Some(idx) => {
+                                            let a = &self.apps[idx];
+                                            let mut title = a.name.clone();
+                                            if !a.version.is_empty() {
+                                                title.push_str(&format!("  (v{})", a.version));
                                             }
-                                        ))
-                                        .color(egui::Color32::from_gray(100)),
-                                    );
-                                }
-                                None => {
-                                    ui.label("(none)");
-                                }
-                            }
-                            ui.add_space(4.0);
-
-                            ui.horizontal(|ui| {
-                                ui.label("App folder (auto):");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.t2_folder)
-                                        .desired_width(260.0),
-                                );
-                                if ui.button("Browse...").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        self.t2_folder = dir.to_string_lossy().to_string();
+                                            ui.label(egui::RichText::new(title).strong());
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Publisher: {}\nLocation: {}",
+                                                    if a.publisher.is_empty() {
+                                                        "-"
+                                                    } else {
+                                                        &a.publisher
+                                                    },
+                                                    if a.install_location.is_empty() {
+                                                        "-"
+                                                    } else {
+                                                        &a.install_location
+                                                    }
+                                                ))
+                                                .color(egui::Color32::from_gray(100)),
+                                            );
+                                        }
+                                        None => {
+                                            ui.label("(none)");
+                                        }
                                     }
-                                }
-                            });
+                                    ui.add_space(4.0);
 
-                            egui::Frame::group(ui.style())
-                                .inner_margin(egui::Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.label(egui::RichText::new("Capture options").strong());
-                                    ui.checkbox(
-                                        &mut self.cap_appdata,
-                                        "Also capture AppData (settings)",
-                                    );
-                                    ui.checkbox(
-                                        &mut self.cap_reg,
-                                        "Auto-detect & capture registry keys",
-                                    );
-                                    ui.checkbox(
-                                        &mut self.cap_shortcuts,
-                                        "Create Desktop & Start-Menu shortcut to main app",
-                                    );
-                                    ui.label(
+                                    ui.horizontal(|ui| {
+                                        ui.label("App folder (auto):");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.t2_folder)
+                                                .desired_width(260.0),
+                                        );
+                                        if ui.button("Browse...").clicked() {
+                                            if let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                            {
+                                                self.t2_folder = dir.to_string_lossy().to_string();
+                                            }
+                                        }
+                                    });
+
+                                    egui::Frame::group(ui.style())
+                                        .inner_margin(egui::Margin::same(6))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new("Capture options").strong(),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.cap_appdata,
+                                                "Also capture AppData (settings)",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.cap_reg,
+                                                "Auto-detect & capture registry keys",
+                                            );
+                                            ui.checkbox(
+                                                &mut self.cap_shortcuts,
+                                                "Create Desktop & Start-Menu shortcut to main app",
+                                            );
+                                            ui.label(
                                     "Extra registry keys (one per line, e.g. HKCU\\Software\\X):",
                                 );
-                                    ui.add(
-                                        egui::TextEdit::multiline(&mut self.extra_keys)
-                                            .desired_rows(2)
-                                            .desired_width(360.0)
-                                            .code_editor(),
-                                    );
-                                });
+                                            ui.add(
+                                                egui::TextEdit::multiline(&mut self.extra_keys)
+                                                    .desired_rows(2)
+                                                    .desired_width(360.0)
+                                                    .code_editor(),
+                                            );
+                                        });
 
-                            ui.horizontal(|ui| {
-                                ui.label("App display name:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.t2_app)
-                                        .desired_width(180.0),
-                                );
+                                    ui.horizontal(|ui| {
+                                        ui.label("App display name:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.t2_app)
+                                                .desired_width(180.0),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.radio_value(
+                                            &mut self.t2_scope,
+                                            "user".to_string(),
+                                            "Per-user",
+                                        );
+                                        ui.radio_value(
+                                            &mut self.t2_scope,
+                                            "admin".to_string(),
+                                            "All users",
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Output setup file:");
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.t2_out)
+                                                .desired_width(260.0),
+                                        );
+                                        if ui.button("Browse...").clicked() {
+                                            if let Some(dir) = rfd::FileDialog::new().pick_folder()
+                                            {
+                                                self.t2_out = dir.to_string_lossy().to_string();
+                                            }
+                                        }
+                                    });
+                                });
                             });
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut self.t2_scope, "user".to_string(), "Per-user");
-                                ui.radio_value(
-                                    &mut self.t2_scope,
-                                    "admin".to_string(),
-                                    "All users",
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Output setup file:");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.t2_out)
-                                        .desired_width(260.0),
-                                );
-                                if ui.button("Browse...").clicked() {
-                                    if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                        self.t2_out = dir.to_string_lossy().to_string();
-                                    }
-                                }
-                            });
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        !self.t2_busy,
-                                        egui::Button::new("Capture & build setup"),
-                                    )
-                                    .clicked()
-                                {
-                                    self.run_capture();
-                                }
-                            });
-                        });
                     },
                 );
             });
@@ -913,25 +968,6 @@ impl PusaApp {
                         }
                     }
                 });
-                ui.horizontal(|ui| {
-                    let label = if self.b3_all {
-                        format!("Create backup ({} applications)", candidates.len())
-                    } else {
-                        format!("Create backup ({} selected)", self.b3_selected.len())
-                    };
-                    if ui
-                        .add_enabled(!self.b3_busy, egui::Button::new(label))
-                        .clicked()
-                    {
-                        self.run_backup();
-                    }
-                    if !self.b3_status.is_empty() {
-                        ui.label(
-                            egui::RichText::new(self.b3_status.as_str())
-                                .color(egui::Color32::from_rgb(0, 140, 80)),
-                        );
-                    }
-                });
                 ui.label(
                     egui::RichText::new(
                         "Restore the file from the \"Restore from a backup\" tab, or by \
@@ -1033,25 +1069,6 @@ impl PusaApp {
                                             }
                                         });
                                 });
-                            ui.horizontal(|ui| {
-                                let enabled = !self.imp_busy && !self.imp_selected.is_empty();
-                                let label =
-                                    format!("Install selected apps ({})", self.imp_selected.len());
-                                if ui
-                                    .add_enabled(enabled, egui::Button::new(label))
-                                    .clicked()
-                                {
-                                    self.run_import();
-                                }
-                                if !self.imp_status.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(self.imp_status.as_str())
-                                            .color(egui::Color32::from_rgb(0, 140, 80)),
-                                    );
-                                }
-                            });
-                        } else if !self.imp_status.is_empty() {
-                            ui.label(self.imp_status.as_str());
                         }
                     });
             });
@@ -1529,7 +1546,7 @@ impl eframe::App for PusaApp {
         egui::Panel::bottom("log_panel")
             .resizable(true)
             .default_size(170.0)
-            .min_size(80.0)
+            .min_size(110.0)
             .show(ui, |ui| {
                 paint_metal_plate(ui, metal_texture);
                 if dark_mode_texture {
@@ -1554,31 +1571,46 @@ impl eframe::App for PusaApp {
                                 )),
                                 |ui| {
                                     ui.add_space(2.0);
-                                    ui.label(
-                                        egui::RichText::new("Log")
-                                            .strong()
-                                            .color(theme::heading_color(self.theme)),
-                                    );
-                                    // Every active worker reports into this list; drawing one
-                                    // bar per job makes concurrent capture and backup work
-                                    // visible at the same time.
-                                    let jobs = progress::snapshots();
-                                    for job in &jobs {
-                                        let percent = (job.fraction * 100.0).round() as i32;
-                                        ui.add(
-                                            egui::ProgressBar::new(job.fraction)
-                                                .desired_width(ui.available_width())
-                                                .text(format!("{}  {}%", job.label, percent)),
-                                        );
-                                    }
-                                    ui.add_space(if jobs.is_empty() { 2.0 } else { 6.0 });
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("log_scroll")
-                                        .auto_shrink([false, false])
-                                        .stick_to_bottom(true)
-                                        .show(ui, |ui| {
-                                            ui.monospace(self.log_text.as_str());
+                                    // Left half: log and progress bars. Right
+                                    // half: the primary action, so the button
+                                    // never scrolls out of reach on a short
+                                    // window.
+                                    ui.columns(2, |cols| {
+                                        cols[0].horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new("Log")
+                                                    .strong()
+                                                    .color(theme::heading_color(self.theme)),
+                                            );
+                                            if ui.button("Clear log").clicked() {
+                                                self.log_text.clear();
+                                            }
                                         });
+                                        // Every active worker reports into this list; drawing
+                                        // one bar per job makes concurrent capture and backup
+                                        // work visible at the same time.
+                                        let jobs = progress::snapshots();
+                                        for job in &jobs {
+                                            let percent = (job.fraction * 100.0).round() as i32;
+                                            cols[0].add(
+                                                egui::ProgressBar::new(job.fraction)
+                                                    .desired_width(cols[0].available_width())
+                                                    .text(format!("{}  {}%", job.label, percent)),
+                                            );
+                                        }
+                                        cols[0].add_space(if jobs.is_empty() { 2.0 } else { 6.0 });
+                                        let log_height = cols[0].available_height();
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("log_scroll")
+                                            .auto_shrink([false, false])
+                                            .stick_to_bottom(true)
+                                            .max_height(log_height)
+                                            .show(&mut cols[0], |ui| {
+                                                ui.monospace(self.log_text.as_str());
+                                            });
+
+                                        self.action_pane(&mut cols[1]);
+                                    });
                                 },
                             );
                         });

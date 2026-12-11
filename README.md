@@ -162,10 +162,13 @@ Ocean) get their own brushed grain, diagonal hairlines and faint construction
 lines so they no longer look like solid fills. Section headlines are bold and
 use each palette's accent colour.
 The tab row sits just below the top edge, and the log text and installed-app
-list are padded clear of the corner screws. Content fades and slides in when the
-app opens, and switching tabs slides the new panel into place. The installed-app
-list keeps a fixed width while scrolling and can be widened or narrowed by
-dragging its edge.
+list are padded clear of the corner screws. The bottom panel is split into a
+log on the left (with a **Clear log** button) and the current workflow's primary
+button on the right, so the action stays clickable even when the window is
+short; the capture details pane scrolls on its own. Content fades and slides in
+when the app opens, and switching tabs slides the new panel into place. The
+installed-app list keeps a fixed width while scrolling and can be widened or
+narrowed by dragging its edge.
 Application icons keep their transparency instead of being drawn on a white
 square. The capture tab can show **Installed applications** (ordinary apps only)
 or **All applications** (including runtimes, SDKs and other system components),

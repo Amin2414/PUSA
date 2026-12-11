@@ -151,14 +151,12 @@ impl PusaApp {
             tx,
             rx,
         };
-        app.write_log("=== PUSA (Rust) started ===");
-        app.write_log(&format!("Theme: {}.", app.theme.label()));
         app.load_apps();
         // Point `.psbu` at the running executable and install the backup icon,
-        // so double-clicking a backup always opens this build.
-        match crate::file_assoc::register() {
-            Ok(()) => app.write_log("Registered .psbu backup files with PUSA."),
-            Err(e) => app.write_log(&format!("WARNING: cannot register .psbu files: {}", e)),
+        // so double-clicking a backup always opens this build. Successful
+        // registration stays silent; only problems are worth reporting.
+        if let Err(e) = crate::file_assoc::register() {
+            app.write_log(&format!("WARNING: cannot register .psbu files: {}", e));
         }
         // Uninstallers written by older PUSA builds cannot close a running app
         // before deleting its files. Refresh them in the background so Control
@@ -193,14 +191,17 @@ impl PusaApp {
         }
     }
 
-    /// Bold, theme-coloured headline used by every panel.
+    /// Bold, theme-coloured headline used by every panel. A short accent bar
+    /// and a larger face make the section titles read as headings rather than
+    /// ordinary labels.
     fn headline(&self, ui: &mut egui::Ui, text: &str) {
-        ui.label(
-            egui::RichText::new(text)
-                .size(21.0)
-                .strong()
-                .color(theme::heading_color(self.theme)),
-        );
+        let color = theme::heading_color(self.theme);
+        ui.horizontal(|ui| {
+            let (bar, _) = ui.allocate_exact_size(egui::vec2(4.0, 24.0), egui::Sense::hover());
+            ui.painter().rect_filled(bar, 2, color);
+            ui.add_space(3.0);
+            ui.label(egui::RichText::new(text).size(26.0).strong().color(color));
+        });
     }
 
     /// Theme picker, kept compact so it never crowds the tab row.
@@ -218,7 +219,6 @@ impl PusaApp {
         if self.theme != before {
             theme::apply(ui.ctx(), self.theme);
             theme::save(self.theme);
-            self.write_log(&format!("Theme changed to {}.", self.theme.label()));
         }
     }
 
@@ -278,6 +278,21 @@ impl PusaApp {
                 self.action_status(ui, self.imp_status.clone());
             }
         }
+
+        // Refresh sits under the primary action on every tab. It rescans the
+        // installed applications, drops the current selection and clears the
+        // log so the new scan starts from a clean slate.
+        let busy = self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy;
+        ui.add_space(10.0);
+        if ui
+            .add_enabled(!busy, egui::Button::new("Refresh"))
+            .on_hover_text(
+                "Rescan the installed applications, clear the log and drop the current selection.",
+            )
+            .clicked()
+        {
+            self.refresh_apps();
+        }
     }
 
     /// Green progress note shown under the primary action.
@@ -286,6 +301,55 @@ impl PusaApp {
             ui.add_space(6.0);
             ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(0, 140, 80)));
         }
+    }
+
+    /// Monospace log view. Error and warning lines are tinted so they stand
+    /// out from ordinary progress messages in every theme.
+    fn log_view(&self, ui: &mut egui::Ui) {
+        let dark = self.theme.is_dark();
+        let error_color = if dark {
+            egui::Color32::from_rgb(255, 122, 122)
+        } else {
+            egui::Color32::from_rgb(168, 32, 32)
+        };
+        let warning_color = if dark {
+            egui::Color32::from_rgb(240, 192, 92)
+        } else {
+            egui::Color32::from_rgb(138, 92, 0)
+        };
+        let normal_color = ui.visuals().text_color();
+        let font = egui::FontId::monospace(12.0);
+        let mut job = egui::text::LayoutJob::default();
+        for (i, line) in self.log_text.lines().enumerate() {
+            if i > 0 {
+                job.append(
+                    "\n",
+                    0.0,
+                    egui::text::TextFormat {
+                        font_id: font.clone(),
+                        color: normal_color,
+                        ..Default::default()
+                    },
+                );
+            }
+            let color = if line.contains("ERROR") {
+                error_color
+            } else if line.contains("WARNING") {
+                warning_color
+            } else {
+                normal_color
+            };
+            job.append(
+                line,
+                0.0,
+                egui::text::TextFormat {
+                    font_id: font.clone(),
+                    color,
+                    ..Default::default()
+                },
+            );
+        }
+        ui.label(job);
     }
 
     fn switch_tab(&mut self, tab: usize, now: f64) {
@@ -305,6 +369,23 @@ impl PusaApp {
             self.log_text.drain(..keep);
         }
         core::file_log(line);
+    }
+
+    /// Write an error to the log panel and show the matching message box, so
+    /// problems stay visible after the dialog is dismissed.
+    fn log_error(&mut self, title: &str, text: &str) {
+        self.write_log(&format!("ERROR: {}", text));
+        error_dialog(title, text);
+    }
+
+    /// Drop the current selection, clear the log and reload the application
+    /// list from the registry.
+    fn refresh_apps(&mut self) {
+        self.selected = None;
+        self.t2_app.clear();
+        self.t2_folder.clear();
+        self.log_text.clear();
+        self.load_apps();
     }
 
     fn load_apps(&mut self) {
@@ -332,8 +413,7 @@ impl PusaApp {
             Err(e) => {
                 self.apps.clear();
                 self.filtered.clear();
-                self.write_log(&format!("ERROR listing applications: {}", e));
-                error_dialog("Error listing applications", &e);
+                self.log_error("Error listing applications", &e);
             }
         }
     }
@@ -399,7 +479,7 @@ impl PusaApp {
     fn run_repack(&mut self) {
         let packed = self.t1_in.trim().to_string();
         if packed.is_empty() || !Path::new(&packed).is_file() {
-            error_dialog("Error", "Choose a valid setup file first.");
+            self.log_error("Error", "Choose a valid setup file first.");
             return;
         }
         let app = if self.t1_app.trim().is_empty() {
@@ -434,7 +514,7 @@ impl PusaApp {
 
     fn run_capture(&mut self) {
         let Some(idx) = self.selected else {
-            error_dialog("Error", "Select an installed application first.");
+            self.log_error("Error", "Select an installed application first.");
             return;
         };
         let a = self.apps[idx].clone();
@@ -1124,12 +1204,12 @@ impl PusaApp {
             picked
         };
         if targets.is_empty() {
-            error_dialog("Backup", "Select at least one application to back up.");
+            self.log_error("Backup", "Select at least one application to back up.");
             return;
         }
         let raw = self.b3_out.trim();
         if raw.is_empty() {
-            error_dialog("Backup", "Choose an output file for the backup.");
+            self.log_error("Backup", "Choose an output file for the backup.");
             return;
         }
         let requested = backup::ensure_extension(Path::new(raw));
@@ -1207,7 +1287,7 @@ impl PusaApp {
     fn run_import(&mut self) {
         let path = PathBuf::from(self.imp_path.trim());
         if !path.is_file() {
-            error_dialog("Restore", "Choose a valid backup file first.");
+            self.log_error("Restore", "Choose a valid backup file first.");
             return;
         }
         let selected: Vec<BackupApp> = self
@@ -1218,7 +1298,7 @@ impl PusaApp {
             .map(|(_, app)| app.clone())
             .collect();
         if selected.is_empty() {
-            error_dialog("Restore", "Select at least one application to install.");
+            self.log_error("Restore", "Select at least one application to install.");
             return;
         }
         self.imp_busy = true;
@@ -1571,45 +1651,73 @@ impl eframe::App for PusaApp {
                                 )),
                                 |ui| {
                                     ui.add_space(2.0);
-                                    // Left half: log and progress bars. Right
-                                    // half: the primary action, so the button
-                                    // never scrolls out of reach on a short
-                                    // window.
-                                    ui.columns(2, |cols| {
-                                        cols[0].horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new("Log")
-                                                    .strong()
-                                                    .color(theme::heading_color(self.theme)),
-                                            );
-                                            if ui.button("Clear log").clicked() {
-                                                self.log_text.clear();
-                                            }
-                                        });
-                                        // Every active worker reports into this list; drawing
-                                        // one bar per job makes concurrent capture and backup
-                                        // work visible at the same time.
-                                        let jobs = progress::snapshots();
-                                        for job in &jobs {
-                                            let percent = (job.fraction * 100.0).round() as i32;
-                                            cols[0].add(
-                                                egui::ProgressBar::new(job.fraction)
-                                                    .desired_width(cols[0].available_width())
-                                                    .text(format!("{}  {}%", job.label, percent)),
-                                            );
-                                        }
-                                        cols[0].add_space(if jobs.is_empty() { 2.0 } else { 6.0 });
-                                        let log_height = cols[0].available_height();
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("log_scroll")
-                                            .auto_shrink([false, false])
-                                            .stick_to_bottom(true)
-                                            .max_height(log_height)
-                                            .show(&mut cols[0], |ui| {
-                                                ui.monospace(self.log_text.as_str());
-                                            });
-
-                                        self.action_pane(&mut cols[1]);
+                                    // The log takes all leftover width and
+                                    // the action pane stays a narrow strip on
+                                    // the right, so buttons remain reachable
+                                    // without squeezing the log.
+                                    const ACTION_WIDTH: f32 = 240.0;
+                                    const COLUMN_GAP: f32 = 16.0;
+                                    let full_w = ui.available_width();
+                                    let full_h = ui.available_height();
+                                    let action_w = ACTION_WIDTH.min((full_w * 0.45).max(150.0));
+                                    let log_w = (full_w - action_w - COLUMN_GAP).max(80.0);
+                                    ui.horizontal_top(|ui| {
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(log_w, full_h),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_min_width(log_w);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new("Log").strong().color(
+                                                            theme::heading_color(self.theme),
+                                                        ),
+                                                    );
+                                                    if ui.button("Clear log").clicked() {
+                                                        self.log_text.clear();
+                                                    }
+                                                });
+                                                // Every active worker reports into this list;
+                                                // drawing one bar per job makes concurrent capture
+                                                // and backup work visible at the same time.
+                                                let jobs = progress::snapshots();
+                                                for job in &jobs {
+                                                    let percent =
+                                                        (job.fraction * 100.0).round() as i32;
+                                                    ui.add(
+                                                        egui::ProgressBar::new(job.fraction)
+                                                            .desired_width(ui.available_width())
+                                                            .text(format!(
+                                                                "{}  {}%",
+                                                                job.label, percent
+                                                            )),
+                                                    );
+                                                }
+                                                ui.add_space(if jobs.is_empty() {
+                                                    2.0
+                                                } else {
+                                                    6.0
+                                                });
+                                                let log_height = ui.available_height();
+                                                egui::ScrollArea::vertical()
+                                                    .id_salt("log_scroll")
+                                                    .auto_shrink([false, false])
+                                                    .stick_to_bottom(true)
+                                                    .max_height(log_height)
+                                                    .show(ui, |ui| {
+                                                        self.log_view(ui);
+                                                    });
+                                            },
+                                        );
+                                        ui.add_space(COLUMN_GAP);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(action_w, full_h),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_min_width(action_w);
+                                                self.action_pane(ui);
+                                            },
+                                        );
                                     });
                                 },
                             );
@@ -1622,8 +1730,15 @@ impl eframe::App for PusaApp {
             if dark_mode_texture {
                 paint_dark_mode(ui);
             }
-            // Drop the tab row below the top edge so it clears the plate screws.
-            ui.add_space(18.0);
+            // Drop the tab row below the top edge so it clears the plate screws,
+            // then frame it so the tabs read as the top bar in every theme.
+            ui.add_space(14.0);
+            let (strip_fill, strip_border) = theme::tab_strip_colors(self.theme);
+            let strip_line = if self.theme == ThemeKind::Light {
+                1.3
+            } else {
+                1.0
+            };
             // Keep the theme selector on the same row only when there is room
             // for it; on a narrow window it moves to its own row instead of
             // overlapping the "Restore from a backup" tab. The label and combo
@@ -1631,43 +1746,58 @@ impl eframe::App for PusaApp {
             // which avoids a right-to-left child consuming the whole content
             // area or being pushed off-screen.
             const THEME_SELECTOR_WIDTH: f32 = 172.0;
-            const EDGE_INSET: f32 = 22.0;
-            let inline_theme = ui.available_width() >= 900.0;
-            ui.horizontal(|ui| {
-                // Nudge the two workflow tabs in from the panel edge.
-                ui.add_space(EDGE_INSET);
-                if ui
-                    .selectable_label(self.tab == 0, "  1. Open a PickMeApp setup  ")
-                    .clicked()
-                {
-                    self.switch_tab(0, now);
-                }
-                if ui
-                    .selectable_label(self.tab == 1, "  2. Capture & back up apps  ")
-                    .clicked()
-                {
-                    self.switch_tab(1, now);
-                }
-                if ui
-                    .selectable_label(self.tab == 2, "  3. Restore from a backup  ")
-                    .clicked()
-                {
-                    self.switch_tab(2, now);
-                }
+            const EDGE_INSET: f32 = 4.0;
+            egui::Frame::new()
+                .fill(strip_fill)
+                .stroke(egui::Stroke::new(strip_line, strip_border))
+                .corner_radius(8)
+                .inner_margin(egui::Margin {
+                    left: 10,
+                    right: 10,
+                    top: 6,
+                    bottom: 6,
+                })
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let inline_theme = ui.available_width() >= 900.0;
+                    ui.horizontal(|ui| {
+                        ui.add_space(EDGE_INSET);
+                        if ui
+                            .selectable_label(self.tab == 0, "  1. Open a PickMeApp setup  ")
+                            .clicked()
+                        {
+                            self.switch_tab(0, now);
+                        }
+                        if ui
+                            .selectable_label(self.tab == 1, "  2. Capture & back up apps  ")
+                            .clicked()
+                        {
+                            self.switch_tab(1, now);
+                        }
+                        if ui
+                            .selectable_label(self.tab == 2, "  3. Restore from a backup  ")
+                            .clicked()
+                        {
+                            self.switch_tab(2, now);
+                        }
 
-                if inline_theme {
-                    let gap = (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
-                    ui.add_space(gap);
-                    self.theme_selector(ui);
-                }
-            });
-            if !inline_theme {
-                ui.horizontal(|ui| {
-                    let gap = (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
-                    ui.add_space(gap);
-                    self.theme_selector(ui);
+                        if inline_theme {
+                            let gap =
+                                (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
+                            ui.add_space(gap);
+                            self.theme_selector(ui);
+                        }
+                    });
+                    if !inline_theme {
+                        ui.horizontal(|ui| {
+                            let gap =
+                                (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
+                            ui.add_space(gap);
+                            self.theme_selector(ui);
+                        });
+                    }
                 });
-            }
+            ui.add_space(6.0);
             ui.separator();
 
             let tab_t = self

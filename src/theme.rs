@@ -190,6 +190,13 @@ pub fn heading_color(theme: ThemeKind) -> Color32 {
     palette(theme).accent
 }
 
+/// Fill and border for the frame that holds the workflow tabs. The window
+/// colour lifts the strip above the panel behind it in every palette.
+pub fn tab_strip_colors(theme: ThemeKind) -> (Color32, Color32) {
+    let p = palette(theme);
+    (p.window, p.border)
+}
+
 fn visuals(theme: ThemeKind) -> Visuals {
     let p = palette(theme);
     let mut v = if p.dark {

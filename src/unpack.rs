@@ -4,6 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::core::{self, Log};
+use crate::progress;
 use crate::setup;
 use crate::tap;
 
@@ -88,9 +89,12 @@ pub fn repack_packed_installer(
     }
 
     let work = core::workflow_dir("unpack");
+    progress::set(0.05, "Extracting the PickMeApp container");
     let (tap_path, _extract_dir) = unpack_packed_installer(packed_exe, &work, log)?;
     let payload_root = core::ensure_dir(&work.join("payload_root"));
+    progress::set(0.30, "Decoding the .tap payload");
     tap::reverse_tap(&tap_path, &payload_root, log)?;
+    progress::set(0.50, "Staging payload files");
 
     let app = app_name
         .map(str::trim)
@@ -161,6 +165,9 @@ pub fn repack_packed_installer(
         out_exe: out_exe.to_path_buf(),
         ..Default::default()
     };
-    setup::build_setup(opts, log)?;
+    progress::scope("Packing the new setup", 0.65, 0.33, || {
+        setup::build_setup(opts, log)
+    })?;
+    progress::set(0.99, "Finishing the setup");
     Ok(out_exe.to_string_lossy().to_string())
 }

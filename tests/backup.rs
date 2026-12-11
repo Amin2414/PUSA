@@ -8,7 +8,7 @@ use pusa::core;
 
 /// Capture a throwaway application into a backup, delete the source files, and
 /// restore it from the backup alone. This exercises the same code path the
-/// Backup & restore tab uses for real applications.
+/// restore tab uses for real applications.
 #[test]
 fn backup_roundtrip_restores_an_application_offline() {
     let root = std::env::temp_dir().join(format!("pusa_backup_roundtrip_{}", std::process::id()));
@@ -26,7 +26,7 @@ fn backup_roundtrip_restores_an_application_offline() {
         ..Default::default()
     };
 
-    let out = root.join("probe.pusabackup");
+    let out = root.join("probe.psbu");
     let log: core::Log = Arc::new(|_| {});
     backup::create_backup(&[app], &out, false, false, &log).expect("backup failed");
     assert!(out.is_file(), "backup file was not created");

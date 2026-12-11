@@ -2,6 +2,7 @@
 // console, so debug builds no longer flash a console window when double-clicked.
 #![windows_subsystem = "windows"]
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use pusa::{app, capture, core, extract, icon};
@@ -12,6 +13,13 @@ fn main() -> eframe::Result<()> {
         selftest();
         return Ok(());
     }
+
+    // Windows passes the clicked `.psbu` file (or any file dragged onto
+    // pusa.exe) as the first argument. The UI opens it in the restore tab.
+    let startup_file: Option<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .find(|path| path.is_file());
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
@@ -25,7 +33,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "PickUsSomeApp",
         options,
-        Box::new(|cc| Ok(Box::new(app::PusaApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(app::PusaApp::new(cc, startup_file.clone())))),
     )
 }
 

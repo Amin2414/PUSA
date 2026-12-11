@@ -30,6 +30,7 @@ use windows::Win32::System::TaskScheduler::{
 };
 
 use crate::core::{self, Log};
+use crate::progress;
 use crate::setup;
 
 // ---------------------------------------------------------------- data model
@@ -1543,6 +1544,8 @@ fn copy_tree(src: &Path, dst: &Path, log: &Log) -> bool {
     core::ensure_dir(dst);
     let mut ok = true;
     let mut failures = 0usize;
+    let total = core::file_count(src).max(1);
+    let mut done = 0usize;
     for entry in walkdir::WalkDir::new(src)
         .into_iter()
         .filter_map(Result::ok)
@@ -1572,6 +1575,10 @@ fn copy_tree(src: &Path, dst: &Path, log: &Log) -> bool {
                     e
                 ));
             }
+        }
+        done += 1;
+        if done % 8 == 0 || done == total {
+            progress::set(done as f32 / total as f32, "Copying application files");
         }
     }
     if failures > 10 {
@@ -1641,6 +1648,7 @@ pub fn capture_app(
     }
 
     // Preferred path for MSI apps: reinstall the original cached package.
+    progress::set(0.03, "Checking the installed application");
     if is_msi_app(app_info) {
         if let Some(msi) = find_msi_product(app_info) {
             log(&format!(
@@ -1668,7 +1676,10 @@ pub fn capture_app(
                     icon_source: detect_main_exe(app_info, None).map(PathBuf::from),
                     ..Default::default()
                 };
-                setup::build_setup(opts, log)?;
+                progress::scope("Building an installer from the MSI", 0.05, 0.92, || {
+                    setup::build_setup(opts, log)
+                })?;
+                progress::set(0.99, "Finishing the installer");
                 return Ok(out_exe.to_string_lossy().to_string());
             }
         } else {
@@ -1682,33 +1693,39 @@ pub fn capture_app(
     core::ensure_dir(&payload);
     let mut copied = 0usize;
 
-    copy_into(&loc, &payload, ".", log, &mut copied);
+    progress::scope("Collecting application files", 0.05, 0.35, || {
+        copy_into(&loc, &payload, ".", log, &mut copied);
+    });
 
     let app_name_safe = clean_reg_text(&app);
     if include_appdata {
-        for (var, rel) in [
-            ("APPDATA", "AppData\\Roaming"),
-            ("LOCALAPPDATA", "AppData\\Local"),
-        ] {
-            if let Ok(base) = env::var(var) {
-                if base.is_empty() {
-                    continue;
-                }
-                let cand = Path::new(&base).join(&app_name_safe);
-                if cand.is_dir() {
-                    copy_into(
-                        &cand.to_string_lossy(),
-                        &payload,
-                        &format!("{}\\{}", rel, app_name_safe),
-                        log,
-                        &mut copied,
-                    );
+        progress::scope("Collecting AppData", 0.40, 0.12, || {
+            for (var, rel) in [
+                ("APPDATA", "AppData\\Roaming"),
+                ("LOCALAPPDATA", "AppData\\Local"),
+            ] {
+                if let Ok(base) = env::var(var) {
+                    if base.is_empty() {
+                        continue;
+                    }
+                    let cand = Path::new(&base).join(&app_name_safe);
+                    if cand.is_dir() {
+                        copy_into(
+                            &cand.to_string_lossy(),
+                            &payload,
+                            &format!("{}\\{}", rel, app_name_safe),
+                            log,
+                            &mut copied,
+                        );
+                    }
                 }
             }
-        }
+        });
     }
 
+    progress::set(0.54, "Removing unreadable files");
     core::purge_unreadable(&payload, Some(log));
+    progress::set(0.58, "Capturing registry settings");
 
     // Registry capture. A backup can ask for files only, in which case even the
     // class registrations below are skipped.
@@ -1749,6 +1766,7 @@ pub fn capture_app(
     if !keys.is_empty() || !exported.is_empty() {
         log(&format!("Registry captured: {} key(s)", exported.len()));
     }
+    progress::set(0.68, "Detecting executable and OS integration");
 
     let total_payload = core::file_count(&payload);
     if total_payload == 0 && exported.is_empty() {
@@ -1847,6 +1865,7 @@ pub fn capture_app(
         "Main executable: {}",
         main_rel.as_deref().unwrap_or("not detected")
     ));
+    progress::set(0.84, "Preparing the installer");
 
     let opts = setup::SetupOptions {
         app_name: app,
@@ -1877,7 +1896,10 @@ pub fn capture_app(
         env: env_vars,
         msi: None,
     };
-    setup::build_setup(opts, log)?;
+    progress::scope("Packing files into the setup", 0.88, 0.11, || {
+        setup::build_setup(opts, log)
+    })?;
+    progress::set(0.99, "Finishing the setup");
     Ok(out_exe.to_string_lossy().to_string())
 }
 

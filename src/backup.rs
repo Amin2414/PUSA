@@ -1,6 +1,6 @@
 //! One-file backups of installed applications.
 //!
-//! A backup is a plain ZIP file with a `.pusabackup` extension:
+//! A backup is a plain ZIP file with a `.psbu` extension:
 //!
 //! ```text
 //! [ pusa-backup.json ][ apps/app-0001.exe ][ apps/app-0002.exe ] ...
@@ -22,8 +22,11 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::capture::{self, AppInfo};
 use crate::core::{self, Log};
+use crate::progress;
 
-pub const BACKUP_EXT: &str = "pusabackup";
+pub const BACKUP_EXT: &str = "psbu";
+/// Backups created before the extension was shortened are still readable.
+pub const LEGACY_EXT: &str = "pusabackup";
 pub const MANIFEST_ENTRY: &str = "pusa-backup.json";
 pub const FORMAT_VERSION: u32 = 1;
 
@@ -84,6 +87,7 @@ pub fn create_backup(
     if apps.is_empty() {
         return Err("No applications selected for backup.".to_string());
     }
+    progress::set(0.01, "Preparing the backup file");
 
     let work = core::workflow_dir("backup");
     let exe_dir = work.join("apps");
@@ -107,9 +111,12 @@ pub fn create_backup(
         apps: Vec::new(),
     };
     let mut failed: Vec<String> = Vec::new();
+    let total_apps = apps.len().max(1);
 
     for (index, app) in apps.iter().enumerate() {
         log(&format!("Backing up {}...", app.name));
+        let base = index as f32 / total_apps as f32;
+        let span = 1.0 / total_apps as f32;
         let folder = capture::guess_install_folder(app);
         let install_folder = if folder.trim().is_empty() {
             None
@@ -126,18 +133,20 @@ pub fn create_backup(
             Some(Vec::new())
         };
 
-        let captured = capture::capture_app(
-            app,
-            &out_exe,
-            &app.name,
-            scope,
-            include_appdata,
-            true,
-            keys,
-            log,
-            install_folder,
-            include_registry,
-        );
+        let captured = progress::scope(format!("Backing up {}", app.name), base, span, || {
+            capture::capture_app(
+                app,
+                &out_exe,
+                &app.name,
+                scope,
+                include_appdata,
+                true,
+                keys,
+                log,
+                install_folder,
+                include_registry,
+            )
+        });
         if let Err(e) = captured {
             log(&format!("WARNING: could not back up {}: {}", app.name, e));
             failed.push(format!("{}: {}", app.name, e));
@@ -146,6 +155,10 @@ pub fn create_backup(
         }
 
         let entry = format!("apps/app-{:04}.exe", index + 1);
+        progress::set(
+            (index as f32 + 0.97) / total_apps as f32,
+            format!("Adding {} to the backup file", app.name),
+        );
         if let Err(e) = add_entry(&mut zip, &entry, &out_exe, stored) {
             log(&format!(
                 "WARNING: could not add {} to backup: {}",
@@ -181,6 +194,7 @@ pub fn create_backup(
 
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("Cannot serialise backup manifest: {}", e))?;
+    progress::set(0.99, "Writing the backup manifest");
     zip.start_file(MANIFEST_ENTRY, packed)
         .map_err(|e| format!("Cannot write backup manifest: {}", e))?;
     zip.write_all(&json)
@@ -287,16 +301,23 @@ pub fn restore_apps(path: &Path, apps: &[BackupApp], log: &Log) -> Result<String
 
     let mut installed: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let total_apps = apps.len().max(1);
 
     for (index, app) in apps.iter().enumerate() {
         log(&format!("Installing {}...", app.name));
         let exe = temp.join(format!("app-{:04}.exe", index + 1));
-        if let Err(e) = extract_entry(&mut archive, &app.entry, &exe) {
-            log(&format!("ERROR: {}: {}", app.name, e));
-            failed.push(format!("{}: {}", app.name, e));
-            continue;
-        }
-        match run_setup(&exe) {
+        let base = index as f32 / total_apps as f32;
+        let span = 1.0 / total_apps as f32;
+        let outcome: Result<(), String> =
+            progress::scope(format!("Restoring {}", app.name), base, span, || {
+                progress::set(0.1, "Extracting the embedded setup");
+                extract_entry(&mut archive, &app.entry, &exe)?;
+                progress::set(0.4, format!("Installing {}", app.name));
+                run_setup(&exe)?;
+                progress::set(0.95, "Cleaning up");
+                Ok(())
+            });
+        match outcome {
             Ok(()) => {
                 log(&format!("{} installed.", app.name));
                 installed.push(app.name.clone());
@@ -368,7 +389,7 @@ fn run_setup(exe: &Path) -> Result<(), String> {
 pub fn ensure_extension(path: &Path) -> PathBuf {
     let has_ext = path
         .extension()
-        .map(|e| e.eq_ignore_ascii_case(BACKUP_EXT))
+        .map(|e| e.eq_ignore_ascii_case(BACKUP_EXT) || e.eq_ignore_ascii_case(LEGACY_EXT))
         .unwrap_or(false);
     if has_ext {
         path.to_path_buf()
@@ -378,6 +399,13 @@ pub fn ensure_extension(path: &Path) -> PathBuf {
         name.push(BACKUP_EXT);
         PathBuf::from(name)
     }
+}
+
+/// Whether a path looks like a PUSA backup (current or legacy extension).
+pub fn is_backup_path(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.eq_ignore_ascii_case(BACKUP_EXT) || e.eq_ignore_ascii_case(LEGACY_EXT))
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -447,15 +475,29 @@ mod tests {
     fn adds_the_backup_extension_once() {
         assert_eq!(
             ensure_extension(Path::new(r"C:\Users\me\Desktop\apps")),
-            PathBuf::from(r"C:\Users\me\Desktop\apps.pusabackup")
+            PathBuf::from(r"C:\Users\me\Desktop\apps.psbu")
+        );
+        assert_eq!(
+            ensure_extension(Path::new(r"C:\Users\me\Desktop\apps.psbu")),
+            PathBuf::from(r"C:\Users\me\Desktop\apps.psbu")
+        );
+        assert_eq!(
+            ensure_extension(Path::new(r"C:\Users\me\Desktop\apps.PSBU")),
+            PathBuf::from(r"C:\Users\me\Desktop\apps.PSBU")
         );
         assert_eq!(
             ensure_extension(Path::new(r"C:\Users\me\Desktop\apps.pusabackup")),
             PathBuf::from(r"C:\Users\me\Desktop\apps.pusabackup")
         );
-        assert_eq!(
-            ensure_extension(Path::new(r"C:\Users\me\Desktop\apps.PUSABACKUP")),
-            PathBuf::from(r"C:\Users\me\Desktop\apps.PUSABACKUP")
-        );
+    }
+
+    #[test]
+    fn recognises_current_and_legacy_backup_paths() {
+        assert!(is_backup_path(Path::new("C:/Users/me/Desktop/apps.psbu")));
+        assert!(is_backup_path(Path::new("C:/Users/me/Desktop/apps.PSBU")));
+        assert!(is_backup_path(Path::new(
+            "C:/Users/me/Desktop/apps.pusabackup"
+        )));
+        assert!(!is_backup_path(Path::new("C:/Users/me/Desktop/apps.zip")));
     }
 }

@@ -14,6 +14,7 @@ use pusa_shared::{
 use crate::capture::{DriverInfo, EnvVar, FirewallRule, MsiProduct, ServiceInfo, TaskInfo};
 use crate::core::{self, Log};
 use crate::icon_embed;
+use crate::progress;
 
 pub type Shortcut = ShortcutData;
 
@@ -286,6 +287,8 @@ fn zip_dir(src: &Path, dst: &Path) -> Result<u64, String> {
         .collect();
     entries.sort();
 
+    let total_files = entries.iter().filter(|p| p.is_file()).count().max(1);
+    let mut done = 0usize;
     let mut buffer = Vec::new();
     for path in entries {
         let rel = match path.strip_prefix(src) {
@@ -311,6 +314,8 @@ fn zip_dir(src: &Path, dst: &Path) -> Result<u64, String> {
             writer
                 .write_all(&buffer)
                 .map_err(|e| format!("Cannot write {} to payload: {}", path.display(), e))?;
+            done += 1;
+            progress::set(done as f32 / total_files as f32, "Packing files");
         }
     }
 

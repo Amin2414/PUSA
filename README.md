@@ -112,6 +112,7 @@ pusa-rs/
     icon.rs                Win32 icon extraction to PNG cache
     icon_embed.rs          copies the app icon onto the setup/uninstaller stub
     file_assoc.rs          .psbu file association + backup file icon
+    maintenance.rs         refreshes uninstallers written by older PUSA builds
     progress.rs            per-job progress reporting for the log panel bars
     theme.rs               dark/light GUI palettes + persisted selection
     capture.rs             skill_capture.py — app/registry/OS-integration capture
@@ -230,9 +231,19 @@ the `Uninstall.exe` it wrote.
 
 The uninstaller requests administrator rights automatically when its install
 folder is under `Program Files` or `ProgramData`, even for packages captured
-from a per-user location. If files are still locked (the application is
-running), it restores the Apps & features entry and the uninstaller file so the
-uninstall can be retried after closing the application.
+from a per-user location. It also closes processes running from the install
+folder (the application itself plus helpers such as crash handlers or
+launchers) before deleting files, so a background helper cannot make uninstall
+fail. If a file is still locked, it restores the Apps & features entry and the
+uninstaller file so the uninstall can be retried.
+
+Uninstallers written by older PUSA versions are refreshed automatically when
+PUSA starts: their embedded manifest is kept and only the cleanup stub is
+replaced, so Control Panel gains the new behaviour without reinstalling the
+application. Uninstallers installed under `Program Files` are updated when PUSA
+runs with administrator rights. Restoring from an older `.psbu` file applies the
+same refresh to each embedded setup before it runs, so applications restored
+into `Program Files` are fixed even when PUSA itself is not elevated.
 
 Data and work directories resolve to the executable's folder (or the project
 root in `cargo run`/`cargo test`), with `PUSA_HOME` overriding the data dir and

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
@@ -232,6 +232,77 @@ pub fn is_protected_dir(dir: &Path) -> bool {
     false
 }
 
+/// Terminate every process whose executable lives inside `dir`.
+///
+/// Captured desktop apps often keep a launcher, crash handler or updater
+/// running. Windows then refuses to delete their files, which used to leave the
+/// install folder behind during uninstall. The uninstaller now closes those
+/// processes itself, the same way mainstream installers do.
+pub fn terminate_processes_in(dir: &Path) {
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+
+    let target = normalise(dir);
+    if target.is_empty() {
+        return;
+    }
+
+    let snapshot = match unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) } {
+        Ok(handle) => handle,
+        Err(_) => return,
+    };
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let self_pid = std::process::id();
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while has_entry {
+        let pid = entry.th32ProcessID;
+        if pid != 0 && pid != self_pid {
+            if let Ok(process) = unsafe {
+                OpenProcess(
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    false,
+                    pid,
+                )
+            } {
+                let mut buffer = [0u16; 32768];
+                let mut length = buffer.len() as u32;
+                if unsafe {
+                    QueryFullProcessImageNameW(
+                        process,
+                        PROCESS_NAME_WIN32,
+                        PWSTR(buffer.as_mut_ptr()),
+                        &mut length,
+                    )
+                }
+                .is_ok()
+                {
+                    let exe = normalise(Path::new(&String::from_utf16_lossy(
+                        &buffer[..length as usize],
+                    )));
+                    if !exe.is_empty()
+                        && (exe == target || exe.starts_with(&(target.clone() + "\\")))
+                    {
+                        let _ = unsafe { TerminateProcess(process, 1) };
+                    }
+                }
+                let _ = unsafe { CloseHandle(process) };
+            }
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+}
+
 /// Delete the install directory. Returns `false` when the folder could not be
 /// removed completely (for example because the application is still running),
 /// so the caller can restore the Add/Remove Programs entry and let the user
@@ -254,12 +325,19 @@ pub fn purge_dir(dir: &Path) -> bool {
         );
         return false;
     }
-    for _ in 0..80 {
+    // Close the application (and its helpers) before touching its files.
+    terminate_processes_in(dir);
+    for attempt in 0..80 {
         if !dir.exists() {
             return true;
         }
         if fs::remove_dir_all(dir).is_ok() {
             return true;
+        }
+        // A helper may have respawned while we were deleting; close it again
+        // once per second instead of giving up on the first locked file.
+        if attempt % 4 == 3 {
+            terminate_processes_in(dir);
         }
         std::thread::sleep(Duration::from_millis(250));
     }

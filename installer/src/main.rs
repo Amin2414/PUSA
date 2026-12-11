@@ -20,7 +20,14 @@ use std::path::{Path, PathBuf};
 
 use pusa_shared::{build_package, read_trailer, split_package, InstallMode, Manifest};
 
+// Keep this marker in the stub's code/data. PUSA uses it to recognise an
+// uninstaller that already contains the current cleanup logic.
+#[used]
+static CLEANUP_MARKER: [u8; 16] = *pusa_shared::STUB_CLEANUP_MARKER;
+
 fn main() {
+    // Keep the revision marker in the released stub so PUSA can recognise it.
+    let _ = std::hint::black_box(&CLEANUP_MARKER);
     let code = run();
     std::process::exit(code);
 }

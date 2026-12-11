@@ -167,6 +167,13 @@ impl PusaApp {
             Ok(()) => app.write_log("Registered .psbu backup files with PUSA."),
             Err(e) => app.write_log(&format!("WARNING: cannot register .psbu files: {}", e)),
         }
+        // Uninstallers written by older PUSA builds cannot close a running app
+        // before deleting its files. Refresh them in the background so Control
+        // Panel picks up the fixed cleanup logic without reinstalling.
+        let repair_log = app.log_sink.clone();
+        std::thread::spawn(move || {
+            crate::maintenance::refresh_uninstallers(&repair_log);
+        });
         if let Some(path) = startup_file {
             if backup::is_backup_path(&path) {
                 app.load_backup(path);
@@ -1224,6 +1231,14 @@ impl PusaApp {
                         Ok(message) => {
                             self.imp_status = message.clone();
                             self.write_log(&format!("DONE: {}", message));
+                            // Restored setups may embed an uninstaller built by
+                            // an older PUSA that cannot close a running app.
+                            // Refresh them now so Control Panel works straight
+                            // away instead of after the next PUSA launch.
+                            let repair_log = self.log_sink.clone();
+                            std::thread::spawn(move || {
+                                crate::maintenance::refresh_uninstallers(&repair_log);
+                            });
                         }
                         Err(e) => {
                             self.imp_status.clear();

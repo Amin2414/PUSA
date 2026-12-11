@@ -1,6 +1,6 @@
 [package]
 name = "pusa-installer"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Rust installer/uninstaller runtime embedded in PUSA setups"
 license = "MIT"
@@ -24,6 +24,7 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_System_TaskScheduler",

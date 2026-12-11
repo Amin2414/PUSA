@@ -18,6 +18,7 @@ pub mod extract;
 pub mod file_assoc;
 pub mod icon;
 pub mod icon_embed;
+pub mod maintenance;
 pub mod metal;
 pub mod progress;
 pub mod setup;

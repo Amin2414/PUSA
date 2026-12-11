@@ -312,6 +312,17 @@ pub fn restore_apps(path: &Path, apps: &[BackupApp], log: &Log) -> Result<String
             progress::scope(format!("Restoring {}", app.name), base, span, || {
                 progress::set(0.1, "Extracting the embedded setup");
                 extract_entry(&mut archive, &app.entry, &exe)?;
+                // Backups made by older PUSA versions carry setups whose
+                // uninstaller cannot close a running app. Swap in the current
+                // stub before the setup runs so the installed entry is fixed.
+                match crate::maintenance::refresh_setup_file(&exe, &temp) {
+                    Ok(true) => log(&format!("Updated the embedded setup for {}.", app.name)),
+                    Ok(false) => {}
+                    Err(e) => log(&format!(
+                        "WARNING: cannot update the embedded setup for {}: {}",
+                        app.name, e
+                    )),
+                }
                 progress::set(0.4, format!("Installing {}", app.name));
                 run_setup(&exe)?;
                 progress::set(0.95, "Cleaning up");

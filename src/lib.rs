@@ -11,6 +11,7 @@
 //! - `app`       <- the tkinter UI in app.py
 
 pub mod app;
+pub mod backup;
 pub mod capture;
 pub mod core;
 pub mod extract;

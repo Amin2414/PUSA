@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::backup::{self, BackupApp};
 use crate::capture::{self, AppInfo};
 use crate::core::{self, Log};
 use crate::icon;
@@ -20,6 +21,12 @@ enum Msg {
         error_title: &'static str,
         result: Result<String, String>,
         open: Option<PathBuf>,
+    },
+    BackupDone {
+        result: Result<String, String>,
+    },
+    ImportDone {
+        result: Result<String, String>,
     },
 }
 
@@ -53,6 +60,21 @@ pub struct PusaApp {
     cap_shortcuts: bool,
     extra_keys: String,
     t2_busy: bool,
+    // Tab 3 - backup and restore
+    b3_all: bool,
+    b3_selected: HashSet<usize>,
+    b3_search: String,
+    b3_appdata: bool,
+    b3_reg: bool,
+    b3_out: String,
+    b3_busy: bool,
+    b3_status: String,
+    imp_path: String,
+    imp_created: String,
+    imp_apps: Vec<BackupApp>,
+    imp_selected: HashSet<usize>,
+    imp_busy: bool,
+    imp_status: String,
     // Shared
     theme: ThemeKind,
     metal_texture: Option<egui::TextureHandle>,
@@ -105,6 +127,25 @@ impl PusaApp {
             cap_shortcuts: true,
             extra_keys: String::new(),
             t2_busy: false,
+            b3_all: true,
+            b3_selected: HashSet::new(),
+            b3_search: String::new(),
+            b3_appdata: true,
+            b3_reg: true,
+            b3_out: format!(
+                "{}\\PUSA-backup-{}.{}",
+                desktop_dir(),
+                chrono::Local::now().format("%Y-%m-%d"),
+                backup::BACKUP_EXT
+            ),
+            b3_busy: false,
+            b3_status: String::new(),
+            imp_path: String::new(),
+            imp_created: String::new(),
+            imp_apps: Vec::new(),
+            imp_selected: HashSet::new(),
+            imp_busy: false,
+            imp_status: String::new(),
             theme,
             metal_texture: None,
             metallica_texture: None,
@@ -168,6 +209,7 @@ impl PusaApp {
                 self.icons.clear();
                 self.icon_attempted.clear();
                 self.selected = None;
+                self.b3_selected.clear();
                 self.rebuild_filter();
                 let total = self.apps.len();
                 let installed = self
@@ -337,6 +379,7 @@ impl PusaApp {
                 Some(keys),
                 &log,
                 install_folder,
+                use_reg,
             );
             let open = result.as_ref().ok().map(PathBuf::from);
             let _ = tx.send(Msg::Done {
@@ -348,67 +391,80 @@ impl PusaApp {
     }
 
     fn tab1(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Unpack a PickMeApp setup");
-        ui.label(
-            "Step 1: choose the PickMeApp-packed setup, then rebuild its payload as a \
+        // Match the 22 px inset of the tab row and tab 2 so the workflow does
+        // not sit flush against the panel edge.
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 22,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                ui.heading("Unpack a PickMeApp setup");
+                ui.label(
+                    "Step 1: choose the PickMeApp-packed setup, then rebuild its payload as a \
              standalone installer.",
-        );
-        ui.add_space(8.0);
+                );
+                ui.add_space(8.0);
 
-        ui.horizontal(|ui| {
-            if ui.button("Choose a PickMeApp setup file...").clicked() {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Pick the PickMeApp-packed setup file")
-                    .add_filter("PickMeApp setup", &["exe"])
-                    .add_filter("Executable", &["exe"])
-                    .add_filter("All files", &["*"])
-                    .pick_file()
-                {
-                    self.t1_in = path.to_string_lossy().to_string();
-                    self.t1_app = core::app_name_from_file(&path);
-                }
-            }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.t1_in)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(r"C:\path\to\App_packed_1.exe"),
-            );
-        });
+                ui.horizontal(|ui| {
+                    if ui.button("Choose a PickMeApp setup file...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .set_title("Pick the PickMeApp-packed setup file")
+                            .add_filter("PickMeApp setup", &["exe"])
+                            .add_filter("Executable", &["exe"])
+                            .add_filter("All files", &["*"])
+                            .pick_file()
+                        {
+                            self.t1_in = path.to_string_lossy().to_string();
+                            self.t1_app = core::app_name_from_file(&path);
+                        }
+                    }
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.t1_in)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(r"C:\path\to\App_packed_1.exe"),
+                    );
+                });
 
-        ui.horizontal(|ui| {
-            ui.label("App name:");
-            ui.add(egui::TextEdit::singleline(&mut self.t1_app).desired_width(200.0));
-            ui.add_space(12.0);
-            ui.label("Install scope:");
-            ui.radio_value(
-                &mut self.t1_scope,
-                "user".to_string(),
-                "Per-user (no admin)",
-            );
-            ui.radio_value(&mut self.t1_scope, "admin".to_string(), "All users (admin)");
-        });
+                ui.horizontal(|ui| {
+                    ui.label("App name:");
+                    ui.add(egui::TextEdit::singleline(&mut self.t1_app).desired_width(200.0));
+                    ui.add_space(12.0);
+                    ui.label("Install scope:");
+                    ui.radio_value(
+                        &mut self.t1_scope,
+                        "user".to_string(),
+                        "Per-user (no admin)",
+                    );
+                    ui.radio_value(&mut self.t1_scope, "admin".to_string(), "All users (admin)");
+                });
 
-        ui.horizontal(|ui| {
-            ui.label("Output setup file:");
-            ui.add(egui::TextEdit::singleline(&mut self.t1_out).desired_width(f32::INFINITY));
-            if ui.button("Browse...").clicked() {
-                if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                    self.t1_out = dir.to_string_lossy().to_string();
-                }
-            }
-        });
+                ui.horizontal(|ui| {
+                    ui.label("Output setup file:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.t1_out).desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Browse...").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            self.t1_out = dir.to_string_lossy().to_string();
+                        }
+                    }
+                });
 
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            let btn = egui::Button::new("Unpack & repack as standalone setup");
-            if ui.add_enabled(!self.t1_busy, btn).clicked() {
-                self.run_repack();
-            }
-            ui.label(
-                egui::RichText::new(self.t1_status.as_str())
-                    .color(egui::Color32::from_rgb(0, 140, 80)),
-            );
-        });
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let btn = egui::Button::new("Unpack & repack as standalone setup");
+                    if ui.add_enabled(!self.t1_busy, btn).clicked() {
+                        self.run_repack();
+                    }
+                    ui.label(
+                        egui::RichText::new(self.t1_status.as_str())
+                            .color(egui::Color32::from_rgb(0, 140, 80)),
+                    );
+                });
+            });
     }
 
     fn tab2(&mut self, ui: &mut egui::Ui) {
@@ -644,6 +700,373 @@ impl PusaApp {
             });
     }
 
+    fn backup_candidates(&self) -> Vec<usize> {
+        self.apps
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.system_component && !is_system_dependency(a))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn tab3(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 22,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("tab3_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.heading("Back up installed applications");
+                        ui.label(
+                            "Package installed applications into one backup file, then restore them \
+                             on another PC without an internet connection.",
+                        );
+                        ui.add_space(6.0);
+
+                        let candidates = self.backup_candidates();
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut self.b3_all, true, "All installed applications");
+                            ui.radio_value(&mut self.b3_all, false, "Selected applications");
+                        });
+
+                        if !self.b3_all {
+                            ui.horizontal(|ui| {
+                                ui.label("Search:");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.b3_search)
+                                        .desired_width(220.0)
+                                        .hint_text("name or publisher"),
+                                );
+                                if ui.button("Select all").clicked() {
+                                    self.b3_selected = candidates.iter().copied().collect();
+                                }
+                                if ui.button("Select none").clicked() {
+                                    self.b3_selected.clear();
+                                }
+                                ui.label(format!("{} selected", self.b3_selected.len()));
+                            });
+
+                            let query = self.b3_search.trim().to_lowercase();
+                            let rows: Vec<(usize, String, String)> = candidates
+                                .iter()
+                                .filter_map(|&idx| {
+                                    let app = &self.apps[idx];
+                                    if !query.is_empty()
+                                        && !app.name.to_lowercase().contains(&query)
+                                        && !app.publisher.to_lowercase().contains(&query)
+                                    {
+                                        return None;
+                                    }
+                                    let label = if app.version.is_empty() {
+                                        app.name.clone()
+                                    } else {
+                                        format!("{}  (v{})", app.name, app.version)
+                                    };
+                                    Some((idx, label, app.publisher.clone()))
+                                })
+                                .collect();
+                            egui::Frame::group(ui.style())
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("backup_app_list")
+                                        .max_height(170.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            if rows.is_empty() {
+                                                ui.label("No applications match the search.");
+                                            }
+                                            for (idx, label, publisher) in &rows {
+                                                let mut checked = self.b3_selected.contains(idx);
+                                                let response =
+                                                    ui.checkbox(&mut checked, label).on_hover_text(
+                                                        if publisher.is_empty() {
+                                                            label.as_str()
+                                                        } else {
+                                                            publisher.as_str()
+                                                        },
+                                                    );
+                                                if response.changed() {
+                                                    if checked {
+                                                        self.b3_selected.insert(*idx);
+                                                    } else {
+                                                        self.b3_selected.remove(idx);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                });
+                        }
+
+                        ui.add_space(4.0);
+                        ui.checkbox(
+                            &mut self.b3_appdata,
+                            "Include AppData (application settings and user data)",
+                        );
+                        ui.checkbox(&mut self.b3_reg, "Include registry data");
+                        ui.add_space(4.0);
+
+                        ui.horizontal(|ui| {
+                            ui.label("Backup file:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.b3_out).desired_width(420.0),
+                            );
+                            if ui.button("Browse...").clicked() {
+                                let file_name = Path::new(self.b3_out.trim())
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_else(|| {
+                                        format!("PUSA-backup.{}", backup::BACKUP_EXT)
+                                    });
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Save the PUSA backup file")
+                                    .set_file_name(file_name)
+                                    .add_filter("PUSA backup", &[backup::BACKUP_EXT])
+                                    .save_file()
+                                {
+                                    self.b3_out = path.to_string_lossy().to_string();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let label = if self.b3_all {
+                                format!("Create backup ({} applications)", candidates.len())
+                            } else {
+                                format!("Create backup ({} selected)", self.b3_selected.len())
+                            };
+                            if ui
+                                .add_enabled(!self.b3_busy, egui::Button::new(label))
+                                .clicked()
+                            {
+                                self.run_backup();
+                            }
+                            if !self.b3_status.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(self.b3_status.as_str())
+                                        .color(egui::Color32::from_rgb(0, 140, 80)),
+                                );
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.heading("Restore from a backup");
+                        ui.label(
+                            "Choose a backup file to see which applications it contains. The \
+                             selected applications are installed automatically, offline.",
+                        );
+
+                        ui.horizontal(|ui| {
+                            ui.label("Backup file:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.imp_path).desired_width(420.0),
+                            );
+                            if ui.button("Choose backup file...").clicked() {
+                                self.choose_backup_file();
+                            }
+                        });
+                        if !self.imp_created.is_empty() {
+                            ui.label(format!("Backup created: {}", self.imp_created));
+                        }
+                        if !self.imp_apps.is_empty() {
+                            let rows: Vec<(usize, BackupApp)> =
+                                self.imp_apps.iter().cloned().enumerate().collect();
+                            egui::Frame::group(ui.style())
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Applications in this backup:");
+                                        if ui.button("Select all").clicked() {
+                                            self.imp_selected =
+                                                (0..self.imp_apps.len()).collect();
+                                        }
+                                        if ui.button("Select none").clicked() {
+                                            self.imp_selected.clear();
+                                        }
+                                        ui.label(format!("{} selected", self.imp_selected.len()));
+                                    });
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("restore_app_list")
+                                        .max_height(170.0)
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            for (idx, app) in &rows {
+                                                let mut label = app.name.clone();
+                                                if !app.version.is_empty() {
+                                                    label.push_str(&format!("  v{}", app.version));
+                                                }
+                                                if app.is_admin() {
+                                                    label.push_str("  [admin]");
+                                                }
+                                                if app.include_appdata {
+                                                    label.push_str("  [AppData]");
+                                                }
+                                                if app.include_registry {
+                                                    label.push_str("  [registry]");
+                                                }
+                                                let mut checked =
+                                                    self.imp_selected.contains(idx);
+                                                let response = ui
+                                                    .checkbox(&mut checked, label)
+                                                    .on_hover_text(if app.publisher.is_empty() {
+                                                        app.name.as_str()
+                                                    } else {
+                                                        app.publisher.as_str()
+                                                    });
+                                                if response.changed() {
+                                                    if checked {
+                                                        self.imp_selected.insert(*idx);
+                                                    } else {
+                                                        self.imp_selected.remove(idx);
+                                                    }
+                                                }
+                                            }
+                                        });
+                                });
+                            ui.horizontal(|ui| {
+                                let enabled =
+                                    !self.imp_busy && !self.imp_selected.is_empty();
+                                let label = format!(
+                                    "Install selected apps ({})",
+                                    self.imp_selected.len()
+                                );
+                                if ui
+                                    .add_enabled(enabled, egui::Button::new(label))
+                                    .clicked()
+                                {
+                                    self.run_import();
+                                }
+                                if !self.imp_status.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(self.imp_status.as_str())
+                                            .color(egui::Color32::from_rgb(0, 140, 80)),
+                                    );
+                                }
+                            });
+                        } else if !self.imp_status.is_empty() {
+                            ui.label(self.imp_status.as_str());
+                        }
+                    });
+            });
+    }
+
+    fn run_backup(&mut self) {
+        let candidates = self.backup_candidates();
+        let targets: Vec<usize> = if self.b3_all {
+            candidates
+        } else {
+            let mut picked: Vec<usize> = candidates
+                .into_iter()
+                .filter(|idx| self.b3_selected.contains(idx))
+                .collect();
+            picked.sort_unstable();
+            picked
+        };
+        if targets.is_empty() {
+            error_dialog("Backup", "Select at least one application to back up.");
+            return;
+        }
+        let raw = self.b3_out.trim();
+        if raw.is_empty() {
+            error_dialog("Backup", "Choose an output file for the backup.");
+            return;
+        }
+        let out = backup::ensure_extension(Path::new(raw));
+        self.b3_out = out.to_string_lossy().to_string();
+        let apps: Vec<AppInfo> = targets.iter().map(|&idx| self.apps[idx].clone()).collect();
+        let include_appdata = self.b3_appdata;
+        let include_registry = self.b3_reg;
+        self.b3_busy = true;
+        self.b3_status = format!("Backing up {} application(s)...", apps.len());
+        self.write_log(&format!(
+            "==== Backup started: {} application(s) ====",
+            apps.len()
+        ));
+
+        let log = self.log_sink.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result =
+                backup::create_backup(&apps, &out, include_appdata, include_registry, &log);
+            let _ = tx.send(Msg::BackupDone { result });
+        });
+    }
+
+    fn choose_backup_file(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose a PUSA backup file")
+            .add_filter("PUSA backup", &[backup::BACKUP_EXT])
+            .add_filter("All files", &["*"])
+            .pick_file()
+        {
+            self.load_backup(path);
+        }
+    }
+
+    fn load_backup(&mut self, path: PathBuf) {
+        self.imp_path = path.to_string_lossy().to_string();
+        self.imp_status.clear();
+        match backup::read_manifest(&path) {
+            Ok(manifest) => {
+                self.imp_created = manifest.created.clone();
+                self.imp_apps = manifest.apps;
+                self.imp_selected = (0..self.imp_apps.len()).collect();
+                self.imp_status = format!("{} application(s) in this backup.", self.imp_apps.len());
+                self.write_log(&format!(
+                    "Opened backup {}: {} application(s).",
+                    path.display(),
+                    self.imp_apps.len()
+                ));
+            }
+            Err(e) => {
+                self.imp_created.clear();
+                self.imp_apps.clear();
+                self.imp_selected.clear();
+                self.write_log(&format!("ERROR reading backup: {}", e));
+                error_dialog("Cannot read backup", &e);
+            }
+        }
+    }
+
+    fn run_import(&mut self) {
+        let path = PathBuf::from(self.imp_path.trim());
+        if !path.is_file() {
+            error_dialog("Restore", "Choose a valid backup file first.");
+            return;
+        }
+        let selected: Vec<BackupApp> = self
+            .imp_apps
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.imp_selected.contains(idx))
+            .map(|(_, app)| app.clone())
+            .collect();
+        if selected.is_empty() {
+            error_dialog("Restore", "Select at least one application to install.");
+            return;
+        }
+        self.imp_busy = true;
+        self.imp_status = format!("Installing {} application(s)...", selected.len());
+        self.write_log(&format!(
+            "==== Restore started: {} application(s) ====",
+            selected.len()
+        ));
+
+        let log = self.log_sink.clone();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = backup::restore_apps(&path, &selected, &log);
+            let _ = tx.send(Msg::ImportDone { result });
+        });
+    }
+
     fn drain_messages(&mut self) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
@@ -666,6 +1089,34 @@ impl PusaApp {
                         Err(e) => {
                             self.write_log(&format!("ERROR: {}", e));
                             error_dialog(error_title, &e);
+                        }
+                    }
+                }
+                Msg::BackupDone { result } => {
+                    self.b3_busy = false;
+                    match result {
+                        Ok(message) => {
+                            self.b3_status = message.clone();
+                            self.write_log(&format!("DONE: {}", message));
+                        }
+                        Err(e) => {
+                            self.b3_status.clear();
+                            self.write_log(&format!("ERROR: {}", e));
+                            error_dialog("Backup failed", &e);
+                        }
+                    }
+                }
+                Msg::ImportDone { result } => {
+                    self.imp_busy = false;
+                    match result {
+                        Ok(message) => {
+                            self.imp_status = message.clone();
+                            self.write_log(&format!("DONE: {}", message));
+                        }
+                        Err(e) => {
+                            self.imp_status.clear();
+                            self.write_log(&format!("ERROR: {}", e));
+                            error_dialog("Restore failed", &e);
                         }
                     }
                 }
@@ -919,7 +1370,7 @@ impl eframe::App for PusaApp {
         } else {
             None
         };
-        if self.t1_busy || self.t2_busy {
+        if self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
 
@@ -1001,6 +1452,12 @@ impl eframe::App for PusaApp {
                 {
                     self.switch_tab(1, now);
                 }
+                if ui
+                    .selectable_label(self.tab == 2, "  3. Backup & restore apps  ")
+                    .clicked()
+                {
+                    self.switch_tab(2, now);
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // Match the 22 px inset on the left so the theme row is symmetric.
@@ -1045,7 +1502,8 @@ impl eframe::App for PusaApp {
                     egui::emath::TSTransform::from_translation(offset),
                     |ui| match self.tab {
                         0 => self.tab1(ui),
-                        _ => self.tab2(ui),
+                        1 => self.tab2(ui),
+                        _ => self.tab3(ui),
                     },
                 );
             });

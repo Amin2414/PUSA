@@ -1,0 +1,461 @@
+//! One-file backups of installed applications.
+//!
+//! A backup is a plain ZIP file with a `.pusabackup` extension:
+//!
+//! ```text
+//! [ pusa-backup.json ][ apps/app-0001.exe ][ apps/app-0002.exe ] ...
+//! ```
+//!
+//! Every `apps/*.exe` entry is an ordinary PUSA setup produced by
+//! [`capture::capture_app`], so restoring an application is exactly the same
+//! offline operation as running a captured setup. The JSON manifest lists the
+//! applications (and the optional AppData/registry payloads) so the GUI can
+//! show what the backup contains before anything is installed.
+
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::capture::{self, AppInfo};
+use crate::core::{self, Log};
+
+pub const BACKUP_EXT: &str = "pusabackup";
+pub const MANIFEST_ENTRY: &str = "pusa-backup.json";
+pub const FORMAT_VERSION: u32 = 1;
+
+/// One application inside a backup.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BackupApp {
+    pub name: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub include_appdata: bool,
+    #[serde(default)]
+    pub include_registry: bool,
+    /// ZIP entry holding the standalone setup for this application.
+    pub entry: String,
+}
+
+impl BackupApp {
+    pub fn is_admin(&self) -> bool {
+        self.scope.eq_ignore_ascii_case("admin")
+    }
+}
+
+/// Contents of `pusa-backup.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub format: u32,
+    #[serde(default)]
+    pub created: String,
+    #[serde(default)]
+    pub apps: Vec<BackupApp>,
+}
+
+impl BackupManifest {
+    /// Whether this build understands the backup file.
+    pub fn is_compatible(&self) -> bool {
+        self.format <= FORMAT_VERSION
+    }
+}
+
+/// Package `apps` into a single backup file at `out_file`.
+///
+/// Every application is captured with the normal offline capture pipeline
+/// (files, services, tasks, shortcuts, ...) and embedded as its own setup
+/// executable. Applications that cannot be captured are logged and skipped so
+/// one protected app does not lose the rest of the backup.
+pub fn create_backup(
+    apps: &[AppInfo],
+    out_file: &Path,
+    include_appdata: bool,
+    include_registry: bool,
+    log: &Log,
+) -> Result<String, String> {
+    if apps.is_empty() {
+        return Err("No applications selected for backup.".to_string());
+    }
+
+    let work = core::workflow_dir("backup");
+    let exe_dir = work.join("apps");
+    let _ = fs::remove_dir_all(&exe_dir);
+    core::ensure_dir(&exe_dir);
+    if let Some(parent) = out_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            core::ensure_dir(parent);
+        }
+    }
+
+    let file = File::create(out_file)
+        .map_err(|e| format!("Cannot create backup {}: {}", out_file.display(), e))?;
+    let mut zip = ZipWriter::new(file);
+    let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+    let packed = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+    let mut manifest = BackupManifest {
+        format: FORMAT_VERSION,
+        created: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        apps: Vec::new(),
+    };
+    let mut failed: Vec<String> = Vec::new();
+
+    for (index, app) in apps.iter().enumerate() {
+        log(&format!("Backing up {}...", app.name));
+        let folder = capture::guess_install_folder(app);
+        let install_folder = if folder.trim().is_empty() {
+            None
+        } else {
+            Some(folder.clone())
+        };
+        let scope = scope_for(&folder);
+        let out_exe = exe_dir.join(format!("app-{:04}.exe", index + 1));
+        let keys = if include_registry {
+            let mut keys = capture::candidate_registry_keys(app);
+            keys.retain(|k| capture::key_exists(k));
+            Some(keys)
+        } else {
+            Some(Vec::new())
+        };
+
+        let captured = capture::capture_app(
+            app,
+            &out_exe,
+            &app.name,
+            scope,
+            include_appdata,
+            true,
+            keys,
+            log,
+            install_folder,
+            include_registry,
+        );
+        if let Err(e) = captured {
+            log(&format!("WARNING: could not back up {}: {}", app.name, e));
+            failed.push(format!("{}: {}", app.name, e));
+            let _ = fs::remove_file(&out_exe);
+            continue;
+        }
+
+        let entry = format!("apps/app-{:04}.exe", index + 1);
+        if let Err(e) = add_entry(&mut zip, &entry, &out_exe, stored) {
+            log(&format!(
+                "WARNING: could not add {} to backup: {}",
+                app.name, e
+            ));
+            failed.push(format!("{}: {}", app.name, e));
+            let _ = fs::remove_file(&out_exe);
+            continue;
+        }
+        let _ = fs::remove_file(&out_exe);
+
+        manifest.apps.push(BackupApp {
+            name: app.name.clone(),
+            publisher: app.publisher.clone(),
+            version: app.version.clone(),
+            scope: scope.to_string(),
+            include_appdata,
+            include_registry,
+            entry,
+        });
+    }
+
+    if manifest.apps.is_empty() {
+        drop(zip);
+        let _ = fs::remove_file(out_file);
+        let mut message = "No applications could be backed up.".to_string();
+        if !failed.is_empty() {
+            message.push('\n');
+            message.push_str(&failed.join("\n"));
+        }
+        return Err(message);
+    }
+
+    let json = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| format!("Cannot serialise backup manifest: {}", e))?;
+    zip.start_file(MANIFEST_ENTRY, packed)
+        .map_err(|e| format!("Cannot write backup manifest: {}", e))?;
+    zip.write_all(&json)
+        .map_err(|e| format!("Cannot write backup manifest: {}", e))?;
+    zip.finish()
+        .map_err(|e| format!("Cannot finish backup: {}", e))?;
+
+    let size = fs::metadata(out_file).map(|m| m.len()).unwrap_or(0);
+    log(&format!(
+        "Backup created: {} ({} application(s), {})",
+        out_file.display(),
+        manifest.apps.len(),
+        core::human_size(size)
+    ));
+    if !failed.is_empty() {
+        log(&format!(
+            "Skipped {} application(s) that could not be captured.",
+            failed.len()
+        ));
+    }
+    Ok(format!(
+        "Backed up {} application(s) to {}.",
+        manifest.apps.len(),
+        out_file.display()
+    ))
+}
+
+fn add_entry(
+    zip: &mut ZipWriter<File>,
+    entry: &str,
+    source: &Path,
+    options: SimpleFileOptions,
+) -> Result<(), String> {
+    zip.start_file(entry, options)
+        .map_err(|e| format!("cannot start backup entry {}: {}", entry, e))?;
+    let mut file = File::open(source)
+        .map_err(|e| format!("cannot read captured setup {}: {}", source.display(), e))?;
+    std::io::copy(&mut file, zip)
+        .map_err(|e| format!("cannot write backup entry {}: {}", entry, e))?;
+    Ok(())
+}
+
+/// Decide whether the captured application needs administrator rights.
+fn scope_for(folder: &str) -> &'static str {
+    let folder = folder.to_lowercase();
+    let inside = |var: &str| -> bool {
+        std::env::var(var)
+            .map(|base| {
+                let base = base.trim_end_matches(['\\', '/']).to_lowercase();
+                !base.is_empty() && folder.starts_with(&(base + "\\"))
+            })
+            .unwrap_or(false)
+    };
+    if inside("ProgramW6432") || inside("ProgramFiles") || inside("ProgramFiles(x86)") {
+        "admin"
+    } else {
+        "user"
+    }
+}
+
+/// Read only the manifest of a backup file.
+pub fn read_manifest(path: &Path) -> Result<BackupManifest, String> {
+    let file = File::open(path).map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("{} is not a PUSA backup file: {}", path.display(), e))?;
+    let mut entry = archive.by_name(MANIFEST_ENTRY).map_err(|_| {
+        format!(
+            "{} does not contain a PUSA backup manifest.",
+            path.display()
+        )
+    })?;
+    let mut bytes = Vec::new();
+    entry
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Cannot read backup manifest: {}", e))?;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Invalid backup manifest: {}", e))?;
+    if !manifest.is_compatible() {
+        return Err(format!(
+            "This backup uses format version {}; this PUSA understands up to version {}.",
+            manifest.format, FORMAT_VERSION
+        ));
+    }
+    Ok(manifest)
+}
+
+/// Extract and silently install the selected applications, one after another.
+///
+/// The embedded setups are ordinary PUSA installers, so they also restore
+/// services, shortcuts, scheduled tasks, firewall rules and registry entries
+/// exactly as they were captured. Setups that need administrator rights request
+/// them themselves.
+pub fn restore_apps(path: &Path, apps: &[BackupApp], log: &Log) -> Result<String, String> {
+    if apps.is_empty() {
+        return Err("No applications selected for restore.".to_string());
+    }
+    let file = File::open(path).map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| format!("Cannot read backup {}: {}", path.display(), e))?;
+
+    let temp = core::workflow_dir("restore");
+    let _ = fs::remove_dir_all(&temp);
+    core::ensure_dir(&temp);
+
+    let mut installed: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+
+    for (index, app) in apps.iter().enumerate() {
+        log(&format!("Installing {}...", app.name));
+        let exe = temp.join(format!("app-{:04}.exe", index + 1));
+        if let Err(e) = extract_entry(&mut archive, &app.entry, &exe) {
+            log(&format!("ERROR: {}: {}", app.name, e));
+            failed.push(format!("{}: {}", app.name, e));
+            continue;
+        }
+        match run_setup(&exe) {
+            Ok(()) => {
+                log(&format!("{} installed.", app.name));
+                installed.push(app.name.clone());
+            }
+            Err(e) => {
+                log(&format!("ERROR: {}: {}", app.name, e));
+                failed.push(format!("{}: {}", app.name, e));
+            }
+        }
+        let _ = fs::remove_file(&exe);
+    }
+    let _ = fs::remove_dir_all(&temp);
+
+    if installed.is_empty() {
+        let mut message = "None of the selected applications could be installed.".to_string();
+        if !failed.is_empty() {
+            message.push('\n');
+            message.push_str(&failed.join("\n"));
+        }
+        return Err(message);
+    }
+    let mut message = format!("Installed {} application(s).", installed.len());
+    if !failed.is_empty() {
+        message.push_str(&format!(
+            " {} failed - see the log for details.",
+            failed.len()
+        ));
+    }
+    Ok(message)
+}
+
+fn extract_entry(
+    archive: &mut ZipArchive<File>,
+    entry_name: &str,
+    target: &Path,
+) -> Result<(), String> {
+    let mut entry = archive
+        .by_name(entry_name)
+        .map_err(|_| format!("backup entry {} is missing", entry_name))?;
+    let mut out =
+        File::create(target).map_err(|e| format!("cannot create {}: {}", target.display(), e))?;
+    std::io::copy(&mut entry, &mut out)
+        .map_err(|e| format!("cannot extract {}: {}", entry_name, e))?;
+    out.flush()
+        .map_err(|e| format!("cannot write {}: {}", target.display(), e))?;
+    Ok(())
+}
+
+fn run_setup(exe: &Path) -> Result<(), String> {
+    let mut command = std::process::Command::new(exe);
+    command.arg("/S");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW keeps the embedded setup from flashing a console.
+        command.creation_flags(0x0800_0000);
+    }
+    let status = command
+        .status()
+        .map_err(|e| format!("cannot start {}: {}", exe.display(), e))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("setup exited with code {:?}", status.code()))
+    }
+}
+
+/// Append the backup extension when the user left it off.
+pub fn ensure_extension(path: &Path) -> PathBuf {
+    let has_ext = path
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case(BACKUP_EXT))
+        .unwrap_or(false);
+    if has_ext {
+        path.to_path_buf()
+    } else {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".");
+        name.push(BACKUP_EXT);
+        PathBuf::from(name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(suffix: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "pusa_backup_test_{}_{}{}",
+            std::process::id(),
+            suffix,
+            BACKUP_EXT
+        ))
+    }
+
+    #[test]
+    fn manifest_roundtrips_through_a_backup_file() {
+        let path = temp_path("roundtrip");
+        let _ = fs::remove_file(&path);
+        let file = File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        let manifest = BackupManifest {
+            format: FORMAT_VERSION,
+            created: "2026-01-02 03:04".to_string(),
+            apps: vec![BackupApp {
+                name: "Example".to_string(),
+                publisher: "Amen".to_string(),
+                version: "1.2.3".to_string(),
+                scope: "user".to_string(),
+                include_appdata: true,
+                include_registry: false,
+                entry: "apps/app-0001.exe".to_string(),
+            }],
+        };
+        zip.start_file(
+            MANIFEST_ENTRY,
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+        )
+        .unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        zip.finish().unwrap();
+
+        let loaded = read_manifest(&path).unwrap();
+        assert_eq!(loaded.format, FORMAT_VERSION);
+        assert_eq!(loaded.apps.len(), 1);
+        assert_eq!(loaded.apps[0].name, "Example");
+        assert!(!loaded.apps[0].include_registry);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rejects_files_without_a_manifest() {
+        let path = temp_path("no_manifest");
+        let _ = fs::remove_file(&path);
+        let file = File::create(&path).unwrap();
+        let mut zip = ZipWriter::new(file);
+        zip.start_file("other.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"not a backup").unwrap();
+        zip.finish().unwrap();
+        assert!(read_manifest(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn adds_the_backup_extension_once() {
+        assert_eq!(
+            ensure_extension(Path::new(r"C:\Users\me\Desktop\apps")),
+            PathBuf::from(r"C:\Users\me\Desktop\apps.pusabackup")
+        );
+        assert_eq!(
+            ensure_extension(Path::new(r"C:\Users\me\Desktop\apps.pusabackup")),
+            PathBuf::from(r"C:\Users\me\Desktop\apps.pusabackup")
+        );
+        assert_eq!(
+            ensure_extension(Path::new(r"C:\Users\me\Desktop\apps.PUSABACKUP")),
+            PathBuf::from(r"C:\Users\me\Desktop\apps.PUSABACKUP")
+        );
+    }
+}

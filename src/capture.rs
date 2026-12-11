@@ -1617,6 +1617,7 @@ pub fn capture_app(
     reg_keys: Option<Vec<String>>,
     log: &Log,
     install_folder: Option<String>,
+    capture_registry: bool,
 ) -> Result<String, String> {
     let app = if app_display.trim().is_empty() {
         app_info.name.clone()
@@ -1709,8 +1710,13 @@ pub fn capture_app(
 
     core::purge_unreadable(&payload, Some(log));
 
-    // Registry capture.
-    let keys = reg_keys.unwrap_or_else(|| candidate_registry_keys(app_info));
+    // Registry capture. A backup can ask for files only, in which case even the
+    // class registrations below are skipped.
+    let keys = if capture_registry {
+        reg_keys.unwrap_or_else(|| candidate_registry_keys(app_info))
+    } else {
+        Vec::new()
+    };
     let mut exported: Vec<RegKeyData> = Vec::new();
     let mut seen_keys: HashSet<String> = HashSet::new();
     if !keys.is_empty() {
@@ -1729,7 +1735,7 @@ pub fn capture_app(
     }
 
     // Class registrations that point at the install folder (bounded scan).
-    if !loc.is_empty() && Path::new(&loc).is_dir() {
+    if capture_registry && !loc.is_empty() && Path::new(&loc).is_dir() {
         let extra = find_class_registry_refs(&loc, log);
         let mut known: HashSet<String> = keys.iter().map(|k| k.to_uppercase()).collect();
         for full in extra {

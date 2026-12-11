@@ -1,6 +1,6 @@
 # PickUsSomeApp (PUSA)
 
-It keeps both original workflows:
+It offers three workflows:
 
 1. **Open a PickMeApp setup** — unpack a PickMeApp-packed `*_packed_*.exe`,
    reverse its `.tap` payload and rebuild the contents as a standalone setup.
@@ -8,6 +8,9 @@ It keeps both original workflows:
    app folder (plus optional AppData and registry), detect services, drivers,
    scheduled tasks, firewall rules and environment variables, then build a
    standalone setup.
+3. **Backup & restore apps** — package all installed applications, or a
+   selection, into one `.pusabackup` file (with optional AppData and registry
+   data) and install the chosen apps from that file on another PC, offline.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -111,11 +114,13 @@ pusa-rs/
     icon_embed.rs          copies the app icon onto the setup/uninstaller stub
     theme.rs               dark/light GUI palettes + persisted selection
     capture.rs             skill_capture.py — app/registry/OS-integration capture
+    backup.rs              one-file .pusabackup bundles: create, inspect, restore
     setup.rs               build_nsi.py — Rust setup builder (replaces NSIS)
     unpack.rs              skill_unpack.py — unpack + repack flow
     app.rs                 tkinter UI ported to egui/eframe
     main.rs                entry point, window icon, --selftest
   tests/build_setup.rs     end-to-end setup build + .tap round-trip tests
+  tests/backup.rs          end-to-end .pusabackup create + restore test
 ```
 
 ## Setup container format
@@ -167,6 +172,33 @@ applications, how many are ordinary installed apps, and how many system
 components are hidden. The theme selection is stored in
 `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
 
+## Backup file (`.pusabackup`)
+
+The third tab packages installed applications into one file for offline
+migration to another PC. It can back up **all installed applications** or a
+**selection**, with optional **AppData** and **registry** data. Each application
+is captured with the normal capture pipeline and embedded as its own standalone
+PUSA setup, so services, drivers, scheduled tasks, firewall rules, environment
+variables, shortcuts and the Apps & features entry are restored too.
+
+The file is a ZIP container:
+
+```
+[ pusa-backup.json ][ apps/app-0001.exe ][ apps/app-0002.exe ] ...
+```
+
+`pusa-backup.json` lists the applications, their versions, the captured scope
+and whether AppData/registry data is included. Restoring extracts the selected
+setups to the work directory, runs each one silently (`/S`) and removes the
+temporary copies; setups that need administrator rights request elevation
+themselves. Nothing is downloaded, so the restore works on a machine with no
+internet connection. Silent installs use the recorded original path, which keeps
+applications where they were on the old PC.
+
+To create and restore from the command line during development, use
+`backup::create_backup`, `backup::read_manifest` and `backup::restore_apps` in
+`src/backup.rs`.
+
 When the setup installs into a different folder, captured absolute paths in
 registry string values, scheduled-task XML and environment values are rewritten
 to the chosen directory, so shell extensions and App Paths keep working.
@@ -200,6 +232,9 @@ cargo test
   that the embedded `.tap` is recovered without external tools.
 - `legacy_tap_parser_roundtrip` writes a synthetic `.tap` record and verifies
   extraction.
+- `backup_roundtrip_restores_an_application_offline` captures a throwaway app
+  into a `.pusabackup`, deletes the source, restores it from the backup alone
+  and uninstalls it again.
 - Unit tests cover GUID packing, service `ImagePath` parsing, name sanitising
   and UTF-16 decoding.
 

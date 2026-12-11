@@ -56,7 +56,9 @@ fn run(root: &Path, exe: &Path, out: &Path) -> Result<(), String> {
     fs::write(
         payload.join("README.txt"),
         "PickUsSomeApp (PUSA) - Rust port\r\n\r\n\
-         Run pusa.exe to unpack PickMeApp setups or capture installed apps.\r\n\
+         Run pusa.exe to unpack PickMeApp setups, capture installed apps, or\r\n\
+         back up applications into one .pusabackup file and restore them on\r\n\
+         another PC without an internet connection.\r\n\
          Work files and pusa.log are kept in %LOCALAPPDATA%\\PickUsSomeApp when\r\n\
          the application is installed in a read-only folder such as Program Files.\r\n",
     )

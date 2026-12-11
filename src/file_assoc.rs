@@ -1,9 +1,10 @@
 //! `.psbu` file association and the icon Explorer shows for backup files.
 //!
-//! The association is (re)written at every start so it always points at the
-//! running executable, which keeps it correct for both the installed build and
-//! the portable build. The icon is generated from the embedded PNG and cached
-//! in the data directory, where Windows can read it as a normal `.ico` file.
+//! The association is checked at every start and rewritten when it points at
+//! another executable, which keeps it correct for both the installed build and
+//! the portable build without refreshing Explorer when nothing changed. The
+//! icon is generated from the embedded PNG and cached in the data directory,
+//! where Windows can read it as a normal `.ico` file.
 
 use std::fs;
 use std::path::PathBuf;
@@ -20,49 +21,80 @@ const PROG_ID: &str = "PUSA.psbu";
 const ICON_SIZES: &[u32] = &[16, 24, 32, 48, 64, 128, 256];
 
 /// Register `.psbu` with the current executable and install the file icon.
+///
+/// Registry values are only written when they differ from what is already
+/// stored, and the shell notification is sent only when something changed.
+/// Windows refreshes every Explorer window (including the desktop) when
+/// associations change, so doing this on every launch made the desktop blink
+/// for no reason.
 pub fn register() -> Result<(), String> {
     let exe =
         std::env::current_exe().map_err(|e| format!("cannot locate the PUSA executable: {}", e))?;
-    let ico = write_icon()?;
+    let (ico, mut changed) = write_icon()?;
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let (ext, _) = hkcu
         .create_subkey(r"Software\Classes\.psbu")
         .map_err(|e| format!("cannot register the .psbu extension: {}", e))?;
-    ext.set_value("", &PROG_ID)
-        .map_err(|e| format!("cannot register the .psbu extension: {}", e))?;
+    changed |= set_if_changed(&ext, "", PROG_ID, "cannot register the .psbu extension")?;
 
     let (prog, _) = hkcu
         .create_subkey(format!(r"Software\Classes\{}", PROG_ID))
         .map_err(|e| format!("cannot register the .psbu file type: {}", e))?;
-    prog.set_value("", &"PUSA application backup")
-        .map_err(|e| format!("cannot register the .psbu file type: {}", e))?;
+    changed |= set_if_changed(
+        &prog,
+        "",
+        "PUSA application backup",
+        "cannot register the .psbu file type",
+    )?;
 
     let (icon, _) = hkcu
         .create_subkey(format!(r"Software\Classes\{}\DefaultIcon", PROG_ID))
         .map_err(|e| format!("cannot register the .psbu icon: {}", e))?;
-    icon.set_value("", &format!("\"{}\",0", ico.display()))
-        .map_err(|e| format!("cannot register the .psbu icon: {}", e))?;
+    changed |= set_if_changed(
+        &icon,
+        "",
+        &format!("\"{}\",0", ico.display()),
+        "cannot register the .psbu icon",
+    )?;
 
     let (command, _) = hkcu
         .create_subkey(format!(r"Software\Classes\{}\shell\open\command", PROG_ID))
         .map_err(|e| format!("cannot register the .psbu open command: {}", e))?;
-    command
-        .set_value("", &format!("\"{}\" \"%1\"", exe.display()))
-        .map_err(|e| format!("cannot register the .psbu open command: {}", e))?;
+    changed |= set_if_changed(
+        &command,
+        "",
+        &format!("\"{}\" \"%1\"", exe.display()),
+        "cannot register the .psbu open command",
+    )?;
 
-    notify_shell();
+    if changed {
+        notify_shell();
+    }
     Ok(())
 }
 
-fn write_icon() -> Result<PathBuf, String> {
+/// Write a registry string only when it differs, reporting whether it changed.
+fn set_if_changed(key: &RegKey, name: &str, value: &str, context: &str) -> Result<bool, String> {
+    let current: Option<String> = key.get_value(name).ok();
+    if current.as_deref() == Some(value) {
+        return Ok(false);
+    }
+    key.set_value(name, &value)
+        .map_err(|e| format!("{}: {}", context, e))?;
+    Ok(true)
+}
+
+/// Write the cached `.psbu` icon and report whether its contents changed.
+fn write_icon() -> Result<(PathBuf, bool), String> {
     let path = core::workflow_dir("file-assoc").join("psbu.ico");
     let bytes = icon_bytes().ok_or_else(|| "cannot decode the .psbu icon".to_string())?;
     let current = fs::read(&path).unwrap_or_default();
     if current != bytes {
         fs::write(&path, &bytes).map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+        return Ok((path, true));
     }
-    Ok(path)
+    Ok((path, false))
 }
 
 /// Build a multi-size ICO from the embedded PNG.

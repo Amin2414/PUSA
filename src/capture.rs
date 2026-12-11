@@ -420,10 +420,141 @@ pub fn guess_install_folder(app_info: &AppInfo) -> String {
     find_programfiles_match(app_info)
 }
 
+/// Name fragments used by helper executables that Windows often registers as
+/// an application icon (crash reporters, updaters, uninstallers). A shortcut
+/// must never point at one of these when the real program is present.
+const HELPER_HINTS: &[&str] = &[
+    "crash",
+    "reporter",
+    "crashpad",
+    "werfault",
+    "handler",
+    "helper",
+    "service",
+    "updat",
+    "unins",
+    "setup",
+    "install",
+    "repair",
+    "telemetry",
+    "diagnos",
+    "diag",
+    "elevat",
+    "notif",
+    "license",
+    "registr",
+    "report",
+    "feedback",
+    "support",
+];
+
+/// Command-line tools bundled with larger applications. They are real
+/// executables but never the program the user launches.
+const TOOL_EXES: &[&str] = &[
+    "ffmpeg",
+    "ffplay",
+    "ffprobe",
+    "7z",
+    "7za",
+    "7zg",
+    "aria2c",
+    "curl",
+    "wget",
+    "node",
+    "npm",
+    "python",
+    "pythonw",
+    "java",
+    "javaw",
+    "vc_redist.x64",
+    "vcredist_x64",
+    "dxsetup",
+    "dxwebsetup",
+];
+
+/// Words of an application name, used to build its acronym ("Free Download
+/// Manager" -> "fdm").
+fn name_words(app_name: &str) -> Vec<String> {
+    app_name
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|word| word.to_lowercase())
+        .filter(|word| word.len() >= 2)
+        .collect()
+}
+
+fn is_helper_exe(stem: &str) -> bool {
+    HELPER_HINTS.iter().any(|hint| stem.contains(hint))
+}
+
+fn is_tool_exe(stem: &str) -> bool {
+    TOOL_EXES.iter().any(|tool| stem == *tool)
+}
+
+/// Score how likely `path` is the application's main executable.
+///
+/// The score prefers names matching the application name (including its
+/// acronym, which catches "fdm.exe" for Free Download Manager), files in the
+/// install root and larger binaries, and strongly penalises helper tools.
+fn exe_rank(app_name: &str, path: &Path, root: &Path) -> i32 {
+    let stem = path
+        .file_stem()
+        .map(|stem| clean_name(&stem.to_string_lossy()))
+        .unwrap_or_default();
+    if stem.is_empty() {
+        return i32::MIN;
+    }
+    let want = clean_name(app_name);
+    let words = name_words(app_name);
+    let acronym: String = words
+        .iter()
+        .filter_map(|word| word.chars().next())
+        .collect();
+    let mut score = 0;
+    if !want.is_empty() {
+        if stem == want {
+            score += 120;
+        } else if acronym.len() >= 2 && stem == acronym {
+            score += 100;
+        } else if want.contains(&stem) && stem.len() >= 4 {
+            score += 70;
+        } else if stem.contains(&want) && want.len() >= 4 {
+            score += 60;
+        } else if words.iter().any(|word| clean_name(word) == stem) {
+            score += 60;
+        } else if acronym.len() >= 2 && stem.contains(&acronym) {
+            score += 25;
+        }
+    }
+
+    let depth = path
+        .strip_prefix(root)
+        .map(|rel| rel.components().count().saturating_sub(1))
+        .unwrap_or(3)
+        .min(4) as i32;
+    score -= depth * 15;
+    if depth == 0 {
+        score += 15;
+    }
+
+    if is_helper_exe(&stem) {
+        score -= 250;
+    }
+    if is_tool_exe(&stem) {
+        score -= 150;
+    }
+    if let Ok(meta) = fs::metadata(path) {
+        if meta.len() >= 1_000_000 {
+            score += 20;
+        } else if meta.len() < 150_000 {
+            score -= 15;
+        }
+    }
+    score
+}
+
 pub fn best_exe(app_info: &AppInfo, folder: &str) -> Option<String> {
-    let want = clean_name(&app_info.name);
-    let mut best: Option<String> = None;
-    let mut best_score = -1i32;
+    let root = Path::new(folder);
+    let mut best: Option<(i32, String)> = None;
     for entry in walkdir::WalkDir::new(folder).into_iter().flatten() {
         if !entry.file_type().is_file() {
             continue;
@@ -432,48 +563,44 @@ pub fn best_exe(app_info: &AppInfo, folder: &str) -> Option<String> {
         if !name.to_lowercase().ends_with(".exe") {
             continue;
         }
-        let stem = clean_name(
-            Path::new(&*name)
-                .file_stem()
-                .map(|s| s.to_string_lossy())
-                .unwrap_or_default()
-                .as_ref(),
-        );
-        let score =
-            if !want.is_empty() && (stem == want || want.contains(&stem) || stem.contains(&want)) {
-                2
-            } else {
-                1
-            };
-        if score > best_score {
-            best = Some(entry.path().to_string_lossy().to_string());
-            best_score = score;
-        }
-        if best_score == 2 {
-            break;
+        let score = exe_rank(&app_info.name, entry.path(), root);
+        if best.as_ref().map(|(top, _)| score > *top).unwrap_or(true) {
+            best = Some((score, entry.path().to_string_lossy().to_string()));
         }
     }
-    best
+    best.filter(|(score, _)| *score >= 0).map(|(_, path)| path)
 }
 
 pub fn detect_main_exe(app_info: &AppInfo, folder: Option<&str>) -> Option<String> {
+    let loc = folder
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| app_info.install_location.clone());
+    let folder_best = if !loc.is_empty() && Path::new(&loc).is_dir() {
+        best_exe(app_info, &loc)
+    } else {
+        None
+    };
+
     let icon = &app_info.display_icon;
     if let Ok(re) = Regex::new(r#"^"?([^",]+\.exe)"#) {
         if let Some(m) = re.captures(icon) {
             let p = m.get(1).map(|m| m.as_str()).unwrap_or("");
             if Path::new(p).is_file() {
-                return Some(p.to_string());
+                let stem = Path::new(p)
+                    .file_stem()
+                    .map(|stem| clean_name(&stem.to_string_lossy()))
+                    .unwrap_or_default();
+                // Some installers register a helper (Free Download Manager
+                // points DisplayIcon at crashreporter.exe). In that case fall
+                // back to the best executable found in the install folder.
+                if !is_helper_exe(&stem) && !is_tool_exe(&stem) {
+                    return Some(p.to_string());
+                }
             }
         }
     }
-    let loc = folder
-        .map(str::to_string)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| app_info.install_location.clone());
-    if !loc.is_empty() && Path::new(&loc).is_dir() {
-        return best_exe(app_info, &loc);
-    }
-    None
+    folder_best
 }
 
 // --------------------------------------------------------------- services
@@ -1920,5 +2047,36 @@ mod tests {
         let (exe, args) = split_image_path(r#""C:\Program Files\X\svc.exe" -k run"#);
         assert_eq!(exe, r"C:\Program Files\X\svc.exe");
         assert_eq!(args, "-k run");
+    }
+
+    #[test]
+    fn favours_the_real_program_over_a_registered_crash_reporter() {
+        let dir = std::env::temp_dir().join(format!("pusa_main_exe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let crash = dir.join("crashreporter.exe");
+        let fdm = dir.join("fdm.exe");
+        let wizard = dir.join("importwizard.exe");
+        fs::write(&crash, b"MZ").unwrap();
+        fs::write(&fdm, b"MZ").unwrap();
+        fs::write(&wizard, b"MZ").unwrap();
+
+        let app = AppInfo {
+            name: "Free Download Manager".to_string(),
+            install_location: dir.to_string_lossy().to_string(),
+            display_icon: crash.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert!(exe_rank(&app.name, &fdm, &dir) > exe_rank(&app.name, &crash, &dir));
+        assert_eq!(
+            best_exe(&app, &dir.to_string_lossy()),
+            Some(fdm.to_string_lossy().to_string())
+        );
+        // The registered icon is a helper, so the folder scan wins.
+        assert_eq!(
+            detect_main_exe(&app, None),
+            Some(fdm.to_string_lossy().to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

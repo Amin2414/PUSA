@@ -412,6 +412,38 @@ pub fn ensure_extension(path: &Path) -> PathBuf {
     }
 }
 
+/// Pick a path that does not overwrite an existing backup.
+///
+/// A second backup created on the same day should be kept next to the first
+/// one instead of silently replacing it, so `name.psbu` becomes `name-2.psbu`,
+/// then `name-3.psbu`, and so on.
+pub fn unique_backup_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "PUSA-backup".to_string());
+    let extension = path
+        .extension()
+        .map(|ext| ext.to_string_lossy().to_string())
+        .unwrap_or_else(|| BACKUP_EXT.to_string());
+    for n in 2..10_000u32 {
+        let candidate = parent.join(format!("{}-{}.{}", stem, n, extension));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    parent.join(format!(
+        "{}-{}.{}",
+        stem,
+        chrono::Local::now().format("%Y%m%d%H%M%S"),
+        extension
+    ))
+}
+
 /// Whether a path looks like a PUSA backup (current or legacy extension).
 pub fn is_backup_path(path: &Path) -> bool {
     path.extension()
@@ -510,5 +542,20 @@ mod tests {
             "C:/Users/me/Desktop/apps.pusabackup"
         )));
         assert!(!is_backup_path(Path::new("C:/Users/me/Desktop/apps.zip")));
+    }
+
+    #[test]
+    fn keeps_existing_backups_instead_of_overwriting_them() {
+        let dir = std::env::temp_dir().join(format!("pusa_backup_unique_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("PUSA-backup.psbu");
+        assert_eq!(unique_backup_path(&first), first);
+        fs::write(&first, b"first").unwrap();
+        let second = dir.join("PUSA-backup-2.psbu");
+        assert_eq!(unique_backup_path(&first), second);
+        fs::write(&second, b"second").unwrap();
+        assert_eq!(unique_backup_path(&first), dir.join("PUSA-backup-3.psbu"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

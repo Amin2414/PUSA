@@ -153,14 +153,14 @@ uninstaller is built from the same patched stub, so it shows the same icon.
 An optional `icon_rel` points at an icon inside the payload; the installer uses
 it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 
-The GUI opens with **Metallic Dark** by default and also offers other dark
-palettes (Dark, Midnight, Ocean, Metallica) and light palettes (Light,
-Solarized Light, Warm Sand). Metallic Dark uses a scratched steel-plate texture,
-tone-mapped into dark gunmetal, with bevelled panel seams and recessed corner
-screws. The Metallica theme embeds the St. Anger cover and tone-maps it into a
-dark ember background. The flat dark themes (Dark, Midnight, Ocean) get their
-own brushed grain, diagonal hairlines and faint construction lines so they no
-longer look like solid fills.
+The GUI opens with **Metallic Dark** by default and also offers **Midnight**
+(indigo/violet) and **Ocean** (deep green-teal with aqua accents), plus a bright
+**Light** palette with dark text and stronger borders. Metallic Dark uses a
+scratched steel-plate texture, tone-mapped into dark gunmetal, with bevelled
+panel seams and recessed corner screws. The flat dark themes (Midnight and
+Ocean) get their own brushed grain, diagonal hairlines and faint construction
+lines so they no longer look like solid fills. Section headlines are bold and
+use each palette's accent colour.
 The tab row sits just below the top edge, and the log text and installed-app
 list are padded clear of the corner screws. Content fades and slides in when the
 app opens, and switching tabs slides the new panel into place. The installed-app
@@ -189,9 +189,11 @@ The **Restore from a backup** tab opens such a file, lists the applications it
 contains (with `[admin]`, `[AppData]` and `[registry]` tags) and installs the
 selected entries. A `.psbu` file can also be double-clicked in Explorer or
 dragged onto the PUSA window; both actions switch to the restore tab and load
-the file immediately. The association and the backup file icon are written when
-PUSA starts, so they always point at the running executable (installed or
-portable).
+the file immediately. Backups never overwrite an earlier file: a name that is
+already taken is saved next to it as `name-2.psbu`, `name-3.psbu`, and so on.
+The association and the backup file icon are written when PUSA starts, so they
+always point at the running executable (installed or portable), but Explorer is
+only asked to refresh when an association value or the icon actually changed.
 
 While a job runs, the log panel shows one progress bar per active process —
 for example a capture and a backup at the same time. Bars report the current

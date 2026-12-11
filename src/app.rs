@@ -81,7 +81,6 @@ pub struct PusaApp {
     // Shared
     theme: ThemeKind,
     metal_texture: Option<egui::TextureHandle>,
-    metallica_texture: Option<egui::TextureHandle>,
     log_text: String,
     log_sink: Log,
     tx: Sender<Msg>,
@@ -136,12 +135,7 @@ impl PusaApp {
             b3_search: String::new(),
             b3_appdata: true,
             b3_reg: true,
-            b3_out: format!(
-                "{}\\PUSA-backup-{}.{}",
-                desktop_dir(),
-                chrono::Local::now().format("%Y-%m-%d"),
-                backup::BACKUP_EXT
-            ),
+            b3_out: default_backup_path(),
             b3_busy: false,
             b3_status: String::new(),
             imp_path: String::new(),
@@ -152,7 +146,6 @@ impl PusaApp {
             imp_status: String::new(),
             theme,
             metal_texture: None,
-            metallica_texture: None,
             log_text: String::new(),
             log_sink,
             tx,
@@ -200,14 +193,32 @@ impl PusaApp {
         }
     }
 
-    fn ensure_metallica_texture(&mut self, ctx: &egui::Context) {
-        if self.theme == ThemeKind::Metallica && self.metallica_texture.is_none() {
-            if let Some(image) = crate::metal::metallica_cover() {
-                let options = egui::TextureOptions::LINEAR
-                    .with_mipmap_mode(Some(egui::TextureFilter::Linear));
-                self.metallica_texture =
-                    Some(ctx.load_texture("pusa-metallica-cover", image, options));
-            }
+    /// Bold, theme-coloured headline used by every panel.
+    fn headline(&self, ui: &mut egui::Ui, text: &str) {
+        ui.label(
+            egui::RichText::new(text)
+                .size(21.0)
+                .strong()
+                .color(theme::heading_color(self.theme)),
+        );
+    }
+
+    /// Theme picker, kept compact so it never crowds the tab row.
+    fn theme_selector(&mut self, ui: &mut egui::Ui) {
+        let before = self.theme;
+        ui.label("Theme:");
+        egui::ComboBox::from_id_salt("theme_combo")
+            .selected_text(self.theme.label())
+            .width(112.0)
+            .show_ui(ui, |ui| {
+                for option in ThemeKind::ALL {
+                    ui.selectable_value(&mut self.theme, option, option.label());
+                }
+            });
+        if self.theme != before {
+            theme::apply(ui.ctx(), self.theme);
+            theme::save(self.theme);
+            self.write_log(&format!("Theme changed to {}.", self.theme.label()));
         }
     }
 
@@ -433,7 +444,7 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                ui.heading("Unpack a PickMeApp setup");
+                self.headline(ui, "Unpack a PickMeApp setup");
                 ui.label(
                     "Step 1: choose the PickMeApp-packed setup, then rebuild its payload as a \
              standalone installer.",
@@ -455,7 +466,7 @@ impl PusaApp {
                     }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.t1_in)
-                            .desired_width(f32::INFINITY)
+                            .desired_width(420.0)
                             .hint_text(r"C:\path\to\App_packed_1.exe"),
                     );
                 });
@@ -475,9 +486,7 @@ impl PusaApp {
 
                 ui.horizontal(|ui| {
                     ui.label("Output setup file:");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.t1_out).desired_width(f32::INFINITY),
-                    );
+                    ui.add(egui::TextEdit::singleline(&mut self.t1_out).desired_width(420.0));
                     if ui.button("Browse...").clicked() {
                         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                             self.t1_out = dir.to_string_lossy().to_string();
@@ -508,7 +517,7 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                ui.heading("Capture & back up applications");
+                self.headline(ui, "Capture & back up applications");
                 ui.label(
                     "Build a standalone setup for one installed application, or package \
                      applications into a single .psbu backup file.",
@@ -784,7 +793,7 @@ impl PusaApp {
             .id_salt("backup_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.heading("Back up installed applications");
+                self.headline(ui, "Back up installed applications");
                 ui.label(
                     "Package installed applications into one .psbu file, then restore them on \
                      another PC without an internet connection.",
@@ -845,14 +854,27 @@ impl PusaApp {
                                         ui.label("No applications match the search.");
                                     }
                                     for (idx, label, publisher) in &rows {
+                                        self.ensure_icon(ui.ctx(), *idx);
                                         let mut checked = self.b3_selected.contains(idx);
                                         let response = ui
-                                            .checkbox(&mut checked, label)
-                                            .on_hover_text(if publisher.is_empty() {
-                                                label.as_str()
-                                            } else {
-                                                publisher.as_str()
-                                            });
+                                            .horizontal(|ui| {
+                                                if let Some(tex) = self.icons.get(idx) {
+                                                    ui.add(egui::Image::new(
+                                                        egui::load::SizedTexture::new(
+                                                            tex.id(),
+                                                            egui::vec2(16.0, 16.0),
+                                                        ),
+                                                    ));
+                                                }
+                                                ui.checkbox(&mut checked, label).on_hover_text(
+                                                    if publisher.is_empty() {
+                                                        label.as_str()
+                                                    } else {
+                                                        publisher.as_str()
+                                                    },
+                                                )
+                                            })
+                                            .inner;
                                         if response.changed() {
                                             if checked {
                                                 self.b3_selected.insert(*idx);
@@ -875,7 +897,7 @@ impl PusaApp {
 
                 ui.horizontal(|ui| {
                     ui.label("Backup file:");
-                    ui.add(egui::TextEdit::singleline(&mut self.b3_out).desired_width(420.0));
+                    ui.add(egui::TextEdit::singleline(&mut self.b3_out).desired_width(340.0));
                     if ui.button("Browse...").clicked() {
                         let file_name = Path::new(self.b3_out.trim())
                             .file_name()
@@ -934,7 +956,7 @@ impl PusaApp {
                     .id_salt("restore_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.heading("Restore from a backup");
+                        self.headline(ui, "Restore from a backup");
                         ui.label(
                             "Open a .psbu backup produced by PUSA, choose the applications, and \
                              install them offline. Double-clicking a .psbu file also opens it here.",
@@ -947,7 +969,7 @@ impl PusaApp {
                             ui.label("Backup file:");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.imp_path)
-                                    .desired_width(420.0)
+                                    .desired_width(340.0)
                                     .hint_text("drag & drop a .psbu here"),
                             );
                             if ui.button("Choose .psbu file...").clicked() {
@@ -1093,7 +1115,20 @@ impl PusaApp {
             error_dialog("Backup", "Choose an output file for the backup.");
             return;
         }
-        let out = backup::ensure_extension(Path::new(raw));
+        let requested = backup::ensure_extension(Path::new(raw));
+        let out = backup::unique_backup_path(&requested);
+        if out != requested {
+            self.write_log(&format!(
+                "A backup named {} already exists; saving this one as {}.",
+                requested
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+                out.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            ));
+        }
         self.b3_out = out.to_string_lossy().to_string();
         let apps: Vec<AppInfo> = targets.iter().map(|&idx| self.apps[idx].clone()).collect();
         let include_appdata = self.b3_appdata;
@@ -1383,33 +1418,6 @@ fn dark_hash(n: u32) -> f32 {
     (h & 0xffff) as f32 / 65_535.0
 }
 
-/// The Metallica theme paints the embedded album cover behind the panels. The
-/// cover is tone-mapped to a dark ember range at load time; if that texture is
-/// unavailable, faint radial ink rays stand in for it.
-fn paint_metallica(ui: &egui::Ui, texture: Option<egui::TextureId>) {
-    let rect = ui.max_rect();
-    let painter = ui.painter();
-    if let Some(texture) = texture {
-        painter.image(texture, rect, cover_uv(rect), egui::Color32::WHITE);
-        return;
-    }
-
-    let center = rect.center();
-    let reach = rect.width().hypot(rect.height());
-    let rays = 84;
-    for i in 0..rays {
-        let angle = i as f32 / rays as f32 * std::f32::consts::TAU;
-        let (sin, cos) = angle.sin_cos();
-        let end = center + egui::vec2(cos, sin) * reach;
-        let (color, width) = if i % 2 == 0 {
-            (egui::Color32::from_black_alpha(34), 1.5)
-        } else {
-            (egui::Color32::from_rgba_unmultiplied(255, 106, 26, 13), 0.8)
-        };
-        painter.line_segment([center, end], egui::Stroke::new(width, color));
-    }
-}
-
 /// Paint the metallic plate behind the contents of a panel. The texture is
 /// cropped to cover the panel, then a bevelled edge and corner screws are drawn
 /// on top so the plate reads as a piece of machined metal at any window size.
@@ -1480,7 +1488,6 @@ impl eframe::App for PusaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.drain_messages();
         self.ensure_metal_texture(ui.ctx());
-        self.ensure_metallica_texture(ui.ctx());
         // Only paint the plate for the Metallic Dark theme. Other themes must
         // keep their own flat panel colours even after Metallic has been used.
         let metal_texture = if self.theme.uses_metal_plate() {
@@ -1488,15 +1495,7 @@ impl eframe::App for PusaApp {
         } else {
             None
         };
-        let dark_mode_texture = self.theme.is_dark()
-            && !self.theme.uses_metal_plate()
-            && self.theme != ThemeKind::Metallica;
-        let metallica_active = self.theme == ThemeKind::Metallica;
-        let metallica_texture = if metallica_active {
-            self.metallica_texture.as_ref().map(|texture| texture.id())
-        } else {
-            None
-        };
+        let dark_mode_texture = self.theme.is_dark() && !self.theme.uses_metal_plate();
         if self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy || progress::any() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
@@ -1536,9 +1535,6 @@ impl eframe::App for PusaApp {
                 if dark_mode_texture {
                     paint_dark_mode(ui);
                 }
-                if metallica_active {
-                    paint_metallica(ui, metallica_texture);
-                }
                 // Keep the log text clear of the corner screws that the
                 // Metallic Dark plate draws along the panel edges.
                 egui::Frame::NONE
@@ -1558,7 +1554,11 @@ impl eframe::App for PusaApp {
                                 )),
                                 |ui| {
                                     ui.add_space(2.0);
-                                    ui.label(egui::RichText::new("Log").strong());
+                                    ui.label(
+                                        egui::RichText::new("Log")
+                                            .strong()
+                                            .color(theme::heading_color(self.theme)),
+                                    );
                                     // Every active worker reports into this list; drawing one
                                     // bar per job makes concurrent capture and backup work
                                     // visible at the same time.
@@ -1590,14 +1590,20 @@ impl eframe::App for PusaApp {
             if dark_mode_texture {
                 paint_dark_mode(ui);
             }
-            if metallica_active {
-                paint_metallica(ui, metallica_texture);
-            }
             // Drop the tab row below the top edge so it clears the plate screws.
             ui.add_space(18.0);
+            // Keep the theme selector on the same row only when there is room
+            // for it; on a narrow window it moves to its own row instead of
+            // overlapping the "Restore from a backup" tab. The label and combo
+            // are right-aligned by inserting the leftover space explicitly,
+            // which avoids a right-to-left child consuming the whole content
+            // area or being pushed off-screen.
+            const THEME_SELECTOR_WIDTH: f32 = 172.0;
+            const EDGE_INSET: f32 = 22.0;
+            let inline_theme = ui.available_width() >= 900.0;
             ui.horizontal(|ui| {
                 // Nudge the two workflow tabs in from the panel edge.
-                ui.add_space(22.0);
+                ui.add_space(EDGE_INSET);
                 if ui
                     .selectable_label(self.tab == 0, "  1. Open a PickMeApp setup  ")
                     .clicked()
@@ -1617,26 +1623,19 @@ impl eframe::App for PusaApp {
                     self.switch_tab(2, now);
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    // Match the 22 px inset on the left so the theme row is symmetric.
-                    ui.add_space(22.0);
-                    let before = self.theme;
-                    egui::ComboBox::from_id_salt("theme_combo")
-                        .selected_text(self.theme.label())
-                        .width(150.0)
-                        .show_ui(ui, |ui| {
-                            for option in ThemeKind::ALL {
-                                ui.selectable_value(&mut self.theme, option, option.label());
-                            }
-                        });
-                    ui.label("Theme:");
-                    if self.theme != before {
-                        theme::apply(ui.ctx(), self.theme);
-                        theme::save(self.theme);
-                        self.write_log(&format!("Theme changed to {}.", self.theme.label()));
-                    }
-                });
+                if inline_theme {
+                    let gap = (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
+                    ui.add_space(gap);
+                    self.theme_selector(ui);
+                }
             });
+            if !inline_theme {
+                ui.horizontal(|ui| {
+                    let gap = (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
+                    ui.add_space(gap);
+                    self.theme_selector(ui);
+                });
+            }
             ui.separator();
 
             let tab_t = self
@@ -1680,6 +1679,18 @@ fn desktop_dir() -> String {
     std::env::var("USERPROFILE")
         .map(|p| format!(r"{}\Desktop", p))
         .unwrap_or_else(|_| r"C:\Users\Public\Desktop".to_string())
+}
+
+/// Default backup name. The time is included so backups made on the same day
+/// do not start from the same path; the save path is made unique again when
+/// the backup is created.
+fn default_backup_path() -> String {
+    format!(
+        "{}\\PUSA-backup-{}.{}",
+        desktop_dir(),
+        chrono::Local::now().format("%Y-%m-%d-%H%M"),
+        backup::BACKUP_EXT
+    )
 }
 
 /// Whether an entry is a runtime, SDK, redistributable or other system

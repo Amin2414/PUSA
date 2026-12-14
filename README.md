@@ -146,6 +146,17 @@ re-launches the setup elevated so the default works for per-user packages too.
 Silent installs without `/D` use the recorded default directory, so unattended
 restores keep the original path.
 
+Every run appends its steps to `%TEMP%\PUSA_Setup.log` (setup header, payload
+sizes, chosen folder and one line per install stage) and any failure is both
+logged and shown in a message box; an unexpected crash also writes the panic
+text there. That log is the quickest way to diagnose a setup that does nothing:
+**no log file at all means Windows never let the executable start**, which
+happens when Smart App Control, Microsoft Defender or an AppLocker/WDAC policy
+blocks an unsigned download, or when the file was not downloaded completely.
+Right-click the downloaded `PUSA_Setup.exe`, choose **Properties**, tick
+**Unblock** and confirm the size matches the release page; the portable ZIP is
+the fallback on locked-down machines, since it needs no installer at all.
+
 The generated `setup.exe` carries the captured application's icon: the setup
 builder copies the `RT_GROUP_ICON`/`RT_ICON` resources from the payload's main
 executable (or from a supplied `.ico` file) onto the installer stub. The

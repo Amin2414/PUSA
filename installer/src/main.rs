@@ -11,6 +11,7 @@ mod registry;
 mod services;
 mod shortcuts;
 mod tasks;
+mod trace;
 mod ui;
 mod util;
 
@@ -28,11 +29,14 @@ static CLEANUP_MARKER: [u8; 16] = *pusa_shared::STUB_CLEANUP_MARKER;
 fn main() {
     // Keep the revision marker in the released stub so PUSA can recognise it.
     let _ = std::hint::black_box(&CLEANUP_MARKER);
+    trace::install_panic_hook();
     let code = run();
+    trace::log(&format!("setup finished with exit code {code}"));
     std::process::exit(code);
 }
 
 fn run() -> i32 {
+    trace::start();
     let args: Vec<String> = std::env::args().collect();
 
     // `--purge <dir>` runs from a temporary copy so the install directory can
@@ -79,6 +83,7 @@ fn run() -> i32 {
             return 1;
         }
     };
+    trace::log(&format!("read {} bytes from the setup file", data.len()));
     let (_, manifest_bytes, zip_bytes) = match split_package(&data) {
         Ok(v) => v,
         Err(e) => {
@@ -86,6 +91,11 @@ fn run() -> i32 {
             return 1;
         }
     };
+    trace::log(&format!(
+        "payload found: {} bytes of manifest, {} bytes of archive",
+        manifest_bytes.len(),
+        zip_bytes.len()
+    ));
     let manifest: Manifest = match serde_json::from_slice(manifest_bytes) {
         Ok(m) => m,
         Err(e) => {
@@ -96,6 +106,21 @@ fn run() -> i32 {
             return 1;
         }
     };
+    trace::log(&format!(
+        "manifest: app '{}' version '{}' mode {} administrator {} default folder {}",
+        manifest.app_name,
+        manifest.version,
+        match manifest.mode {
+            InstallMode::Install => "install",
+            InstallMode::Uninstall => "uninstall",
+        },
+        if manifest.admin {
+            "required"
+        } else {
+            "not required"
+        },
+        manifest.default_install_dir().display()
+    ));
 
     let silent = silent_setup(&args);
     let dir_arg = args.iter().find_map(|a| {
@@ -104,6 +129,16 @@ fn run() -> i32 {
             .map(str::to_string)
     });
     let already_elevated = args.iter().any(|a| a == "--elevated");
+    trace::log(&format!(
+        "run: {} setup, {} folder, {}",
+        if silent { "silent" } else { "interactive" },
+        dir_arg.clone().unwrap_or_else(|| "<default>".to_string()),
+        if already_elevated {
+            "already elevated"
+        } else {
+            "not elevated"
+        }
+    ));
 
     ui::com_init();
 
@@ -144,8 +179,11 @@ fn silent_setup(args: &[String]) -> bool {
 }
 
 /// Errors go to stderr in silent mode so unattended runs never block on a
-/// message box.
+/// message box. Every error also lands in `%TEMP%\PUSA_Setup.log`, which is the
+/// only trace left behind when the setup runs on a machine whose dialogs are
+/// suppressed.
 fn report(silent: bool, text: &str) {
+    trace::log(&format!("error: {text}"));
     if silent {
         eprintln!("PUSA setup: {text}");
     } else {
@@ -218,9 +256,11 @@ fn install(
 
         match ui::choose_install_location(&manifest.app_name, &default_dir)? {
             ui::LocationChoice::Default => {
+                trace::log("location dialog: accepted the default folder");
                 dir = default_dir;
             }
             ui::LocationChoice::Change => {
+                trace::log("location dialog: choose a different folder");
                 let mut base = location.clone();
                 let mut attempts = 0;
                 loop {
@@ -230,6 +270,7 @@ fn install(
                     )? {
                         Some(chosen) => {
                             let target = chosen.join(app_subfolder(&manifest.app_name));
+                            trace::log(&format!("folder picker: {}", target.display()));
                             if util::is_protected_dir(&target) {
                                 attempts += 1;
                                 ui::error(&format!(
@@ -264,6 +305,10 @@ fn install(
                         .to_string(),
                 );
             }
+            trace::log(&format!(
+                "asking for administrator rights to install into {}",
+                dir.display()
+            ));
             return relaunch_elevated_for(&dir);
         }
     }
@@ -277,6 +322,7 @@ fn install(
 
     let progress = ui::Progress::start(&manifest.app_name, silent);
     progress.set_line(&format!("Installing to {}", dir.display()));
+    trace::log(&format!("installing to {}", dir.display()));
     util::create_dir_all(&dir)?;
 
     // Captured registry data, task XML and env values contain absolute paths
@@ -285,36 +331,46 @@ fn install(
     let original_dir = manifest.default_install_dir();
 
     progress.set_line("Extracting files...");
+    trace::log("step: extracting files");
     extract_zip(zip_bytes, &dir, &progress)?;
 
     if let Some(msi) = &manifest.msi {
         progress.set_line("Running Windows Installer...");
+        trace::log("step: running Windows Installer");
         msi::install(&dir, msi)?;
     } else {
         progress.set_line("Writing registry entries...");
+        trace::log("step: writing registry entries");
         registry::apply(&manifest.reg_keys, &dir, &original_dir)?;
 
         progress.set_line("Registering services and drivers...");
+        trace::log("step: registering services and drivers");
         services::install(manifest, &dir)?;
     }
 
     progress.set_line("Applying environment variables...");
+    trace::log("step: applying environment variables");
     envvars::apply(&manifest.env, &dir);
 
     progress.set_line("Restoring scheduled tasks...");
+    trace::log("step: restoring scheduled tasks");
     tasks::install(manifest, &dir)?;
 
     progress.set_line("Restoring firewall rules...");
+    trace::log("step: restoring firewall rules");
     firewall::install(manifest, &dir)?;
 
     progress.set_line("Creating shortcuts...");
+    trace::log("step: creating shortcuts");
     shortcuts::create(manifest, &dir)?;
 
     progress.set_line("Writing uninstaller...");
+    trace::log("step: writing uninstaller");
     registry::write_uninstall_entry(manifest, &dir)?;
     write_uninstaller(manifest, &dir)?;
 
     progress.finish();
+    trace::log("install complete");
     if !silent {
         ui::info(&format!(
             "{} has been installed to:\n{}",
@@ -332,6 +388,7 @@ fn uninstall(manifest: &Manifest, silent: bool, already_elevated: bool) -> Resul
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| manifest.default_install_dir());
+    trace::log(&format!("uninstalling from {}", dir.display()));
 
     if util::is_protected_dir(&dir) {
         return Err(format!(
@@ -385,6 +442,7 @@ fn uninstall(manifest: &Manifest, silent: bool, already_elevated: bool) -> Resul
 
     // Let a temporary copy delete the install directory, including this exe.
     util::spawn_purge(&dir, silent)?;
+    trace::log("uninstall complete");
     Ok(())
 }
 

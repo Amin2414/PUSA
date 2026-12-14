@@ -13,11 +13,13 @@ use crate::capture::{self, AppInfo};
 use crate::core::{self, Log};
 use crate::icon;
 use crate::progress;
+use crate::settings;
 use crate::theme::{self, ThemeKind};
 use crate::unpack;
 
 enum Msg {
     Log(String),
+    Apps(Result<Vec<AppInfo>, String>),
     Done {
         error_title: &'static str,
         result: Result<String, String>,
@@ -30,6 +32,10 @@ enum Msg {
         result: Result<String, String>,
     },
 }
+
+/// Cache key and shaped galley for the log panel: text length, theme, pixels
+/// per point and rounded wrap width.
+type LogGalley = Option<((usize, ThemeKind, u32, i32), Arc<egui::Galley>)>;
 
 pub struct PusaApp {
     tab: usize,
@@ -80,11 +86,18 @@ pub struct PusaApp {
     imp_status: String,
     // Shared
     theme: ThemeKind,
-    metal_texture: Option<egui::TextureHandle>,
+    /// Mirrors the "Enable animations" preference in Settings.
+    animations: bool,
+    settings_open: bool,
+    /// True until the background scan of installed applications reports back.
+    apps_loading: bool,
     log_text: String,
     /// Text currently painted by the log panel; catches up with `log_text`
     /// one character at a time.
     log_display: String,
+    /// Cached layout of `log_display` so an idle window does not re-shape the
+    /// whole log every frame.
+    log_galley: LogGalley,
     /// While true the log is being erased before the next content is typed.
     log_wipe: bool,
     /// Installed-app list refresh animation.
@@ -100,7 +113,8 @@ pub struct PusaApp {
 
 impl PusaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_file: Option<PathBuf>) -> Self {
-        let theme = theme::load();
+        let preferences = settings::load();
+        let theme = preferences.theme;
         theme::apply(&cc.egui_ctx, theme);
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(6.0, 6.0);
@@ -110,6 +124,13 @@ impl PusaApp {
         let log_tx = tx.clone();
         let log_sink: Log = Arc::new(move |line: &str| {
             let _ = log_tx.send(Msg::Log(line.to_string()));
+        });
+        // Scan the registry on a worker thread so the window paints
+        // immediately even when the machine is slow.
+        let scan_tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = capture::list_installed_apps();
+            let _ = scan_tx.send(Msg::Apps(result));
         });
 
         let mut app = Self {
@@ -156,9 +177,12 @@ impl PusaApp {
             imp_busy: false,
             imp_status: String::new(),
             theme,
-            metal_texture: None,
+            animations: preferences.animations,
+            settings_open: false,
+            apps_loading: true,
             log_text: String::new(),
             log_display: String::new(),
+            log_galley: None,
             log_wipe: false,
             list_anim_start: None,
             list_anim_phase: 0,
@@ -169,7 +193,6 @@ impl PusaApp {
             tx,
             rx,
         };
-        app.load_apps();
         // Point `.psbu` at the running executable and install the backup icon,
         // so double-clicking a backup always opens this build. Successful
         // registration stays silent; only problems are worth reporting.
@@ -195,18 +218,6 @@ impl PusaApp {
             }
         }
         app
-    }
-
-    /// Load the metal plate the first time the Metallic Dark theme is used.
-    /// The texture is kept for the life of the process so switching themes
-    /// back and forth does not regenerate it.
-    fn ensure_metal_texture(&mut self, ctx: &egui::Context) {
-        if self.theme.uses_metal_plate() && self.metal_texture.is_none() {
-            let image = crate::metal::metallic_plate();
-            let options =
-                egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-            self.metal_texture = Some(ctx.load_texture("pusa-metallic-plate", image, options));
-        }
     }
 
     /// Bold, theme-coloured headline used by every panel. A short accent bar
@@ -236,8 +247,99 @@ impl PusaApp {
             });
         if self.theme != before {
             theme::apply(ui.ctx(), self.theme);
-            theme::save(self.theme);
+            self.save_settings();
         }
+    }
+
+    /// Compact settings entry point in the top bar.
+    fn settings_button(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .selectable_label(self.settings_open, egui::RichText::new("Settings").strong())
+            .clicked()
+        {
+            self.settings_open = !self.settings_open;
+        }
+    }
+
+    /// Settings window: appearance and performance. Every change is written to
+    /// `ui-state.json` immediately, so the next launch starts with the same
+    /// theme and animation choice.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = self.settings_open;
+        let mut changed = false;
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 64.0))
+            .show(ctx, |ui| {
+                ui.set_width(330.0);
+                ui.label(egui::RichText::new("Appearance").strong());
+                ui.horizontal(|ui| {
+                    ui.label("Theme:");
+                    let before = self.theme;
+                    egui::ComboBox::from_id_salt("settings_theme")
+                        .selected_text(self.theme.label())
+                        .width(170.0)
+                        .show_ui(ui, |ui| {
+                            for option in ThemeKind::ALL {
+                                ui.selectable_value(&mut self.theme, option, option.label());
+                            }
+                        });
+                    if self.theme != before {
+                        theme::apply(ctx, self.theme);
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Performance").strong());
+                if ui
+                    .checkbox(&mut self.animations, "Enable animations")
+                    .changed()
+                {
+                    changed = true;
+                    if !self.animations {
+                        self.finish_animations();
+                    }
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Turn animations off on older PCs: screens open instantly and the \
+                         log updates without the typing effect.",
+                    )
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+                );
+            });
+        self.settings_open = open;
+        if changed {
+            self.save_settings();
+            ctx.request_repaint();
+        }
+    }
+
+    fn save_settings(&self) {
+        settings::save(&settings::Settings {
+            theme: self.theme,
+            animations: self.animations,
+        });
+    }
+
+    /// Finish every running animation at once, used when animations are
+    /// switched off while a transition is in progress.
+    fn finish_animations(&mut self) {
+        self.opened_at = None;
+        self.tab_anim_start = None;
+        self.list_anim_start = None;
+        self.list_anim_phase = 0;
+        self.log_wipe = false;
+        self.log_display = self.log_text.clone();
     }
 
     /// Primary action for the current tab, placed on the right side of the log
@@ -263,13 +365,15 @@ impl PusaApp {
                 self.action_status(ui, self.t1_status.clone());
             }
             1 if self.t2_backup => {
-                let label = if self.b3_all {
-                    format!(
-                        "Create backup ({} applications)",
-                        self.backup_candidates().len()
-                    )
+                let count = if self.b3_all {
+                    self.backup_candidate_count()
                 } else {
-                    format!("Create backup ({} selected)", self.b3_selected.len())
+                    self.b3_selected.len()
+                };
+                let label = if self.b3_all {
+                    format!("Create backup ({} applications)", count)
+                } else {
+                    format!("Create backup ({} selected)", count)
                 };
                 if ui
                     .add_enabled(!self.b3_busy, egui::Button::new(label))
@@ -338,57 +442,39 @@ impl PusaApp {
     }
 
     /// Monospace log view. Error and warning lines are tinted so they stand
-    /// out from ordinary progress messages in every theme.
-    fn log_view(&self, ui: &mut egui::Ui) {
-        let dark = self.theme.is_dark();
-        let error_color = if dark {
-            egui::Color32::from_rgb(255, 122, 122)
-        } else {
-            egui::Color32::from_rgb(168, 32, 32)
-        };
-        let warning_color = if dark {
-            egui::Color32::from_rgb(240, 192, 92)
-        } else {
-            egui::Color32::from_rgb(138, 92, 0)
-        };
-        let normal_color = ui.visuals().text_color();
-        let font = egui::FontId::monospace(12.0);
-        let mut job = egui::text::LayoutJob::default();
-        for (i, line) in self.log_display.lines().enumerate() {
-            if i > 0 {
-                job.append(
-                    "\n",
-                    0.0,
-                    egui::text::TextFormat {
-                        font_id: font.clone(),
-                        color: normal_color,
-                        ..Default::default()
-                    },
-                );
-            }
-            let color = if line.contains("ERROR") {
-                error_color
-            } else if line.contains("WARNING") {
-                warning_color
-            } else {
-                normal_color
-            };
-            job.append(
-                line,
-                0.0,
-                egui::text::TextFormat {
-                    font_id: font.clone(),
-                    color,
-                    ..Default::default()
-                },
-            );
+    /// out from ordinary progress messages in every theme. The shaped galley is
+    /// cached, so an idle window does not re-layout the log on every frame.
+    fn log_view(&mut self, ui: &mut egui::Ui) {
+        let text = visible_log(&self.log_display, MAX_LOG_LINES);
+        let width = ui.available_width().max(40.0);
+        let key = (
+            self.log_display.len(),
+            self.theme,
+            ui.ctx().pixels_per_point().to_bits(),
+            (width * 2.0).round() as i32,
+        );
+        let stale = self.log_galley.as_ref().map(|(k, _)| *k) != Some(key);
+        if stale {
+            let job = log_job(text, self.theme, ui.visuals().text_color(), width);
+            let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            self.log_galley = Some((key, galley));
         }
-        ui.label(job);
+        if let Some((_, galley)) = &self.log_galley {
+            ui.label(Arc::clone(galley));
+        }
     }
 
     /// Erase or type the log one chunk of characters at a time, so a refresh
-    /// rewinds the old text before the new content appears.
+    /// rewinds the old text before the new content appears. With animations
+    /// disabled the panel simply shows the newest text.
     fn animate_log(&mut self, ctx: &egui::Context) {
+        if !self.animations {
+            if self.log_display != self.log_text {
+                self.log_display.clone_from(&self.log_text);
+            }
+            self.log_wipe = false;
+            return;
+        }
         let mut animating = false;
         if self.log_wipe {
             if self.log_display.is_empty() {
@@ -428,6 +514,11 @@ impl PusaApp {
     /// Advance the two-phase app-list refresh animation and perform the
     /// registry rescan between the collapse and grow phases.
     fn animate_list(&mut self, now: f64) {
+        if !self.animations {
+            self.list_anim_start = None;
+            self.list_anim_phase = 0;
+            return;
+        }
         if self.list_anim_start.is_none() {
             return;
         }
@@ -482,7 +573,7 @@ impl PusaApp {
         }
         self.tab_anim_dir = if tab > self.tab { 1.0 } else { -1.0 };
         self.tab = tab;
-        self.tab_anim_start = Some(now);
+        self.tab_anim_start = if self.animations { Some(now) } else { None };
     }
 
     fn write_log(&mut self, line: &str) {
@@ -491,6 +582,10 @@ impl PusaApp {
         if self.log_text.len() > 1_000_000 {
             let keep = self.log_text.len() - 500_000;
             self.log_text.drain(..keep);
+        }
+        if !self.animations {
+            self.log_display.push_str(line);
+            self.log_display.push('\n');
         }
         core::file_log(line);
     }
@@ -504,11 +599,21 @@ impl PusaApp {
 
     /// Drop the current selection, rewind the log and start the app-list
     /// collapse/grow animation; the actual rescan happens between phases.
+    /// With animations disabled the rescan happens immediately.
     fn refresh_apps(&mut self, now: f64) {
         self.selected = None;
         self.t2_app.clear();
         self.t2_folder.clear();
         self.log_text.clear();
+        self.log_galley = None;
+        if !self.animations {
+            self.log_display.clear();
+            self.log_wipe = false;
+            self.list_anim_start = None;
+            self.list_anim_phase = 0;
+            self.load_apps();
+            return;
+        }
         self.log_wipe = true;
         self.list_anim_old_len = self.filtered.len();
         self.list_anim_new_len = 0;
@@ -519,32 +624,34 @@ impl PusaApp {
 
     fn load_apps(&mut self) {
         match capture::list_installed_apps() {
-            Ok(apps) => {
-                self.apps = apps;
-                self.icons.clear();
-                self.icon_attempted.clear();
-                self.selected = None;
-                self.b3_selected.clear();
-                self.rebuild_filter();
-                let total = self.apps.len();
-                let installed = self
-                    .apps
-                    .iter()
-                    .filter(|a| !a.system_component && !is_system_dependency(a))
-                    .count();
-                self.write_log(&format!(
-                    "Loaded {} application(s): {} installed, {} system component(s).",
-                    total,
-                    installed,
-                    total - installed
-                ));
-            }
+            Ok(apps) => self.set_apps(apps),
             Err(e) => {
                 self.apps.clear();
                 self.filtered.clear();
                 self.log_error("Error listing applications", &e);
             }
         }
+    }
+
+    fn set_apps(&mut self, apps: Vec<AppInfo>) {
+        self.apps = apps;
+        self.icons.clear();
+        self.icon_attempted.clear();
+        self.selected = None;
+        self.b3_selected.clear();
+        self.rebuild_filter();
+        let total = self.apps.len();
+        let installed = self
+            .apps
+            .iter()
+            .filter(|a| !a.system_component && !is_system_dependency(a))
+            .count();
+        self.write_log(&format!(
+            "Loaded {} application(s): {} installed, {} system component(s).",
+            total,
+            installed,
+            total - installed
+        ));
     }
 
     fn rebuild_filter(&mut self) {
@@ -584,6 +691,47 @@ impl PusaApp {
         }
     }
 
+    /// One row of the installed-application list, including its icon.
+    fn app_row(&mut self, ui: &mut egui::Ui, row: usize, total: usize, now: f64) {
+        let factor = self.list_row_factor(row, total, now);
+        if factor <= 0.01 {
+            return;
+        }
+        let idx = self.filtered[row];
+        self.ensure_icon(ui.ctx(), idx);
+        let selected = self.selected == Some(idx);
+        let width = ui.available_width();
+        let (_id, rect) = ui.allocate_space(egui::vec2(width, LIST_ROW_HEIGHT * factor));
+        let mut clicked = false;
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                if let Some(tex) = self.icons.get(&idx) {
+                    let icon = (16.0 * factor).clamp(2.0, 16.0);
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        tex.id(),
+                        egui::vec2(icon, icon),
+                    )));
+                }
+                let name = &self.apps[idx].name;
+                let label_width = ui.available_width();
+                let button_h = (LIST_ROW_HEIGHT - 3.0) * factor;
+                clicked = ui
+                    .add(
+                        egui::Button::selectable(selected, (name, egui::Atom::grow()))
+                            .min_size(egui::vec2(label_width, button_h.max(1.0)))
+                            .truncate(),
+                    )
+                    .clicked();
+            },
+        );
+        if factor > 0.6 && self.list_anim_start.is_none() && clicked {
+            self.select_app(idx);
+        }
+    }
+
     fn ensure_icon(&mut self, ctx: &egui::Context, idx: usize) {
         if self.icon_attempted.contains(&idx) {
             return;
@@ -592,6 +740,15 @@ impl PusaApp {
         let app = self.apps[idx].clone();
         if let Some(path) = icon::extract_app_icon(&app.display_icon, Some(&app), &self.log_sink) {
             if let Ok(img) = image::open(&path) {
+                // Icons are drawn at 16 px; keeping the original 256 px bitmap
+                // wastes tens of megabytes of GPU memory and makes the first
+                // scroll slow on weak machines.
+                const ICON_PX: u32 = 32;
+                let img = if img.width() > ICON_PX || img.height() > ICON_PX {
+                    img.resize(ICON_PX, ICON_PX, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                };
                 let rgba = img.to_rgba8();
                 let size = [rgba.width() as usize, rgba.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
@@ -834,14 +991,11 @@ impl PusaApp {
                 self.section_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label("Search:");
-                        let resp = ui.add(
+                        ui.add(
                             egui::TextEdit::singleline(&mut self.search)
                                 .desired_width(300.0)
                                 .hint_text("name or publisher"),
                         );
-                        if resp.changed() {
-                            self.rebuild_filter();
-                        }
                         if ui.button("Refresh app list").clicked() {
                             let now = ui.input(|i| i.time);
                             self.refresh_apps(now);
@@ -893,70 +1047,38 @@ impl PusaApp {
                     .show(ui, |ui| {
                         ui.label(egui::RichText::new("Installed applications").strong());
                         ui.separator();
-                        let row_h = 22.0;
+                        let row_h = LIST_ROW_HEIGHT;
                         let now = ui.input(|i| i.time);
                         let total = self.filtered.len();
-                        egui::ScrollArea::vertical()
+                        if total == 0 {
+                            ui.label(if self.apps_loading {
+                                "Scanning installed applications..."
+                            } else {
+                                "No applications match the filter."
+                            });
+                        }
+                        // The refresh animation needs every row's own height, so
+                        // it draws all rows itself. Idle lists are virtualised:
+                        // only the visible rows (and their icons) are built.
+                        let scroll = egui::ScrollArea::vertical()
                             .id_salt("app_list")
                             .auto_shrink([false, false])
-                            .max_height(ui.available_height())
-                            .show(ui, |ui| {
-                                if total == 0 {
-                                    ui.label("No applications match the filter.");
-                                }
+                            .max_height(ui.available_height());
+                        if self.list_anim_start.is_some() {
+                            scroll.show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 for row in 0..total {
-                                    let factor = self.list_row_factor(row, total, now);
-                                    if factor <= 0.01 {
-                                        continue;
-                                    }
-                                    let idx = self.filtered[row];
-                                    self.ensure_icon(ui.ctx(), idx);
-                                    let selected = self.selected == Some(idx);
-                                    let width = ui.available_width();
-                                    let (_id, rect) =
-                                        ui.allocate_space(egui::vec2(width, row_h * factor));
-                                    let mut response = None;
-                                    ui.scope_builder(
-                                        egui::UiBuilder::new().max_rect(rect).layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                        ),
-                                        |ui| {
-                                            if let Some(tex) = self.icons.get(&idx) {
-                                                let icon = (16.0 * factor).clamp(2.0, 16.0);
-                                                ui.add(egui::Image::new(
-                                                    egui::load::SizedTexture::new(
-                                                        tex.id(),
-                                                        egui::vec2(icon, icon),
-                                                    ),
-                                                ));
-                                            }
-                                            let name = &self.apps[idx].name;
-                                            let label_width = ui.available_width();
-                                            let button_h = (row_h - 3.0) * factor;
-                                            response = Some(
-                                                ui.add(
-                                                    egui::Button::selectable(
-                                                        selected,
-                                                        (name, egui::Atom::grow()),
-                                                    )
-                                                    .min_size(egui::vec2(
-                                                        label_width,
-                                                        button_h.max(1.0),
-                                                    ))
-                                                    .truncate(),
-                                                ),
-                                            );
-                                        },
-                                    );
-                                    if factor > 0.6
-                                        && self.list_anim_start.is_none()
-                                        && response.map(|r| r.clicked()).unwrap_or(false)
-                                    {
-                                        self.select_app(idx);
-                                    }
+                                    self.app_row(ui, row, total, now);
                                 }
                             });
+                        } else {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            scroll.show_rows(ui, row_h, total, |ui, range| {
+                                for row in range {
+                                    self.app_row(ui, row, total, now);
+                                }
+                            });
+                        }
                     });
 
                 // Right: selected app and capture options.
@@ -1093,6 +1215,15 @@ impl PusaApp {
             .filter(|(_, a)| !a.system_component && !is_system_dependency(a))
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Same filter as [`Self::backup_candidates`] without the allocation, for
+    /// the label that is rebuilt every frame.
+    fn backup_candidate_count(&self) -> usize {
+        self.apps
+            .iter()
+            .filter(|a| !a.system_component && !is_system_dependency(a))
+            .count()
     }
 
     fn backup_view(&mut self, ui: &mut egui::Ui) {
@@ -1560,6 +1691,17 @@ impl PusaApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Log(line) => self.write_log(&line),
+                Msg::Apps(result) => {
+                    self.apps_loading = false;
+                    match result {
+                        Ok(apps) => self.set_apps(apps),
+                        Err(e) => {
+                            self.apps.clear();
+                            self.filtered.clear();
+                            self.log_error("Error listing applications", &e);
+                        }
+                    }
+                }
                 Msg::Done {
                     error_title,
                     result,
@@ -1622,220 +1764,19 @@ impl PusaApp {
     }
 }
 
-/// Source rectangle of the square metal texture that covers `rect` without
-/// stretching it, so the brushed grain keeps its proportions on wide or short
-/// panels.
-fn cover_uv(rect: egui::Rect) -> egui::Rect {
-    let aspect = rect.width() / rect.height().max(1.0);
-    if aspect >= 1.0 {
-        let height = 1.0 / aspect;
-        let top = (1.0 - height) * 0.5;
-        egui::Rect::from_min_max(egui::pos2(0.0, top), egui::pos2(1.0, top + height))
-    } else {
-        let width = aspect;
-        let left = (1.0 - width) * 0.5;
-        egui::Rect::from_min_max(egui::pos2(left, 0.0), egui::pos2(left + width, 1.0))
-    }
-}
-
-/// A recessed screw head drawn at panel corners, crisp at any window size.
-fn paint_screw(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
-    use egui::{Color32, Stroke, Vec2};
-
-    painter.circle_filled(center, radius + 1.6, Color32::from_black_alpha(110));
-    painter.circle_filled(center, radius + 0.4, Color32::from_rgb(0x1a, 0x22, 0x26));
-    painter.circle_filled(
-        center + Vec2::new(-0.35, -0.35),
-        radius,
-        Color32::from_rgb(0x6f, 0x80, 0x8a),
-    );
-    painter.circle_filled(center, radius * 0.82, Color32::from_rgb(0x48, 0x57, 0x60));
-    painter.circle_stroke(
-        center,
-        radius * 0.82,
-        Stroke::new(0.7, Color32::from_rgb(0xa6, 0xb9, 0xc4)),
-    );
-    painter.line_segment(
-        [
-            center + Vec2::new(-radius * 0.55, -radius * 0.2),
-            center + Vec2::new(radius * 0.55, radius * 0.2),
-        ],
-        Stroke::new(1.2, Color32::from_black_alpha(210)),
-    );
-    painter.line_segment(
-        [
-            center + Vec2::new(-radius * 0.55, -radius * 0.2 + 1.2),
-            center + Vec2::new(radius * 0.55, radius * 0.2 + 1.2),
-        ],
-        Stroke::new(0.7, Color32::from_white_alpha(70)),
-    );
-}
-
-/// A faint brushed grain plus construction lines for the flat Dark theme, so it
-/// reads like a machined panel instead of a solid fill. Everything is drawn
-/// procedurally with very low alpha so body text stays readable.
-fn paint_dark_mode(ui: &egui::Ui) {
-    let rect = ui.max_rect();
-    let painter = ui.painter();
-
-    // Horizontal brushed grain: alternating light and dark hairlines with
-    // deterministic noise so the pattern does not shimmer between frames.
-    let mut y = rect.top();
-    let mut row = 0u32;
-    while y < rect.bottom() {
-        let noise = dark_hash(row);
-        let color = if row % 2 == 0 {
-            egui::Color32::from_white_alpha(3 + (noise * 6.0) as u8)
-        } else {
-            egui::Color32::from_black_alpha(6 + (noise * 9.0) as u8)
-        };
-        painter.line_segment(
-            [egui::pos2(rect.left(), y), egui::pos2(rect.right(), y)],
-            egui::Stroke::new(1.0, color),
-        );
-        y += 3.0;
-        row += 1;
-    }
-
-    // Sparse diagonal hairlines give the panel a technical, engraved look.
-    let step = 58.0;
-    let mut x = rect.left() - rect.height();
-    let mut index = 0i32;
-    while x < rect.right() {
-        let alpha = if index % 4 == 0 { 14 } else { 7 };
-        painter.line_segment(
-            [
-                egui::pos2(x, rect.top()),
-                egui::pos2(x + rect.height(), rect.bottom()),
-            ],
-            egui::Stroke::new(0.8, egui::Color32::from_white_alpha(alpha)),
-        );
-        x += step;
-        index += 1;
-    }
-
-    // Faint vertical construction lines complete the panel grid.
-    let mut vx = rect.left() + 30.0;
-    while vx < rect.right() {
-        painter.line_segment(
-            [egui::pos2(vx, rect.top()), egui::pos2(vx, rect.bottom())],
-            egui::Stroke::new(0.7, egui::Color32::from_white_alpha(5)),
-        );
-        vx += 112.0;
-    }
-
-    // Bevelled edge: light on the top/left, shadow on the bottom/right.
-    let light = egui::Color32::from_rgba_unmultiplied(210, 216, 224, 22);
-    let dark = egui::Color32::from_black_alpha(70);
-    painter.line_segment(
-        [rect.left_top(), rect.right_top()],
-        egui::Stroke::new(1.0, light),
-    );
-    painter.line_segment(
-        [rect.left_top(), rect.left_bottom()],
-        egui::Stroke::new(1.0, light),
-    );
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        egui::Stroke::new(1.0, dark),
-    );
-    painter.line_segment(
-        [rect.right_top(), rect.right_bottom()],
-        egui::Stroke::new(1.0, dark),
-    );
-}
-
-fn dark_hash(n: u32) -> f32 {
-    let mut h = n.wrapping_mul(0x9e37_79b1);
-    h ^= h >> 16;
-    h = h.wrapping_mul(0x7feb_352d);
-    h ^= h >> 15;
-    (h & 0xffff) as f32 / 65_535.0
-}
-
-/// Paint the metallic plate behind the contents of a panel. The texture is
-/// cropped to cover the panel, then a bevelled edge and corner screws are drawn
-/// on top so the plate reads as a piece of machined metal at any window size.
-fn paint_metal_plate(ui: &egui::Ui, texture: Option<egui::TextureId>) {
-    let Some(texture) = texture else {
-        return;
-    };
-    let rect = ui.max_rect();
-    let painter = ui.painter();
-    painter.image(texture, rect, cover_uv(rect), egui::Color32::WHITE);
-
-    let light = egui::Color32::from_rgba_unmultiplied(196, 220, 234, 58);
-    let dark = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 165);
-    let faint_light = egui::Color32::from_rgba_unmultiplied(196, 220, 234, 26);
-    let faint_dark = egui::Color32::from_rgba_unmultiplied(0, 0, 0, 90);
-
-    // Outer bevel: the top and left catch the light, the bottom and right fall
-    // into shadow. A second pair of lines just inside makes the seam read as a
-    // deep groove instead of a plain border.
-    painter.line_segment(
-        [rect.left_top(), rect.right_top()],
-        egui::Stroke::new(1.2, light),
-    );
-    painter.line_segment(
-        [rect.left_top(), rect.left_bottom()],
-        egui::Stroke::new(1.2, light),
-    );
-    painter.line_segment(
-        [rect.left_bottom(), rect.right_bottom()],
-        egui::Stroke::new(1.2, dark),
-    );
-    painter.line_segment(
-        [rect.right_top(), rect.right_bottom()],
-        egui::Stroke::new(1.2, dark),
-    );
-
-    let seam = rect.shrink(3.5);
-    painter.line_segment(
-        [seam.left_top(), seam.right_top()],
-        egui::Stroke::new(0.8, faint_dark),
-    );
-    painter.line_segment(
-        [seam.left_top(), seam.left_bottom()],
-        egui::Stroke::new(0.8, faint_dark),
-    );
-    painter.line_segment(
-        [seam.left_bottom(), seam.right_bottom()],
-        egui::Stroke::new(0.8, faint_light),
-    );
-    painter.line_segment(
-        [seam.right_top(), seam.right_bottom()],
-        egui::Stroke::new(0.8, faint_light),
-    );
-
-    let inset = 13.0;
-    let radius = 4.4;
-    for center in [
-        egui::pos2(rect.left() + inset, rect.top() + inset),
-        egui::pos2(rect.right() - inset, rect.top() + inset),
-        egui::pos2(rect.left() + inset, rect.bottom() - inset),
-        egui::pos2(rect.right() - inset, rect.bottom() - inset),
-    ] {
-        paint_screw(painter, center, radius);
-    }
-}
-
 impl eframe::App for PusaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let now = ui.input(|i| i.time);
         self.drain_messages();
-        self.ensure_metal_texture(ui.ctx());
-        // Only paint the plate for the Metallic Dark theme. Other themes must
-        // keep their own flat panel colours even after Metallic has been used.
-        let metal_texture = if self.theme.uses_metal_plate() {
-            self.metal_texture.as_ref().map(|texture| texture.id())
-        } else {
-            None
-        };
-        let dark_mode_texture = self.theme.is_dark() && !self.theme.uses_metal_plate();
         if self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy || progress::any() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
+        // Wake up when the background scan finishes; the channel itself cannot
+        // schedule a frame.
+        if self.apps_loading {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
 
-        let now = ui.input(|i| i.time);
         self.animate_list(now);
         self.animate_log(ui.ctx());
         if self.list_anim_start.is_some() {
@@ -1860,7 +1801,11 @@ impl eframe::App for PusaApp {
         }
 
         let opened_at = *self.opened_at.get_or_insert(now);
-        let open_t = (((now - opened_at) / OPEN_ANIM_SECS) as f32).clamp(0.0, 1.0);
+        let open_t = if self.animations {
+            (((now - opened_at) / OPEN_ANIM_SECS) as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         let open_eased = ease_out_cubic(open_t);
         if open_t < 1.0 {
             ui.ctx().request_repaint();
@@ -1871,18 +1816,13 @@ impl eframe::App for PusaApp {
             .default_size(170.0)
             .min_size(110.0)
             .show(ui, |ui| {
-                paint_metal_plate(ui, metal_texture);
-                if dark_mode_texture {
-                    paint_dark_mode(ui);
-                }
-                // Keep the log text clear of the corner screws that the
-                // Metallic Dark plate draws along the panel edges.
+                // Keep the log text clear of the panel edges.
                 egui::Frame::NONE
                     .inner_margin(egui::Margin {
-                        left: 22,
-                        right: 22,
-                        top: 18,
-                        bottom: 18,
+                        left: 14,
+                        right: 14,
+                        top: 12,
+                        bottom: 12,
                     })
                     .show(ui, |ui| {
                         ui.scope(|ui| {
@@ -1978,12 +1918,8 @@ impl eframe::App for PusaApp {
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
-            paint_metal_plate(ui, metal_texture);
-            if dark_mode_texture {
-                paint_dark_mode(ui);
-            }
-            // Drop the tab row below the top edge so it clears the plate screws,
-            // then frame it so the tabs read as the top bar in every theme.
+            // Drop the tab row below the top edge, then frame it so the tabs
+            // read as the top bar in every theme.
             ui.add_space(14.0);
             let (strip_fill, strip_border) = theme::tab_strip_colors(self.theme);
             let strip_line = if self.theme == ThemeKind::Light {
@@ -1991,13 +1927,10 @@ impl eframe::App for PusaApp {
             } else {
                 1.0
             };
-            // Keep the theme selector on the same row only when there is room
-            // for it; on a narrow window it moves to its own row instead of
-            // overlapping the "Restore from a backup" tab. The label and combo
-            // are right-aligned by inserting the leftover space explicitly,
-            // which avoids a right-to-left child consuming the whole content
-            // area or being pushed off-screen.
-            const THEME_SELECTOR_WIDTH: f32 = 172.0;
+            // Keep the theme picker and Settings button on the same row only
+            // when there is room for them; on a narrow window they move to
+            // their own row instead of overlapping the last tab.
+            const TOOLBAR_RIGHT_WIDTH: f32 = 262.0;
             const EDGE_INSET: f32 = 4.0;
             egui::Frame::new()
                 .fill(strip_fill)
@@ -2044,17 +1977,21 @@ impl eframe::App for PusaApp {
 
                         if inline_theme {
                             let gap =
-                                (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
+                                (ui.available_width() - TOOLBAR_RIGHT_WIDTH - EDGE_INSET).max(0.0);
                             ui.add_space(gap);
                             self.theme_selector(ui);
+                            ui.add_space(6.0);
+                            self.settings_button(ui);
                         }
                     });
                     if !inline_theme {
                         ui.horizontal(|ui| {
                             let gap =
-                                (ui.available_width() - THEME_SELECTOR_WIDTH - EDGE_INSET).max(0.0);
+                                (ui.available_width() - TOOLBAR_RIGHT_WIDTH - EDGE_INSET).max(0.0);
                             ui.add_space(gap);
                             self.theme_selector(ui);
+                            ui.add_space(6.0);
+                            self.settings_button(ui);
                         });
                     }
                 });
@@ -2088,11 +2025,85 @@ impl eframe::App for PusaApp {
                 );
             });
         });
+        self.settings_window(ui.ctx());
     }
 }
 
 const OPEN_ANIM_SECS: f64 = 0.40;
 const TAB_ANIM_SECS: f64 = 0.22;
+/// Height of one installed-application row before animation scaling.
+const LIST_ROW_HEIGHT: f32 = 22.0;
+/// The log panel shapes at most this many trailing lines; older output stays
+/// in the log file and keeps long sessions responsive.
+const MAX_LOG_LINES: usize = 800;
+
+/// Tail of `text` covering at most `max_lines` lines, starting on a char
+/// boundary and a line start.
+fn visible_log(text: &str, max_lines: usize) -> &str {
+    let mut seen = 0usize;
+    for (index, ch) in text.char_indices().rev() {
+        if ch == '\n' {
+            seen += 1;
+            if seen > max_lines {
+                return &text[index + 1..];
+            }
+        }
+    }
+    text
+}
+
+/// Build the coloured, monospace layout used by the log panel.
+fn log_job(
+    text: &str,
+    theme: ThemeKind,
+    normal_color: egui::Color32,
+    wrap_width: f32,
+) -> egui::text::LayoutJob {
+    let (error_color, warning_color) = if theme.is_dark() {
+        (
+            egui::Color32::from_rgb(255, 122, 122),
+            egui::Color32::from_rgb(240, 192, 92),
+        )
+    } else {
+        (
+            egui::Color32::from_rgb(168, 32, 32),
+            egui::Color32::from_rgb(138, 92, 0),
+        )
+    };
+    let font = egui::FontId::monospace(12.0);
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    for (i, line) in text.lines().enumerate() {
+        if i > 0 {
+            job.append(
+                "\n",
+                0.0,
+                egui::text::TextFormat {
+                    font_id: font.clone(),
+                    color: normal_color,
+                    ..Default::default()
+                },
+            );
+        }
+        let color = if line.contains("ERROR") {
+            error_color
+        } else if line.contains("WARNING") {
+            warning_color
+        } else {
+            normal_color
+        };
+        job.append(
+            line,
+            0.0,
+            egui::text::TextFormat {
+                font_id: font.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
 
 fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)

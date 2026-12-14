@@ -154,7 +154,8 @@ pusa-rs/
     file_assoc.rs          .psbu file association + backup file icon
     maintenance.rs         refreshes uninstallers written by older PUSA builds
     progress.rs            per-job progress reporting for the log panel bars
-    theme.rs               dark/light GUI palettes + persisted selection
+    theme.rs               Light/Midnight/Ocean GUI palettes
+    settings.rs            theme + animation preferences in ui-state.json
     capture.rs             skill_capture.py — app/registry/OS-integration capture
     backup.rs              one-file .psbu bundles: create, inspect, restore
     setup.rs               build_nsi.py — Rust setup builder (replaces NSIS)
@@ -204,17 +205,13 @@ uninstaller is built from the same patched stub, so it shows the same icon.
 An optional `icon_rel` points at an icon inside the payload; the installer uses
 it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 
-The GUI opens with **Metallic Dark** by default and also offers **Midnight**
-(indigo/violet) and **Ocean** (deep green-teal with aqua accents), plus a bright
-**Light** palette with dark text and stronger borders. Metallic Dark uses a
-scratched steel-plate texture, tone-mapped into dark gunmetal, with bevelled
-panel seams and recessed corner screws. The flat dark themes (Midnight and
-Ocean) get their own brushed grain, diagonal hairlines and faint construction
-lines so they no longer look like solid fills. Section headlines use a larger
-bold face, each palette's accent colour and a short accent bar.
+The GUI opens with the **Light** palette by default and also offers **Midnight**
+(indigo/violet) and **Ocean** (deep green-teal with aqua accents). Light uses
+dark text and stronger borders so labels stay readable on a bright screen, and
+every palette keeps its own accent colour. Section headlines use a larger bold
+face, the palette's accent colour and a short accent bar.
 The tabs sit in a framed strip at the top of the window in every theme, with bold
-labels, and related controls are grouped in bordered section panels. The log
-text and installed-app list are padded clear of the corner screws. The bottom
+labels, and related controls are grouped in bordered section panels. The bottom
 panel is split into a log on the left (with a **Clear log** button) and a narrow
 action strip on the right holding the current workflow's primary button and a
 **Refresh** button, so actions stay clickable even when the window is short; the
@@ -233,8 +230,19 @@ and it hides system dependencies by default. The log reports the total number of
 applications, how many are ordinary installed apps, and how many system
 components are hidden; error and warning lines are tinted so they stand out.
 Startup, theme changes and successful `.psbu` registration stay out of the log,
-which keeps it focused on scans and jobs. The theme selection is stored in
-`%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch.
+which keeps it focused on scans and jobs. The theme and the animation preference
+are stored in `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next
+launch.
+
+### Settings
+
+The **Settings** button in the top bar opens a small window with the theme
+picker and an **Enable animations** switch. Turning animations off removes every
+fade, slide and typing effect, so screens switch instantly — the recommended
+setting for older PCs. The window also opens with only the visible rows built:
+the installed-app list is virtualised, icons are downscaled to 32 px, the
+registry scan runs on a worker thread and the log keeps only its newest 800
+lines shaped, which keeps scrolling smooth on weak hardware.
 
 ## Backup file (`.psbu`)
 

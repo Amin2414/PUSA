@@ -1,93 +1,51 @@
-//! GUI colour themes and their persistence.
+//! GUI colour themes.
 //!
-//! PUSA offers a handful of hand-tuned dark and light palettes. The chosen
-//! theme is stored under `%APPDATA%\PickUsSomeApp\ui-state.json` (falling back
-//! to the application data folder) so the next launch starts where the user
-//! left off.
-
-use std::env;
-use std::fs;
-use std::path::PathBuf;
+//! PUSA offers three hand-tuned palettes. The chosen theme and the animation
+//! preference are persisted by [`crate::settings`].
 
 use eframe::egui::{self, Color32, Stroke, Visuals};
-use serde::{Deserialize, Serialize};
 
-use crate::core;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeKind {
     Midnight,
     Ocean,
     #[default]
-    Metallic,
     Light,
 }
 
 impl ThemeKind {
-    pub const ALL: [ThemeKind; 4] = [
-        ThemeKind::Metallic,
-        ThemeKind::Midnight,
-        ThemeKind::Ocean,
-        ThemeKind::Light,
-    ];
+    pub const ALL: [ThemeKind; 3] = [ThemeKind::Light, ThemeKind::Midnight, ThemeKind::Ocean];
 
     pub fn label(self) -> &'static str {
         match self {
             ThemeKind::Midnight => "Midnight",
             ThemeKind::Ocean => "Ocean",
-            ThemeKind::Metallic => "Metallic Dark",
             ThemeKind::Light => "Light",
         }
     }
 
-    pub fn is_dark(self) -> bool {
-        matches!(
-            self,
-            ThemeKind::Midnight | ThemeKind::Ocean | ThemeKind::Metallic
-        )
-    }
-
-    /// Whether the theme paints the metal-plate texture behind its panels.
-    pub fn uses_metal_plate(self) -> bool {
-        self == ThemeKind::Metallic
-    }
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct UiState {
-    #[serde(default)]
-    theme: ThemeKind,
-}
-
-fn config_path() -> PathBuf {
-    if let Ok(appdata) = env::var("APPDATA") {
-        if !appdata.trim().is_empty() {
-            return PathBuf::from(appdata)
-                .join("PickUsSomeApp")
-                .join("ui-state.json");
+    /// Stable identifier written to `ui-state.json`.
+    pub fn key(self) -> &'static str {
+        match self {
+            ThemeKind::Midnight => "midnight",
+            ThemeKind::Ocean => "ocean",
+            ThemeKind::Light => "light",
         }
     }
-    core::data_dir().join("ui-state.json")
-}
 
-/// Load the last theme, falling back to Metallic Dark for a fresh install.
-pub fn load() -> ThemeKind {
-    fs::read_to_string(config_path())
-        .ok()
-        .and_then(|text| serde_json::from_str::<UiState>(&text).ok())
-        .map(|state| state.theme)
-        .unwrap_or_default()
-}
-
-/// Remember the selected theme for the next launch.
-pub fn save(theme: ThemeKind) {
-    let path = config_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
+    /// Parse a stored identifier. Unknown values (including themes removed in
+    /// an older release, such as `metallic`) fall back to the default.
+    pub fn from_key(key: &str) -> Option<ThemeKind> {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "midnight" => Some(ThemeKind::Midnight),
+            "ocean" => Some(ThemeKind::Ocean),
+            "light" => Some(ThemeKind::Light),
+            _ => None,
+        }
     }
-    if let Ok(text) = serde_json::to_string_pretty(&UiState { theme }) {
-        let _ = fs::write(path, text);
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, ThemeKind::Midnight | ThemeKind::Ocean)
     }
 }
 
@@ -147,23 +105,6 @@ fn palette(theme: ThemeKind) -> Palette {
             weak_text: rgb(0x8b, 0xc4, 0xb8),
             border: rgb(0x23, 0x54, 0x50),
             accent: rgb(0x35, 0xd6, 0xb0),
-        },
-        ThemeKind::Metallic => Palette {
-            // Gunmetal and brushed-steel tones sampled from the PUSA icon:
-            // near-black shadow, blue-grey panels and the arrow's steel-blue
-            // highlight for selection and focus.
-            dark: true,
-            panel: rgb(0x12, 0x18, 0x1a),
-            window: rgb(0x1a, 0x22, 0x25),
-            extreme: rgb(0x08, 0x0c, 0x0e),
-            faint: rgb(0x21, 0x2b, 0x2f),
-            widget: rgb(0x28, 0x34, 0x39),
-            widget_hover: rgb(0x35, 0x44, 0x4b),
-            widget_active: rgb(0x42, 0x53, 0x5c),
-            text: rgb(0xde, 0xe7, 0xeb),
-            weak_text: rgb(0xa6, 0xb8, 0xc1),
-            border: rgb(0x40, 0x51, 0x59),
-            accent: rgb(0x70, 0xba, 0xe8),
         },
         ThemeKind::Light => Palette {
             // Near-white paper with cool grey panels. The darker text, borders
@@ -265,31 +206,31 @@ mod tests {
     }
 
     #[test]
-    fn default_is_metallic_dark() {
-        assert_eq!(ThemeKind::default(), ThemeKind::Metallic);
+    fn default_is_light() {
+        assert_eq!(ThemeKind::default(), ThemeKind::Light);
+        assert_eq!(ThemeKind::ALL.len(), 3);
+        assert!(ThemeKind::ALL.contains(&ThemeKind::Light));
     }
 
     #[test]
-    fn metallic_is_a_dark_theme() {
-        assert!(ThemeKind::Metallic.is_dark());
-        assert_eq!(ThemeKind::Metallic.label(), "Metallic Dark");
-        assert_eq!(ThemeKind::ALL.len(), 4);
-    }
-
-    #[test]
-    fn only_metallic_uses_the_metal_plate() {
+    fn metallic_dark_theme_is_gone() {
         for theme in ThemeKind::ALL {
-            assert_eq!(
-                theme.uses_metal_plate(),
-                theme == ThemeKind::Metallic,
-                "{:?}",
-                theme
-            );
+            assert_ne!(theme.label(), "Metallic Dark");
         }
+        assert_eq!(ThemeKind::from_key("metallic"), None);
     }
 
     #[test]
-    fn remaining_themes_have_distinct_tints() {
+    fn theme_keys_round_trip() {
+        for theme in ThemeKind::ALL {
+            assert_eq!(ThemeKind::from_key(theme.key()), Some(theme), "{:?}", theme);
+        }
+        assert_eq!(ThemeKind::from_key("  OCEAN "), Some(ThemeKind::Ocean));
+        assert_eq!(ThemeKind::from_key("unknown"), None);
+    }
+
+    #[test]
+    fn themes_have_distinct_tints() {
         for (i, a) in ThemeKind::ALL.iter().enumerate() {
             for b in &ThemeKind::ALL[i + 1..] {
                 let (pa, pb) = (palette(*a), palette(*b));
@@ -312,24 +253,5 @@ mod tests {
         for theme in ThemeKind::ALL {
             assert_eq!(theme.is_dark(), palette(theme).dark, "{:?}", theme);
         }
-    }
-
-    #[test]
-    fn remembers_the_selected_theme() {
-        let old = env::var_os("APPDATA");
-        let root = std::env::temp_dir().join(format!("pusa_theme_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        env::set_var("APPDATA", &root);
-
-        save(ThemeKind::Ocean);
-        assert_eq!(load(), ThemeKind::Ocean);
-        save(ThemeKind::Light);
-        assert_eq!(load(), ThemeKind::Light);
-
-        match old {
-            Some(value) => env::set_var("APPDATA", value),
-            None => env::remove_var("APPDATA"),
-        }
-        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -161,16 +161,20 @@ panel seams and recessed corner screws. The flat dark themes (Midnight and
 Ocean) get their own brushed grain, diagonal hairlines and faint construction
 lines so they no longer look like solid fills. Section headlines use a larger
 bold face, each palette's accent colour and a short accent bar.
-The tabs sit in a framed strip at the top of the window in every theme. The log
+The tabs sit in a framed strip at the top of the window in every theme, with bold
+labels, and related controls are grouped in bordered section panels. The log
 text and installed-app list are padded clear of the corner screws. The bottom
 panel is split into a log on the left (with a **Clear log** button) and a narrow
 action strip on the right holding the current workflow's primary button and a
 **Refresh** button, so actions stay clickable even when the window is short; the
 capture details pane scrolls on its own. **Refresh** rescans the installed
-applications, drops the current selection and clears the log. Content fades and
-slides in when the app opens, and switching tabs slides the new panel into
-place. The installed-app list keeps a fixed width while scrolling and can be
-widened or narrowed by dragging its edge.
+applications, drops the current selection and clears the log: the old list rows
+squeeze upward one by one before the fresh rows grow back from the top, while
+the log erases like a held Backspace key and then types the new content in.
+**Clear log** uses the same backspace animation. Content fades and slides in
+when the app opens, and switching tabs slides the new panel into place. The
+installed-app list keeps a fixed width while scrolling and can be widened or
+narrowed by dragging its edge.
 Application icons keep their transparency instead of being drawn on a white
 square. The capture tab can show **Installed applications** (ordinary apps only)
 or **All applications** (including runtimes, SDKs and other system components),

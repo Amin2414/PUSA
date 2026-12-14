@@ -197,6 +197,12 @@ pub fn tab_strip_colors(theme: ThemeKind) -> (Color32, Color32) {
     (p.window, p.border)
 }
 
+/// Fill and border used to group related controls into their own section.
+pub fn section_colors(theme: ThemeKind) -> (Color32, Color32) {
+    let p = palette(theme);
+    (p.faint, p.border)
+}
+
 fn visuals(theme: ThemeKind) -> Visuals {
     let p = palette(theme);
     let mut v = if p.dark {

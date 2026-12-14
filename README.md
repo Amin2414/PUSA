@@ -69,6 +69,46 @@ The setup and its uninstaller show the same icon. The uninstaller removes the
 files, shortcuts and registry entry; use it from Apps & features or run
 `Uninstall.exe` in the install folder.
 
+## Security metadata and code signing
+
+Both executables are described Windows programs rather than anonymous blobs:
+
+- an embedded application manifest declares `asInvoker` (so Windows' installer
+  detection no longer raises surprise UAC prompts), Windows 7-11 compatibility,
+  per-monitor DPI awareness and long-path support;
+- a `VERSIONINFO` resource gives Explorer the publisher `Amen`, the product
+  name, a file description and the real version, on `pusa.exe`, on the setup
+  stub and therefore on every captured setup and uninstaller;
+- Control Flow Guard, DEP, ASLR, high-entropy VA and terminal-server awareness
+  are enabled by the linker.
+
+That metadata removes the "unknown, undescribed executable" heuristics but it
+cannot by itself create reputation. Windows 11 **SmartScreen** and **Smart App
+Control** only trust downloads whose Authenticode signature chains to a
+certificate Microsoft recognises, so a public release should be signed.
+`scripts\build-release.ps1` does the whole release in the right order (sign the
+GUI executable first, build the setup around the signed payload, sign the setup
+afterwards, then package):
+
+```powershell
+$env:PUSA_SIGN_PFX = 'C:\cert\pusa.pfx'
+$env:PUSA_SIGN_PASSWORD = '***'
+powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
+```
+
+Set `PUSA_SIGN_THUMBPRINT` instead of the PFX pair to use a certificate that is
+already installed for the current user. Without any of these variables the
+script still builds and packages, and simply leaves the files unsigned.
+Free or cheap options for an open-source project are SignPath (free for public
+repositories), Certum's open-source code-signing certificate and Azure Trusted
+Signing; a self-signed certificate does **not** help, because Windows does not
+trust it on other machines.
+
+If Defender reports a detection rather than a reputation warning, submit the
+file to <https://www.microsoft.com/en-us/wdsi/filesubmission> as a false
+positive; if a download is silently blocked, the setup log described above tells
+whether the executable ever started.
+
 ## Build & run
 
 ```powershell

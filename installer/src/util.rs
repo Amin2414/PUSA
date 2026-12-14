@@ -80,10 +80,26 @@ fn quote(arg: &str) -> String {
 
 pub fn relaunch_elevated(args: &[String]) -> Result<(), String> {
     let exe = std::env::current_exe().unwrap_or_default();
+    // Windows has no way to escape a double quote inside a command line
+    // argument, so anything containing one is dropped rather than passed to an
+    // elevated instance: a crafted `/D=` value must not be able to append extra
+    // switches to the administrator's command line.
+    let dropped: Vec<&String> = args
+        .iter()
+        .skip(1)
+        .filter(|a| a.as_str() != "--elevated" && a.contains('"'))
+        .collect();
+    if !dropped.is_empty() {
+        crate::trace::log(&format!(
+            "ignored {} argument(s) containing a quote before elevation",
+            dropped.len()
+        ));
+    }
     let mut params: Vec<String> = args
         .iter()
         .skip(1)
         .filter(|a| a.as_str() != "--elevated")
+        .filter(|a| !a.contains('"'))
         .map(|a| quote(a))
         .collect();
     params.push("--elevated".to_string());

@@ -6,16 +6,35 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod windows_resources {
+    include!("assets/build/windows_resources.rs");
+}
+
+use windows_resources::{embed_windows_identity, WinIdentity};
+
 fn main() {
+    embed_windows_identity(WinIdentity {
+        manifest: "assets/windows/pusa.manifest",
+        description: "PickUsSomeApp",
+        internal_name: "pusa",
+        original_filename: "pusa.exe",
+        product: "PickUsSomeApp",
+        company: "Amen",
+        icon: Some("assets/PUSA.ico"),
+    });
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
 
     for path in [
         manifest_dir.join("installer").join("src"),
+        manifest_dir.join("installer").join("build.rs"),
         manifest_dir.join("shared").join("src"),
         manifest_dir.join("installer").join("Cargo.toml"),
         manifest_dir.join("shared").join("Cargo.toml"),
+        manifest_dir.join("assets").join("windows"),
+        manifest_dir.join("assets").join("build"),
     ] {
         println!("cargo:rerun-if-changed={}", path.display());
     }

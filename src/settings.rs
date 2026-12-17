@@ -17,12 +17,15 @@ use serde::{Deserialize, Serialize};
 use crate::core;
 use crate::theme::ThemeKind;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: ThemeKind,
     /// Fade/slide/typing effects. Turning them off makes every screen and the
     /// log update instantly, which is what slow PCs need.
     pub animations: bool,
+    /// Folder used by the next file/folder picker and by the output fields, so
+    /// the app reopens where the user last saved or opened a file.
+    pub last_dir: String,
 }
 
 impl Default for Settings {
@@ -30,6 +33,7 @@ impl Default for Settings {
         Self {
             theme: ThemeKind::Light,
             animations: true,
+            last_dir: String::new(),
         }
     }
 }
@@ -42,6 +46,8 @@ struct Stored {
     theme: Option<String>,
     #[serde(default)]
     animations: Option<bool>,
+    #[serde(default)]
+    last_dir: Option<String>,
 }
 
 fn config_path() -> PathBuf {
@@ -68,6 +74,9 @@ fn parse(text: &str) -> Settings {
     if let Some(animations) = stored.animations {
         settings.animations = animations;
     }
+    if let Some(dir) = stored.last_dir {
+        settings.last_dir = dir.trim().to_string();
+    }
     settings
 }
 
@@ -84,6 +93,7 @@ pub fn save(settings: &Settings) {
     struct Out<'a> {
         theme: &'a str,
         animations: bool,
+        last_dir: &'a str,
     }
 
     let path = config_path();
@@ -93,6 +103,7 @@ pub fn save(settings: &Settings) {
     let out = Out {
         theme: settings.theme.key(),
         animations: settings.animations,
+        last_dir: &settings.last_dir,
     };
     if let Ok(text) = serde_json::to_string_pretty(&out) {
         let _ = fs::write(path, text);
@@ -144,6 +155,7 @@ mod tests {
         let chosen = Settings {
             theme: ThemeKind::Midnight,
             animations: false,
+            last_dir: r"C:\Users\Test\Documents".to_string(),
         };
         save(&chosen);
         assert_eq!(load(), chosen);

@@ -1,6 +1,6 @@
 # PickUsSomeApp (PUSA)
 
-It offers three workflows:
+It offers five workflows:
 
 1. **Open a PickMeApp setup** — unpack a PickMeApp-packed `*_packed_*.exe`,
    reverse its `.tap` payload and rebuild the contents as a standalone setup.
@@ -9,6 +9,11 @@ It offers three workflows:
    into one `.psbu` file with optional AppData and registry data.
 3. **Restore from a backup** — open a `.psbu` file, choose the applications it
    contains and install them on another PC, offline.
+4. **Registry & AppData** — audit registry keys and AppData folders for
+   installed applications, see what was left behind after uninstalled apps, and
+   clean those leftovers after confirming.
+5. **Autoruns** — a read-only list of Windows autostart entries: Run/RunOnce
+   keys, Startup folders, scheduled tasks and automatic services/drivers.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -155,8 +160,10 @@ pusa-rs/
     maintenance.rs         refreshes uninstallers written by older PUSA builds
     progress.rs            per-job progress reporting for the log panel bars
     theme.rs               Light/Midnight/Ocean GUI palettes
-    settings.rs            theme + animation preferences in ui-state.json
+    settings.rs            theme, animation + last-folder preferences in ui-state.json
     capture.rs             skill_capture.py — app/registry/OS-integration capture
+    leftovers.rs           registry/AppData audit and leftover cleanup
+    autoruns.rs            read-only autostart scan (Run keys, Startup, tasks, services)
     backup.rs              one-file .psbu bundles: create, inspect, restore
     setup.rs               build_nsi.py — Rust setup builder (replaces NSIS)
     unpack.rs              skill_unpack.py — unpack + repack flow
@@ -230,9 +237,44 @@ and it hides system dependencies by default. The log reports the total number of
 applications, how many are ordinary installed apps, and how many system
 components are hidden; error and warning lines are tinted so they stand out.
 Startup, theme changes and successful `.psbu` registration stay out of the log,
-which keeps it focused on scans and jobs. The theme and the animation preference
-are stored in `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next
-launch.
+which keeps it focused on scans and jobs. The theme, the animation preference
+and the last folder used in a picker or output field are stored in
+`%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch, so the
+output fields and **Browse** dialogs start where the last file was saved or
+opened instead of always at the Desktop. **Refresh** rescans the data on the
+current tab.
+
+### Registry & AppData leftovers
+
+The **Registry & AppData** tab lists uninstall entries, top-level keys under
+`HKCU\Software`, `HKLM\SOFTWARE` and `HKLM\SOFTWARE\WOW6432Node`, and the
+top-level folders under `Roaming`, `Local` and `LocalLow`. Every item is matched
+against the applications Windows still lists and still has on disk:
+
+- **Installed** — belongs to an installed application.
+- **Leftover** — no installed application matches the folder or key.
+- **Protected** — Windows components, `SystemComponent` MSI entries, hardware
+  vendor keys/folders and well-known toolchain caches. These are never
+  offered for cleanup.
+
+The list can be filtered to leftovers, installed apps or everything, and
+searched by name or path. **Clean all leftovers** selects every leftover and
+opens a confirmation dialog that shows how many registry keys and AppData
+folders will be deleted; individual rows can also be checked for a partial
+cleanup. Deletion runs on a worker thread, asks for no elevation on its own
+(keys under `HKLM` need PUSA started as administrator) and reports anything
+that could not be removed (for example locked files) in the log and a message
+box. The scan and the installed-app list are refreshed after a cleanup.
+
+### Autoruns
+
+The **Autoruns** tab is strictly read-only; PUSA never edits, disables or
+deletes an autostart entry. It reads `Run`/`RunOnce` keys under `HKCU`,
+`HKLM` and the 32-bit `WOW6432Node` view, the per-user and all-users Startup
+folders, Task Scheduler XML files under `System32\Tasks` and automatic or
+boot-start services/drivers from `HKLM\SYSTEM\CurrentControlSet\Services`.
+Localized display names are resolved through Windows, disabled tasks are
+marked, and the list can be filtered by entry name, command, type or location.
 
 ### Settings
 

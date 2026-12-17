@@ -11,6 +11,7 @@
 //! - `app`       <- the tkinter UI in app.py
 
 pub mod app;
+pub mod autoruns;
 pub mod backup;
 pub mod capture;
 pub mod core;
@@ -18,6 +19,7 @@ pub mod extract;
 pub mod file_assoc;
 pub mod icon;
 pub mod icon_embed;
+pub mod leftovers;
 pub mod maintenance;
 pub mod progress;
 pub mod settings;

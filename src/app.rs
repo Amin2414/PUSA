@@ -8,10 +8,12 @@ use std::time::Duration;
 
 use eframe::egui;
 
+use crate::autoruns::{self, AutorunEntry};
 use crate::backup::{self, BackupApp};
 use crate::capture::{self, AppInfo};
 use crate::core::{self, Log};
 use crate::icon;
+use crate::leftovers::{self, AppTrace, TraceKind, TraceStatus};
 use crate::progress;
 use crate::settings;
 use crate::theme::{self, ThemeKind};
@@ -39,6 +41,23 @@ enum Msg {
     ImportDone {
         result: Result<String, String>,
     },
+    Leftovers {
+        result: Result<leftovers::Report, String>,
+    },
+    CleanDone {
+        result: leftovers::CleanSummary,
+    },
+    Autoruns {
+        result: Result<Vec<AutorunEntry>, String>,
+    },
+}
+
+/// Which audit rows the Registry & AppData tab shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TraceFilter {
+    All,
+    Leftovers,
+    Installed,
 }
 
 /// Cache key and shaped galley for the log panel: text length, theme, pixels
@@ -96,10 +115,29 @@ pub struct PusaApp {
     imp_selected: HashSet<usize>,
     imp_busy: bool,
     imp_status: String,
+    // Tab 4 - registry and AppData audit
+    leftovers: Vec<AppTrace>,
+    leftovers_loaded: bool,
+    leftovers_loading: bool,
+    leftovers_selected: HashSet<String>,
+    leftover_filter: TraceFilter,
+    leftover_search: String,
+    leftover_confirm: bool,
+    leftover_busy: bool,
+    leftover_status: String,
+    // Tab 5 - read-only autoruns
+    autoruns: Vec<AutorunEntry>,
+    autoruns_loaded: bool,
+    autoruns_loading: bool,
+    autoruns_search: String,
+    autoruns_status: String,
     // Shared
     theme: ThemeKind,
     /// Mirrors the "Enable animations" preference in Settings.
     animations: bool,
+    /// Last folder used by a picker or an output field; persisted in
+    /// `ui-state.json` so the next launch starts there.
+    last_dir: String,
     settings_open: bool,
     settings_button_rect: Option<egui::Rect>,
     settings_rect: Option<egui::Rect>,
@@ -155,6 +193,15 @@ impl PusaApp {
             }
         });
 
+        // Remember the folder from the previous session. Only reuse it while
+        // it still exists; a deleted folder falls back to the Desktop.
+        let saved_dir = preferences.last_dir.trim().to_string();
+        let start_dir = if !saved_dir.is_empty() && Path::new(&saved_dir).is_dir() {
+            saved_dir
+        } else {
+            desktop_dir()
+        };
+        let backup_out = default_backup_path_in(&start_dir);
         let mut app = Self {
             tab: 0,
             tab_anim_start: None,
@@ -163,7 +210,7 @@ impl PusaApp {
             t1_in: String::new(),
             t1_app: String::new(),
             t1_scope: "user".to_string(),
-            t1_out: desktop_dir(),
+            t1_out: start_dir.clone(),
             t1_status: String::new(),
             t1_busy: false,
             apps: Vec::new(),
@@ -178,7 +225,7 @@ impl PusaApp {
             t2_folder: String::new(),
             t2_app: String::new(),
             t2_scope: "user".to_string(),
-            t2_out: desktop_dir(),
+            t2_out: start_dir.clone(),
             cap_appdata: true,
             cap_reg: true,
             cap_shortcuts: true,
@@ -190,7 +237,7 @@ impl PusaApp {
             b3_search: String::new(),
             b3_appdata: true,
             b3_reg: true,
-            b3_out: default_backup_path(),
+            b3_out: backup_out,
             b3_busy: false,
             b3_status: String::new(),
             imp_path: String::new(),
@@ -199,8 +246,23 @@ impl PusaApp {
             imp_selected: HashSet::new(),
             imp_busy: false,
             imp_status: String::new(),
+            leftovers: Vec::new(),
+            leftovers_loaded: false,
+            leftovers_loading: false,
+            leftovers_selected: HashSet::new(),
+            leftover_filter: TraceFilter::Leftovers,
+            leftover_search: String::new(),
+            leftover_confirm: false,
+            leftover_busy: false,
+            leftover_status: String::new(),
+            autoruns: Vec::new(),
+            autoruns_loaded: false,
+            autoruns_loading: false,
+            autoruns_search: String::new(),
+            autoruns_status: String::new(),
             theme,
             animations: preferences.animations,
+            last_dir: start_dir,
             settings_open: false,
             settings_button_rect: None,
             settings_rect: None,
@@ -413,7 +475,57 @@ impl PusaApp {
         settings::save(&settings::Settings {
             theme: self.theme,
             animations: self.animations,
+            last_dir: self.last_dir.clone(),
         });
+    }
+
+    /// Start a file/folder picker in the folder the user last used.
+    fn picker_dir(&self) -> Option<PathBuf> {
+        let path = PathBuf::from(self.last_dir.trim());
+        path.is_dir().then_some(path)
+    }
+
+    /// Remember a folder chosen in a picker or an output field. Files resolve
+    /// to their parent folder. The preference is written immediately.
+    fn remember_dir(&mut self, path: &Path) {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        if !dir.is_dir() {
+            return;
+        }
+        let text = dir.to_string_lossy().to_string();
+        if self.last_dir != text {
+            self.last_dir = text;
+            self.save_settings();
+        }
+    }
+
+    /// Folder the output fields start from: the remembered folder while it
+    /// still exists, otherwise the Desktop.
+    fn output_dir(&self) -> String {
+        let saved = self.last_dir.trim();
+        if !saved.is_empty() && Path::new(saved).is_dir() {
+            saved.to_string()
+        } else {
+            desktop_dir()
+        }
+    }
+
+    /// Remember the parent of an output file typed by hand.
+    fn remember_output_dir(&mut self, output: &str) {
+        let text = output.trim();
+        if text.is_empty() {
+            return;
+        }
+        let path = PathBuf::from(text);
+        if let Some(parent) = path.parent() {
+            if parent.is_dir() {
+                self.remember_dir(parent);
+            }
+        }
     }
 
     /// Finish every running animation at once, used when animations are
@@ -447,18 +559,25 @@ impl PusaApp {
             self.log_wipe = true;
         }
 
-        // Refresh rescans the installed applications, drops the current
-        // selection and clears the log so the new scan starts from a clean slate.
+        // Refresh rescans the current tab. The installed-app list is the base
+        // for the audit, so the audit tabs also refresh that list.
         let busy = self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy;
         ui.add_space(6.0);
         if animated_button(ui, !busy, None, egui::Button::new("Refresh"))
             .on_hover_text(
-                "Rescan the installed applications, clear the log and drop the current selection.",
+                "Rescan the data shown on this tab, clear the log and drop the current selection.",
             )
             .clicked()
         {
             let now = ui.input(|i| i.time);
-            self.refresh_apps(now);
+            match self.tab {
+                3 => {
+                    self.start_app_scan(true);
+                    self.start_leftover_scan();
+                }
+                4 => self.start_autorun_scan(),
+                _ => self.refresh_apps(now),
+            }
         }
 
         // The tab's main action sits at the bottom, below Clear log and
@@ -495,13 +614,49 @@ impl PusaApp {
                     self.run_capture();
                 }
             }
-            _ => {
+            2 => {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
                 let label = format!("Install selected apps ({})", self.imp_selected.len());
                 if primary_button(ui, enabled, label).clicked() {
                     self.run_import();
                 }
                 self.action_status(ui, self.imp_status.clone());
+            }
+            3 => {
+                let total = leftovers::leftover_count(&self.leftovers);
+                let count = self.leftovers_selected.len();
+                // With nothing checked, the accent button offers the full
+                // cleanup: it checks every leftover and opens the same
+                // confirmation dialog as a manual selection.
+                let (label, enabled) = if count > 0 {
+                    (
+                        format!("Clean selected leftovers ({})", count),
+                        !self.leftover_busy,
+                    )
+                } else {
+                    (
+                        format!("Clean all leftovers ({})", total),
+                        !self.leftover_busy && !self.leftovers_loading && total > 0,
+                    )
+                };
+                if primary_button(ui, enabled, label).clicked() {
+                    if count == 0 {
+                        self.leftovers_selected = self
+                            .leftovers
+                            .iter()
+                            .filter(|trace| trace.cleanable)
+                            .map(AppTrace::key)
+                            .collect();
+                    }
+                    self.leftover_confirm = true;
+                }
+                self.action_status(ui, self.leftover_status.clone());
+            }
+            _ => {
+                if primary_button(ui, !self.autoruns_loading, "Rescan autoruns").clicked() {
+                    self.start_autorun_scan();
+                }
+                self.action_status(ui, self.autoruns_status.clone());
             }
         }
     }
@@ -674,6 +829,12 @@ impl PusaApp {
         self.tab_anim_dir = if tab > self.tab { 1.0 } else { -1.0 };
         self.tab = tab;
         self.tab_anim_start = if self.animations { Some(now) } else { None };
+        if tab == 3 && !self.leftovers_loaded && !self.leftovers_loading {
+            self.start_leftover_scan();
+        }
+        if tab == 4 && !self.autoruns_loaded && !self.autoruns_loading {
+            self.start_autorun_scan();
+        }
     }
 
     fn write_log(&mut self, line: &str) {
@@ -741,6 +902,62 @@ impl PusaApp {
         });
     }
 
+    /// Scan registry keys and AppData folders on a worker thread.
+    fn start_leftover_scan(&mut self) {
+        if self.leftovers_loading {
+            return;
+        }
+        self.leftovers_loading = true;
+        self.leftovers_selected.clear();
+        self.leftover_status = "Scanning registry keys and AppData...".to_string();
+        let tx = self.tx.clone();
+        let log = self.log_sink.clone();
+        std::thread::spawn(move || {
+            let result = leftovers::scan(&log);
+            let _ = tx.send(Msg::Leftovers { result });
+        });
+    }
+
+    fn start_autorun_scan(&mut self) {
+        if self.autoruns_loading {
+            return;
+        }
+        self.autoruns_loading = true;
+        self.autoruns_status = "Scanning Windows autostart entries...".to_string();
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = autoruns::scan();
+            let _ = tx.send(Msg::Autoruns { result });
+        });
+    }
+
+    /// Delete the checked leftovers on a worker thread, then rescan both the
+    /// installed applications and the audit so stale uninstall entries vanish
+    /// from every tab.
+    fn clean_selected_leftovers(&mut self) {
+        let selected: Vec<AppTrace> = self
+            .leftovers
+            .iter()
+            .filter(|trace| self.leftovers_selected.contains(&trace.key()))
+            .cloned()
+            .collect();
+        if selected.is_empty() || self.leftover_busy {
+            return;
+        }
+        self.leftover_busy = true;
+        self.leftover_status = format!("Cleaning {} leftover item(s)...", selected.len());
+        self.write_log(&format!(
+            "==== Cleanup started: {} leftover item(s) ====",
+            selected.len()
+        ));
+        let tx = self.tx.clone();
+        let log = self.log_sink.clone();
+        std::thread::spawn(move || {
+            let result = leftovers::clean(&selected, &log);
+            let _ = tx.send(Msg::CleanDone { result });
+        });
+    }
+
     fn set_apps(&mut self, apps: Vec<AppInfo>) {
         self.apps = apps;
         // Icons are keyed by application, not by row index, so they survive a
@@ -783,7 +1000,7 @@ impl PusaApp {
         self.selected = Some(idx);
         let a = self.apps[idx].clone();
         self.t2_app = a.name.clone();
-        self.t2_out = desktop_dir();
+        self.t2_out = self.output_dir();
         let folder = capture::guess_install_folder(&a);
         self.t2_folder = folder.clone();
         let low = folder.to_lowercase();
@@ -867,6 +1084,8 @@ impl PusaApp {
         };
         let out_dir = PathBuf::from(self.t1_out.trim());
         let out_exe = out_dir.join(format!("{}_Setup.exe", app));
+        let out_text = self.t1_out.clone();
+        self.remember_output_dir(&out_text);
         core::ensure_dir(&out_dir);
         self.t1_busy = true;
         self.t1_status = "Working...".to_string();
@@ -903,6 +1122,10 @@ impl PusaApp {
         };
         let out_dir = PathBuf::from(self.t2_out.trim());
         let out_exe = out_dir.join(format!("{}_Setup.exe", core::sanitize_name(&app)));
+        let out_text = self.t2_out.clone();
+        let folder_text = self.t2_folder.clone();
+        self.remember_output_dir(&out_text);
+        self.remember_dir(Path::new(&folder_text));
         core::ensure_dir(&out_dir);
         let folder = self.t2_folder.trim().to_string();
         let install_folder = if !folder.is_empty() && Path::new(&folder).is_dir() {
@@ -985,13 +1208,16 @@ impl PusaApp {
                         )
                         .clicked()
                         {
-                            if let Some(path) = rfd::FileDialog::new()
+                            let mut dialog = rfd::FileDialog::new()
                                 .set_title("Pick the PickMeApp-packed setup file")
                                 .add_filter("PickMeApp setup", &["exe"])
                                 .add_filter("Executable", &["exe"])
-                                .add_filter("All files", &["*"])
-                                .pick_file()
-                            {
+                                .add_filter("All files", &["*"]);
+                            if let Some(dir) = self.picker_dir() {
+                                dialog = dialog.set_directory(dir);
+                            }
+                            if let Some(path) = dialog.pick_file() {
+                                self.remember_dir(&path);
                                 self.t1_in = path.to_string_lossy().to_string();
                                 self.t1_app = core::app_name_from_file(&path);
                             }
@@ -1026,7 +1252,12 @@ impl PusaApp {
                         ui.add(egui::TextEdit::singleline(&mut self.t1_out).desired_width(420.0));
                         if animated_button(ui, true, None, egui::Button::new("Browse...")).clicked()
                         {
-                            if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+                            let mut dialog = rfd::FileDialog::new();
+                            if let Some(dir) = self.picker_dir() {
+                                dialog = dialog.set_directory(dir);
+                            }
+                            if let Some(dir) = dialog.pick_folder() {
+                                self.remember_dir(&dir);
                                 self.t1_out = dir.to_string_lossy().to_string();
                             }
                         }
@@ -1246,8 +1477,12 @@ impl PusaApp {
                                         )
                                         .clicked()
                                         {
-                                            if let Some(dir) = rfd::FileDialog::new().pick_folder()
-                                            {
+                                            let mut dialog = rfd::FileDialog::new();
+                                            if let Some(dir) = self.picker_dir() {
+                                                dialog = dialog.set_directory(dir);
+                                            }
+                                            if let Some(dir) = dialog.pick_folder() {
+                                                self.remember_dir(&dir);
                                                 self.t2_folder = dir.to_string_lossy().to_string();
                                             }
                                         }
@@ -1317,8 +1552,12 @@ impl PusaApp {
                                         )
                                         .clicked()
                                         {
-                                            if let Some(dir) = rfd::FileDialog::new().pick_folder()
-                                            {
+                                            let mut dialog = rfd::FileDialog::new();
+                                            if let Some(dir) = self.picker_dir() {
+                                                dialog = dialog.set_directory(dir);
+                                            }
+                                            if let Some(dir) = dialog.pick_folder() {
+                                                self.remember_dir(&dir);
                                                 self.t2_out = dir.to_string_lossy().to_string();
                                             }
                                         }
@@ -1579,12 +1818,15 @@ impl PusaApp {
                                             .unwrap_or_else(|| {
                                                 format!("PUSA-backup.{}", backup::BACKUP_EXT)
                                             });
-                                        if let Some(path) = rfd::FileDialog::new()
+                                        let mut dialog = rfd::FileDialog::new()
                                             .set_title("Save the PUSA backup file")
                                             .set_file_name(file_name)
-                                            .add_filter("PUSA backup", &[backup::BACKUP_EXT])
-                                            .save_file()
-                                        {
+                                            .add_filter("PUSA backup", &[backup::BACKUP_EXT]);
+                                        if let Some(dir) = self.picker_dir() {
+                                            dialog = dialog.set_directory(dir);
+                                        }
+                                        if let Some(path) = dialog.save_file() {
+                                            self.remember_dir(&path);
                                             self.b3_out = path.to_string_lossy().to_string();
                                         }
                                     }
@@ -1715,6 +1957,390 @@ impl PusaApp {
             });
     }
 
+    fn leftovers_tab(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 22,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                self.headline(ui, "Registry & AppData");
+                ui.label(
+                    "Audit the registry keys and AppData folders that belong to installed \
+                     applications, and see what was left behind after an application was \
+                     uninstalled. Windows and driver entries are protected and cannot be cleaned.",
+                );
+                ui.add_space(4.0);
+
+                let leftover_total = leftovers::leftover_count(&self.leftovers);
+                ui.horizontal(|ui| {
+                    if animated_button(
+                        ui,
+                        !self.leftovers_loading && leftover_total > 0,
+                        None,
+                        egui::Button::new("Select all leftovers"),
+                    )
+                    .clicked()
+                    {
+                        self.leftovers_selected = self
+                            .leftovers
+                            .iter()
+                            .filter(|trace| trace.cleanable)
+                            .map(AppTrace::key)
+                            .collect();
+                    }
+                    if animated_button(
+                        ui,
+                        !self.leftovers_selected.is_empty(),
+                        None,
+                        egui::Button::new("Clear selection"),
+                    )
+                    .clicked()
+                    {
+                        self.leftovers_selected.clear();
+                    }
+                    if self.leftovers_loading {
+                        ui.spinner();
+                        ui.label("Scanning...");
+                    } else {
+                        ui.label(format!(
+                            "{} leftover(s)  ·  {} selected",
+                            leftover_total,
+                            self.leftovers_selected.len()
+                        ));
+                    }
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Show:");
+                    ui.radio_value(
+                        &mut self.leftover_filter,
+                        TraceFilter::Leftovers,
+                        "Leftovers",
+                    );
+                    ui.radio_value(
+                        &mut self.leftover_filter,
+                        TraceFilter::Installed,
+                        "Installed apps",
+                    );
+                    ui.radio_value(&mut self.leftover_filter, TraceFilter::All, "All");
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.leftover_search)
+                            .desired_width(230.0)
+                            .hint_text("filter by name, key or folder"),
+                    );
+                });
+                ui.add_space(4.0);
+
+                let query = self.leftover_search.trim().to_lowercase();
+                let rows: Vec<usize> = self
+                    .leftovers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, trace)| {
+                        let status = match self.leftover_filter {
+                            TraceFilter::All => true,
+                            TraceFilter::Leftovers => trace.status == TraceStatus::Leftover,
+                            TraceFilter::Installed => trace.status == TraceStatus::Installed,
+                        };
+                        status
+                            && (query.is_empty()
+                                || trace.app.to_lowercase().contains(&query)
+                                || trace.location.to_lowercase().contains(&query)
+                                || trace.group.to_lowercase().contains(&query))
+                    })
+                    .map(|(idx, _)| idx)
+                    .collect();
+
+                let list_h = ui.available_height().max(120.0);
+                self.section_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [64.0, 18.0],
+                            egui::Label::new(egui::RichText::new("Status").small().strong()),
+                        );
+                        ui.add_sized(
+                            [58.0, 18.0],
+                            egui::Label::new(egui::RichText::new("Kind").small().strong()),
+                        );
+                        ui.add_sized(
+                            [170.0, 18.0],
+                            egui::Label::new(
+                                egui::RichText::new("Application / key").small().strong(),
+                            ),
+                        );
+                        ui.label(egui::RichText::new("Location").small().strong());
+                    });
+                    if rows.is_empty() {
+                        ui.label("No entries match this filter.");
+                        return;
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("leftovers_list")
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for i in range {
+                                let trace = self.leftovers[rows[i]].clone();
+                                self.leftover_row(ui, &trace);
+                            }
+                        });
+                });
+            });
+    }
+
+    fn leftover_row(&mut self, ui: &mut egui::Ui, trace: &AppTrace) {
+        let key = trace.key();
+        let mut checked = self.leftovers_selected.contains(&key);
+        let dark = self.theme.is_dark();
+        let status_color = match trace.status {
+            TraceStatus::Installed if dark => egui::Color32::from_rgb(110, 210, 150),
+            TraceStatus::Installed => egui::Color32::from_rgb(0, 140, 80),
+            TraceStatus::Leftover if dark => egui::Color32::from_rgb(255, 170, 90),
+            TraceStatus::Leftover => egui::Color32::from_rgb(190, 96, 0),
+            TraceStatus::Protected => ui.visuals().weak_text_color(),
+        };
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                if trace.cleanable {
+                    if ui
+                        .checkbox(&mut checked, "")
+                        .on_hover_text("Include this item in the cleanup")
+                        .changed()
+                    {
+                        if checked {
+                            self.leftovers_selected.insert(key.clone());
+                        } else {
+                            self.leftovers_selected.remove(&key);
+                        }
+                    }
+                } else {
+                    ui.add_space(18.0);
+                }
+                ui.add_sized(
+                    [64.0, 18.0],
+                    egui::Label::new(
+                        egui::RichText::new(trace.status.label())
+                            .small()
+                            .color(status_color),
+                    )
+                    .truncate(),
+                );
+                ui.add_sized(
+                    [58.0, 18.0],
+                    egui::Label::new(egui::RichText::new(trace.kind.label()).small().strong())
+                        .truncate(),
+                );
+                ui.add_sized(
+                    [170.0, 18.0],
+                    egui::Label::new(egui::RichText::new(&trace.app).strong()).truncate(),
+                )
+                .on_hover_text(format!("{}\n{}", trace.app, trace.location));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("{}  ·  {}", trace.group, trace.location))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(&trace.location);
+            },
+        );
+    }
+
+    fn autoruns_tab(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 22,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                self.headline(ui, "Windows autoruns");
+                ui.label(
+                    "Programs and services Windows starts automatically: Run/RunOnce keys, \
+                     Startup folders, scheduled tasks and auto-start services. This list is \
+                     read-only; PUSA does not change or disable these entries.",
+                );
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Filter:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.autoruns_search)
+                            .desired_width(280.0)
+                            .hint_text("name, command, task or service"),
+                    );
+                    if self.autoruns_loading {
+                        ui.spinner();
+                        ui.label("Scanning...");
+                    } else {
+                        ui.label(format!("{} entries", self.autoruns.len()));
+                    }
+                });
+                ui.add_space(4.0);
+
+                let rows = autoruns::filtered(&self.autoruns, &self.autoruns_search);
+                let list_h = ui.available_height().max(120.0);
+                self.section_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [150.0, 18.0],
+                            egui::Label::new(egui::RichText::new("Entry").small().strong()),
+                        );
+                        ui.add_sized(
+                            [110.0, 18.0],
+                            egui::Label::new(egui::RichText::new("Type").small().strong()),
+                        );
+                        ui.label(egui::RichText::new("Command / location").small().strong());
+                    });
+                    if rows.is_empty() {
+                        ui.label("No autostart entries match the filter.");
+                        return;
+                    }
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("autoruns_list")
+                        .max_height(list_h)
+                        .auto_shrink([false, false])
+                        .show_rows(ui, 42.0, rows.len(), |ui, range| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for i in range {
+                                let entry = &self.autoruns[rows[i]];
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(ui.available_width(), 40.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_sized(
+                                            [150.0, 36.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.name).strong(),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&entry.name);
+                                        ui.add_sized(
+                                            [110.0, 36.0],
+                                            egui::Label::new(
+                                                egui::RichText::new(&entry.kind)
+                                                    .small()
+                                                    .color(ui.visuals().weak_text_color()),
+                                            )
+                                            .truncate(),
+                                        );
+                                        ui.vertical(|ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&entry.command).small(),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&entry.command);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(format!(
+                                                        "{}{}",
+                                                        entry.location,
+                                                        if entry.enabled {
+                                                            ""
+                                                        } else {
+                                                            "  ·  disabled"
+                                                        }
+                                                    ))
+                                                    .small()
+                                                    .color(ui.visuals().weak_text_color()),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&entry.location);
+                                        });
+                                    },
+                                );
+                            }
+                        });
+                });
+            });
+    }
+
+    /// Confirmation for the destructive cleanup action. Nothing is deleted
+    /// until the user presses the accent button in this modal.
+    fn leftover_confirm_window(&mut self, ctx: &egui::Context) {
+        if !self.leftover_confirm {
+            return;
+        }
+        let selected: Vec<&AppTrace> = self
+            .leftovers
+            .iter()
+            .filter(|trace| self.leftovers_selected.contains(&trace.key()))
+            .collect();
+        let registry = selected
+            .iter()
+            .filter(|trace| trace.kind == TraceKind::Registry)
+            .count();
+        let appdata = selected.len() - registry;
+        let mut close = false;
+        let mut confirm = false;
+        let modal = egui::Modal::new(egui::Id::unique("leftover_confirm")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            ui.label(
+                egui::RichText::new("Clean leftover registry keys and AppData?")
+                    .size(18.0)
+                    .strong()
+                    .color(theme::heading_color(self.theme)),
+            );
+            ui.add_space(6.0);
+            ui.label(format!(
+                "This permanently deletes {} registry key(s) and {} AppData folder(s).",
+                registry, appdata
+            ));
+            ui.label(
+                "Close the affected applications first. Keys under HKLM require running PUSA \
+                 as administrator; items that cannot be removed are reported in the log.",
+            );
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(
+                    "Only entries marked Leftover can be deleted. Installed and protected \
+                     entries are ignored.",
+                )
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                    close = true;
+                }
+                if primary_button(
+                    ui,
+                    !selected.is_empty() && !self.leftover_busy,
+                    "Delete leftovers",
+                )
+                .clicked()
+                {
+                    confirm = true;
+                }
+            });
+        });
+        if modal.backdrop_response.clicked() {
+            close = true;
+        }
+        if confirm {
+            self.leftover_confirm = false;
+            self.clean_selected_leftovers();
+        } else if close {
+            self.leftover_confirm = false;
+        }
+    }
+
     fn drop_zone(&mut self, ui: &mut egui::Ui) {
         let hovered = ui.input(|i| {
             i.raw.hovered_files.iter().any(|f| {
@@ -1768,11 +2394,13 @@ impl PusaApp {
             self.log_error("Backup", "Select at least one application to back up.");
             return;
         }
-        let raw = self.b3_out.trim();
+        let raw = self.b3_out.trim().to_string();
         if raw.is_empty() {
             self.log_error("Backup", "Choose an output file for the backup.");
             return;
         }
+        self.remember_output_dir(&raw);
+        let raw = raw.as_str();
         let requested = backup::ensure_extension(Path::new(raw));
         let out = backup::unique_backup_path(&requested);
         if out != requested {
@@ -1811,17 +2439,21 @@ impl PusaApp {
     }
 
     fn choose_backup_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Choose a PUSA backup file")
             .add_filter("PUSA backup", &[backup::BACKUP_EXT])
-            .add_filter("All files", &["*"])
-            .pick_file()
-        {
+            .add_filter("All files", &["*"]);
+        if let Some(dir) = self.picker_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.remember_dir(&path);
             self.load_backup(path);
         }
     }
 
     fn load_backup(&mut self, path: PathBuf) {
+        self.remember_dir(&path);
         self.imp_path = path.to_string_lossy().to_string();
         self.imp_status.clear();
         match backup::read_manifest(&path) {
@@ -1985,6 +2617,82 @@ impl PusaApp {
                             self.imp_status.clear();
                             self.write_log(&format!("ERROR: {}", e));
                             error_dialog("Restore failed", &e);
+                        }
+                    }
+                }
+                Msg::Leftovers { result } => {
+                    self.leftovers_loading = false;
+                    match result {
+                        Ok(report) => {
+                            self.leftovers = report.traces;
+                            self.leftovers_loaded = true;
+                            self.leftovers_selected.clear();
+                            self.leftover_status = format!(
+                                "{} leftover(s): {} registry key(s), {} AppData folder(s).",
+                                report.leftovers, report.leftover_registry, report.leftover_appdata
+                            );
+                        }
+                        Err(e) => {
+                            self.leftover_status.clear();
+                            self.write_log(&format!("ERROR scanning registry and AppData: {}", e));
+                            error_dialog("Registry & AppData scan failed", &e);
+                        }
+                    }
+                }
+                Msg::CleanDone { result } => {
+                    self.leftover_busy = false;
+                    let message = format!(
+                        "Removed {} item(s): {} registry key(s), {} AppData folder(s){}.",
+                        result.removed(),
+                        result.removed_registry,
+                        result.removed_appdata,
+                        if result.failed > 0 {
+                            format!("; {} could not be removed", result.failed)
+                        } else {
+                            String::new()
+                        }
+                    );
+                    self.leftover_status = message.clone();
+                    self.write_log(&format!("DONE: {}", message));
+                    if result.failed > 0 {
+                        let detail = result
+                            .failures
+                            .iter()
+                            .take(8)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        error_dialog(
+                            "Some leftovers could not be removed",
+                            &format!(
+                                "{}\n\n{}\n\nClose the applications using these files or run \
+                                 PUSA as administrator for keys under HKLM.",
+                                message, detail
+                            ),
+                        );
+                    }
+                    self.start_app_scan(true);
+                    self.start_leftover_scan();
+                }
+                Msg::Autoruns { result } => {
+                    self.autoruns_loading = false;
+                    match result {
+                        Ok(entries) => {
+                            self.autoruns_status =
+                                format!("{} autostart entr{} found.", entries.len(), {
+                                    if entries.len() == 1 {
+                                        "y"
+                                    } else {
+                                        "ies"
+                                    }
+                                });
+                            self.autoruns = entries;
+                            self.autoruns_loaded = true;
+                        }
+                        Err(e) => {
+                            self.autoruns_status.clear();
+                            self.write_log(&format!("ERROR scanning autoruns: {}", e));
+                            error_dialog("Autoruns scan failed", &e);
                         }
                     }
                 }
@@ -2196,11 +2904,13 @@ impl eframe::App for PusaApp {
                     ui.set_min_width(strip_w);
                     // On a narrow window the long tab captions would run under
                     // Settings, so shorten them instead of wrapping the row.
-                    let compact = strip_w < 630.0;
-                    let tabs: [(&str, &str); 3] = [
+                    let compact = strip_w < 980.0;
+                    let tabs: [(&str, &str); 5] = [
                         (" 1. Open a PickMeApp setup ", " 1. Open "),
                         (" 2. Capture & back up apps ", " 2. Back up "),
                         (" 3. Restore from a backup ", " 3. Restore "),
+                        (" 4. Registry & AppData ", " 4. Leftovers "),
+                        (" 5. Autoruns ", " 5. Autoruns "),
                     ];
                     ui.horizontal(|ui| {
                         ui.add_space(EDGE_INSET);
@@ -2254,12 +2964,15 @@ impl eframe::App for PusaApp {
                     |ui| match self.tab {
                         0 => self.tab1(ui),
                         1 => self.tab2(ui),
-                        _ => self.restore_tab(ui),
+                        2 => self.restore_tab(ui),
+                        3 => self.leftovers_tab(ui),
+                        _ => self.autoruns_tab(ui),
                     },
                 );
             });
         });
         self.settings_window(ui.ctx());
+        self.leftover_confirm_window(ui.ctx());
     }
 }
 
@@ -2535,13 +3248,19 @@ fn desktop_dir() -> String {
         .unwrap_or_else(|_| r"C:\Users\Public\Desktop".to_string())
 }
 
-/// Default backup name. The time is included so backups made on the same day
-/// do not start from the same path; the save path is made unique again when
-/// the backup is created.
-fn default_backup_path() -> String {
+/// Default backup name inside `dir`. The time is included so backups made on
+/// the same day do not start from the same path; the save path is made unique
+/// again when the backup is created.
+fn default_backup_path_in(dir: &str) -> String {
+    let dir = dir.trim().trim_end_matches(['\\', '/']);
+    let dir = if dir.is_empty() {
+        desktop_dir()
+    } else {
+        dir.to_string()
+    };
     format!(
         "{}\\PUSA-backup-{}.{}",
-        desktop_dir(),
+        dir,
         chrono::Local::now().format("%Y-%m-%d-%H%M"),
         backup::BACKUP_EXT
     )

@@ -103,8 +103,6 @@ pub struct PusaApp {
     settings_open: bool,
     settings_button_rect: Option<egui::Rect>,
     settings_rect: Option<egui::Rect>,
-    theme_menu_open: bool,
-    theme_menu_anchor: Option<egui::Rect>,
     /// True until the background scan of installed applications reports back.
     apps_loading: bool,
     /// Incremented for every scan, so a slow, superseded scan can never
@@ -206,8 +204,6 @@ impl PusaApp {
             settings_open: false,
             settings_button_rect: None,
             settings_rect: None,
-            theme_menu_open: false,
-            theme_menu_anchor: None,
             apps_loading: false,
             scan_id: 0,
             log_text: String::new(),
@@ -266,28 +262,8 @@ impl PusaApp {
         });
     }
 
-    /// Theme picker, kept compact so it never crowds the tab row. The popup is
-    /// drawn by [`Self::theme_menu`] so it can fade in and out instead of
-    /// disappearing abruptly like the stock combo box.
-    fn theme_selector(&mut self, ui: &mut egui::Ui) {
-        ui.label("Theme:");
-        let label = format!("{}  ▾", self.theme.label());
-        let response = animated_button(
-            ui,
-            true,
-            Some(self.theme_menu_open),
-            egui::Button::selectable(self.theme_menu_open, label).min_size(egui::vec2(112.0, 0.0)),
-        );
-        self.theme_menu_anchor = Some(response.rect);
-        if response.clicked() {
-            self.theme_menu_open = !self.theme_menu_open;
-            if self.theme_menu_open {
-                self.settings_open = false;
-            }
-        }
-    }
-
-    /// Compact settings entry point in the top bar.
+    /// Settings entry point, shown at the end of the tab row. The theme lives
+    /// inside Settings now, so there is no separate picker in the top bar.
     fn settings_button(&mut self, ui: &mut egui::Ui) {
         let response = animated_button(
             ui,
@@ -298,83 +274,7 @@ impl PusaApp {
         self.settings_button_rect = Some(response.rect);
         if response.clicked() {
             self.settings_open = !self.settings_open;
-            if self.settings_open {
-                self.theme_menu_open = false;
-            }
         }
-    }
-
-    /// Animated theme dropdown. The area keeps drawing while the open value
-    /// falls back to zero, so closing the popup fades and slides instead of
-    /// blinking out; clicking anywhere else also closes it.
-    fn theme_menu(&mut self, ctx: &egui::Context) {
-        let open = ctx.animate_bool_with_time(
-            egui::Id::unique("theme_menu_fade"),
-            self.theme_menu_open,
-            0.14,
-        );
-        if open <= 0.001 {
-            return;
-        }
-        let Some(anchor) = self.theme_menu_anchor else {
-            return;
-        };
-
-        let mut picked = None;
-        let area = egui::Area::new(egui::Id::unique("theme_menu_area"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 4.0))
-            .show(ctx, |ui| {
-                let window_fill = ui.visuals().window_fill;
-                let border = ui.visuals().window_stroke;
-                egui::Frame::window(ui.style())
-                    .fill(window_fill.gamma_multiply(open))
-                    .stroke(egui::Stroke::new(
-                        border.width,
-                        border.color.gamma_multiply(open),
-                    ))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_opacity(open);
-                        ui.with_visual_transform(
-                            egui::emath::TSTransform::from_translation(egui::vec2(
-                                0.0,
-                                (1.0 - open) * -6.0,
-                            )),
-                            |ui| {
-                                ui.set_width(132.0);
-                                for option in ThemeKind::ALL {
-                                    let selected = self.theme == option;
-                                    let response = animated_button(
-                                        ui,
-                                        true,
-                                        Some(selected),
-                                        egui::Button::selectable(selected, option.label())
-                                            .min_size(egui::vec2(124.0, 0.0)),
-                                    );
-                                    if response.clicked() {
-                                        picked = Some(option);
-                                    }
-                                }
-                            },
-                        );
-                    });
-            });
-
-        if let Some(option) = picked {
-            self.theme = option;
-            theme::apply(ctx, option);
-            self.save_settings();
-            self.theme_menu_open = false;
-        } else if self.theme_menu_open && ctx.input(|i| i.pointer.any_click()) {
-            let inside = ctx
-                .input(|i| i.pointer.interact_pos())
-                .is_some_and(|pos| area.response.rect.contains(pos) || anchor.contains(pos));
-            if !inside {
-                self.theme_menu_open = false;
-            }
-        }
-        ctx.request_repaint();
     }
 
     /// Settings panel: appearance and performance. Every change is written to
@@ -535,16 +435,40 @@ impl PusaApp {
                 .strong()
                 .color(theme::heading_color(self.theme)),
         );
-        ui.add_space(4.0);
+        ui.add_space(2.0);
+
+        // Utility buttons come first: Clear log on top, Refresh under it.
+        // Clearing only empties the panel; the log file keeps its history.
+        if animated_button(ui, true, None, egui::Button::new("Clear log"))
+            .on_hover_text("Empty the log panel. The log file on disk keeps its history.")
+            .clicked()
+        {
+            self.log_text.clear();
+            self.log_wipe = true;
+        }
+
+        // Refresh rescans the installed applications, drops the current
+        // selection and clears the log so the new scan starts from a clean slate.
+        let busy = self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy;
+        ui.add_space(6.0);
+        if animated_button(ui, !busy, None, egui::Button::new("Refresh"))
+            .on_hover_text(
+                "Rescan the installed applications, clear the log and drop the current selection.",
+            )
+            .clicked()
+        {
+            let now = ui.input(|i| i.time);
+            self.refresh_apps(now);
+        }
+
+        // The tab's main action sits at the bottom, below Clear log and
+        // Refresh, and is filled with the accent colour so it is easy to tell
+        // apart from the utility buttons.
+        ui.add_space(10.0);
         match self.tab {
             0 => {
-                if animated_button(
-                    ui,
-                    !self.t1_busy,
-                    None,
-                    egui::Button::new("Unpack & repack as standalone setup"),
-                )
-                .clicked()
+                if primary_button(ui, !self.t1_busy, "Unpack & repack as standalone setup")
+                    .clicked()
                 {
                     self.run_repack();
                 }
@@ -561,46 +485,24 @@ impl PusaApp {
                 } else {
                     format!("Create backup ({} selected)", count)
                 };
-                if animated_button(ui, !self.b3_busy, None, egui::Button::new(label)).clicked() {
+                if primary_button(ui, !self.b3_busy, label).clicked() {
                     self.run_backup();
                 }
                 self.action_status(ui, self.b3_status.clone());
             }
             1 => {
-                if animated_button(
-                    ui,
-                    !self.t2_busy,
-                    None,
-                    egui::Button::new("Capture & build setup"),
-                )
-                .clicked()
-                {
+                if primary_button(ui, !self.t2_busy, "Capture & build setup").clicked() {
                     self.run_capture();
                 }
             }
             _ => {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
                 let label = format!("Install selected apps ({})", self.imp_selected.len());
-                if animated_button(ui, enabled, None, egui::Button::new(label)).clicked() {
+                if primary_button(ui, enabled, label).clicked() {
                     self.run_import();
                 }
                 self.action_status(ui, self.imp_status.clone());
             }
-        }
-
-        // Refresh sits under the primary action on every tab. It rescans the
-        // installed applications, drops the current selection and clears the
-        // log so the new scan starts from a clean slate.
-        let busy = self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy;
-        ui.add_space(8.0);
-        if animated_button(ui, !busy, None, egui::Button::new("Refresh"))
-            .on_hover_text(
-                "Rescan the installed applications, clear the log and drop the current selection.",
-            )
-            .clicked()
-        {
-            let now = ui.input(|i| i.time);
-            self.refresh_apps(now);
         }
     }
 
@@ -1447,10 +1349,16 @@ impl PusaApp {
     }
 
     fn backup_view(&mut self, ui: &mut egui::Ui) {
+        // Height the tab can show without scrolling. The applications list
+        // grows into every free point of it instead of stopping at a fixed
+        // height; in a short window the outer scroll area takes over so the
+        // options on the right stay reachable.
+        let viewport_h = ui.available_height();
         egui::ScrollArea::vertical()
             .id_salt("backup_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let content_top = ui.cursor().min.y;
                 self.headline(ui, "Back up installed applications");
                 ui.label(
                     "Package installed applications into one .psbu file, then restore them on \
@@ -1490,14 +1398,20 @@ impl PusaApp {
                     .collect();
 
                 let full_w = ui.available_width();
+                let used_h = ui.cursor().min.y - content_top;
+                let list_area_h = (viewport_h - used_h - 6.0).max(200.0);
                 let options_w = 300.0_f32.min((full_w * 0.42).max(220.0));
-                let list_w = (full_w - options_w - 18.0).max(160.0);
+                // Leave room for the two gaps and the separator between the
+                // list and the options column.
+                let list_w = (full_w - options_w - 44.0).max(160.0);
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
-                        egui::vec2(list_w, 0.0),
+                        egui::vec2(list_w, list_area_h),
                         egui::Layout::top_down(egui::Align::Min),
                         |ui| {
                             ui.set_min_width(list_w);
+                            ui.set_min_height(list_area_h);
+                            ui.set_max_height(list_area_h);
                             self.section_frame().show(ui, |ui| {
                                 ui.label(egui::RichText::new("Applications").strong());
                                 if !self.b3_all {
@@ -1540,10 +1454,11 @@ impl PusaApp {
                                     );
                                 }
                                 ui.separator();
+                                let list_h = ui.available_height().max(40.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("backup_app_list")
-                                    .max_height(240.0)
-                                    .auto_shrink([false, true])
+                                    .max_height(list_h)
+                                    .auto_shrink([false, false])
                                     .show_rows(ui, 22.0, rows.len(), |ui, range| {
                                         if rows.is_empty() {
                                             ui.label("No applications match the search.");
@@ -1606,9 +1521,20 @@ impl PusaApp {
                             });
                         },
                     );
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
+                    // A plain horizontal separator would stretch to the whole
+                    // remaining viewport height inside the scroll area, which
+                    // makes the tab scroll for no reason. Draw a fixed-height
+                    // rule beside the list instead.
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(1.0, list_area_h), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        sep_rect,
+                        0.0,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    );
+                    ui.add_space(10.0);
+                    let options_w = ui.available_width().min(options_w);
                     ui.allocate_ui_with_layout(
                         egui::vec2(options_w, 0.0),
                         egui::Layout::top_down(egui::Align::Min),
@@ -1624,13 +1550,13 @@ impl PusaApp {
                                 ui.separator();
                                 ui.label(
                                     egui::RichText::new(
-                                        "AppData carries application settings and user data; \
-                                         registry data carries the keys the applications use.",
+                                        "AppData stores settings and user data; registry stores \
+                                         the keys apps use.",
                                     )
                                     .color(ui.visuals().weak_text_color()),
                                 );
                             });
-                            ui.add_space(6.0);
+                            ui.add_space(2.0);
                             self.section_frame().show(ui, |ui| {
                                 ui.label(egui::RichText::new("Output").strong());
                                 ui.horizontal(|ui| {
@@ -1667,15 +1593,6 @@ impl PusaApp {
                         },
                     );
                 });
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Restore the file from the \"Restore from a backup\" tab, or by \
-                         double-clicking it.",
-                    )
-                    .color(ui.visuals().weak_text_color()),
-                );
-                ui.add_space(2.0);
             });
     }
 
@@ -2129,7 +2046,7 @@ impl eframe::App for PusaApp {
 
         egui::Panel::bottom("log_panel")
             .resizable(true)
-            .default_size(170.0)
+            .default_size(190.0)
             .min_size(110.0)
             .show(ui, |ui| {
                 // Keep the log text clear of the panel edges.
@@ -2175,26 +2092,11 @@ impl eframe::App for PusaApp {
                                             |ui| {
                                                 ui.set_min_width(log_w);
                                                 self.section_frame().show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        ui.label(
-                                                            egui::RichText::new("Log")
-                                                                .strong()
-                                                                .color(theme::heading_color(
-                                                                    self.theme,
-                                                                )),
-                                                        );
-                                                        if animated_button(
-                                                            ui,
-                                                            true,
-                                                            None,
-                                                            egui::Button::new("Clear log"),
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            self.log_text.clear();
-                                                            self.log_wipe = true;
-                                                        }
-                                                    });
+                                                    ui.label(
+                                                        egui::RichText::new("Log").strong().color(
+                                                            theme::heading_color(self.theme),
+                                                        ),
+                                                    );
                                                     // Every active worker reports into this list;
                                                     // drawing one bar per job makes concurrent capture
                                                     // and backup work visible at the same time.
@@ -2276,10 +2178,8 @@ impl eframe::App for PusaApp {
             } else {
                 1.0
             };
-            // Keep the theme picker and Settings button on the same row only
-            // when there is room for them; on a narrow window they move to
-            // their own row instead of overlapping the last tab.
-            const TOOLBAR_RIGHT_WIDTH: f32 = 262.0;
+            // Settings sits at the right end of the same row as the tabs. The
+            // theme picker lives inside Settings, so nothing else shares it.
             const EDGE_INSET: f32 = 4.0;
             egui::Frame::new()
                 .fill(strip_fill)
@@ -2292,69 +2192,42 @@ impl eframe::App for PusaApp {
                     bottom: 6,
                 })
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    let inline_theme = ui.available_width() >= 900.0;
+                    let strip_w = ui.available_width();
+                    ui.set_min_width(strip_w);
+                    // On a narrow window the long tab captions would run under
+                    // Settings, so shorten them instead of wrapping the row.
+                    let compact = strip_w < 630.0;
+                    let tabs: [(&str, &str); 3] = [
+                        (" 1. Open a PickMeApp setup ", " 1. Open "),
+                        (" 2. Capture & back up apps ", " 2. Back up "),
+                        (" 3. Restore from a backup ", " 3. Restore "),
+                    ];
                     ui.horizontal(|ui| {
                         ui.add_space(EDGE_INSET);
-                        if animated_button(
-                            ui,
-                            true,
-                            Some(self.tab == 0),
-                            egui::Button::selectable(
-                                self.tab == 0,
-                                egui::RichText::new("  1. Open a PickMeApp setup  ").strong(),
-                            ),
-                        )
-                        .clicked()
-                        {
-                            self.switch_tab(0, now);
-                        }
-                        if animated_button(
-                            ui,
-                            true,
-                            Some(self.tab == 1),
-                            egui::Button::selectable(
-                                self.tab == 1,
-                                egui::RichText::new("  2. Capture & back up apps  ").strong(),
-                            ),
-                        )
-                        .clicked()
-                        {
-                            self.switch_tab(1, now);
-                        }
-                        if animated_button(
-                            ui,
-                            true,
-                            Some(self.tab == 2),
-                            egui::Button::selectable(
-                                self.tab == 2,
-                                egui::RichText::new("  3. Restore from a backup  ").strong(),
-                            ),
-                        )
-                        .clicked()
-                        {
-                            self.switch_tab(2, now);
+                        for (index, (full, short)) in tabs.iter().enumerate() {
+                            let label = if compact { *short } else { *full };
+                            if animated_button(
+                                ui,
+                                true,
+                                Some(self.tab == index),
+                                egui::Button::selectable(
+                                    self.tab == index,
+                                    egui::RichText::new(label).strong(),
+                                ),
+                            )
+                            .clicked()
+                            {
+                                self.switch_tab(index, now);
+                            }
                         }
 
-                        if inline_theme {
-                            let gap =
-                                (ui.available_width() - TOOLBAR_RIGHT_WIDTH - EDGE_INSET).max(0.0);
-                            ui.add_space(gap);
-                            self.theme_selector(ui);
-                            ui.add_space(6.0);
-                            self.settings_button(ui);
-                        }
-                    });
-                    if !inline_theme {
-                        ui.horizontal(|ui| {
-                            let gap =
-                                (ui.available_width() - TOOLBAR_RIGHT_WIDTH - EDGE_INSET).max(0.0);
-                            ui.add_space(gap);
-                            self.theme_selector(ui);
-                            ui.add_space(6.0);
+                        // Settings keeps its place at the right edge of the tab
+                        // row on every window width.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(EDGE_INSET);
                             self.settings_button(ui);
                         });
-                    }
+                    });
                 });
             ui.add_space(6.0);
             ui.separator();
@@ -2386,7 +2259,6 @@ impl eframe::App for PusaApp {
                 );
             });
         });
-        self.theme_menu(ui.ctx());
         self.settings_window(ui.ctx());
     }
 }
@@ -2471,6 +2343,15 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// Visual weight of an animated button.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonEmphasis {
+    /// Ordinary widget colours.
+    Normal,
+    /// Accent-filled call-to-action, used for the main action on each tab.
+    Primary,
+}
+
 /// A button whose fill and outline fade between the idle, hovered and pressed
 /// colours. egui switches widget colours instantly; on a slow machine that
 /// flicker is easy to notice. The layout is never touched, so hovering does
@@ -2479,6 +2360,32 @@ fn animated_button(
     ui: &mut egui::Ui,
     enabled: bool,
     selected: Option<bool>,
+    button: egui::Button<'_>,
+) -> egui::Response {
+    animated_button_with(ui, enabled, selected, ButtonEmphasis::Normal, button)
+}
+
+/// Accent-filled button for the main action of the current tab. Its colour
+/// differs from the ordinary buttons (Clear log, Refresh) so the user can tell
+/// the primary action apart at a glance.
+fn primary_button(ui: &mut egui::Ui, enabled: bool, label: impl Into<String>) -> egui::Response {
+    let visuals = ui.visuals();
+    // The bright accents of the dark themes need dark text; the darker accent
+    // of the Light theme needs white text.
+    let text_color = if visuals.dark_mode {
+        visuals.extreme_bg_color
+    } else {
+        egui::Color32::WHITE
+    };
+    let button = egui::Button::new(egui::RichText::new(label.into()).strong().color(text_color));
+    animated_button_with(ui, enabled, None, ButtonEmphasis::Primary, button)
+}
+
+fn animated_button_with(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    selected: Option<bool>,
+    emphasis: ButtonEmphasis,
     button: egui::Button<'_>,
 ) -> egui::Response {
     let ctx = ui.ctx().clone();
@@ -2505,40 +2412,66 @@ fn animated_button(
     };
 
     let visuals = ui.visuals();
-    let selected = selected.unwrap_or(false);
-    let idle = if selected {
-        visuals.selection.bg_fill
-    } else {
-        visuals.widgets.inactive.weak_bg_fill
-    };
-    let hover = if selected {
-        visuals
-            .selection
-            .bg_fill
-            .lerp_to_gamma(visuals.widgets.hovered.weak_bg_fill, 0.45)
-    } else {
-        visuals.widgets.hovered.weak_bg_fill
-    };
-    let active = if selected {
-        visuals
-            .selection
-            .bg_fill
-            .lerp_to_gamma(visuals.widgets.active.weak_bg_fill, 0.6)
-    } else {
-        visuals.widgets.active.weak_bg_fill
-    };
-    let fill = idle
-        .lerp_to_gamma(hover, hover_t)
-        .lerp_to_gamma(active, press_t);
-    let stroke = if selected {
-        visuals.selection.stroke
-    } else {
-        let idle = visuals.widgets.inactive.bg_stroke;
-        let hovered = visuals.widgets.hovered.bg_stroke;
-        egui::Stroke::new(
-            idle.width + (hovered.width - idle.width) * hover_t,
-            idle.color.lerp_to_gamma(hovered.color, hover_t),
-        )
+    let (fill, stroke) = match emphasis {
+        ButtonEmphasis::Normal => {
+            let selected = selected.unwrap_or(false);
+            let idle = if selected {
+                visuals.selection.bg_fill
+            } else {
+                visuals.widgets.inactive.weak_bg_fill
+            };
+            let hover = if selected {
+                visuals
+                    .selection
+                    .bg_fill
+                    .lerp_to_gamma(visuals.widgets.hovered.weak_bg_fill, 0.45)
+            } else {
+                visuals.widgets.hovered.weak_bg_fill
+            };
+            let active = if selected {
+                visuals
+                    .selection
+                    .bg_fill
+                    .lerp_to_gamma(visuals.widgets.active.weak_bg_fill, 0.6)
+            } else {
+                visuals.widgets.active.weak_bg_fill
+            };
+            let fill = idle
+                .lerp_to_gamma(hover, hover_t)
+                .lerp_to_gamma(active, press_t);
+            let stroke = if selected {
+                visuals.selection.stroke
+            } else {
+                let idle = visuals.widgets.inactive.bg_stroke;
+                let hovered = visuals.widgets.hovered.bg_stroke;
+                egui::Stroke::new(
+                    idle.width + (hovered.width - idle.width) * hover_t,
+                    idle.color.lerp_to_gamma(hovered.color, hover_t),
+                )
+            };
+            (fill, stroke)
+        }
+        ButtonEmphasis::Primary => {
+            // The accent colour is stored as `hyperlink_color` by `theme::apply`.
+            let accent = visuals.hyperlink_color;
+            let idle = if enabled {
+                accent
+            } else {
+                accent.gamma_multiply(0.45)
+            };
+            let hover = accent.lerp_to_gamma(egui::Color32::WHITE, 0.16);
+            let active = accent.lerp_to_gamma(egui::Color32::BLACK, 0.16);
+            let fill = if enabled {
+                idle.lerp_to_gamma(hover, hover_t)
+                    .lerp_to_gamma(active, press_t)
+            } else {
+                idle
+            };
+            let outline = accent.lerp_to_gamma(egui::Color32::BLACK, 0.3);
+            let stroke =
+                egui::Stroke::new(visuals.widgets.inactive.bg_stroke.width.max(1.0), outline);
+            (fill, stroke)
+        }
     };
 
     ui.add_enabled(enabled, button.fill(fill).stroke(stroke))

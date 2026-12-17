@@ -16,6 +16,7 @@ use crate::icon;
 use crate::leftovers::{self, AppTrace, TraceKind, TraceStatus};
 use crate::progress;
 use crate::settings;
+use crate::shell_open;
 use crate::theme::{self, ThemeKind};
 use crate::unpack;
 
@@ -125,12 +126,20 @@ pub struct PusaApp {
     leftover_confirm: bool,
     leftover_busy: bool,
     leftover_status: String,
+    /// Cached filter result; recomputed only when the filter, search text or
+    /// audit data changes instead of on every painted frame.
+    leftover_rows: Vec<usize>,
+    leftover_view_key: Option<(TraceFilter, String, u64)>,
+    leftover_gen: u64,
     // Tab 5 - read-only autoruns
     autoruns: Vec<AutorunEntry>,
     autoruns_loaded: bool,
     autoruns_loading: bool,
     autoruns_search: String,
     autoruns_status: String,
+    autorun_rows: Vec<usize>,
+    autorun_view_key: Option<(String, u64)>,
+    autorun_gen: u64,
     // Shared
     theme: ThemeKind,
     /// Mirrors the "Enable animations" preference in Settings.
@@ -255,11 +264,17 @@ impl PusaApp {
             leftover_confirm: false,
             leftover_busy: false,
             leftover_status: String::new(),
+            leftover_rows: Vec::new(),
+            leftover_view_key: None,
+            leftover_gen: 0,
             autoruns: Vec::new(),
             autoruns_loaded: false,
             autoruns_loading: false,
             autoruns_search: String::new(),
             autoruns_status: String::new(),
+            autorun_rows: Vec::new(),
+            autorun_view_key: None,
+            autorun_gen: 0,
             theme,
             animations: preferences.animations,
             last_dir: start_dir,
@@ -2035,43 +2050,59 @@ impl PusaApp {
                 });
                 ui.add_space(4.0);
 
-                let query = self.leftover_search.trim().to_lowercase();
-                let rows: Vec<usize> = self
-                    .leftovers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, trace)| {
-                        let status = match self.leftover_filter {
-                            TraceFilter::All => true,
-                            TraceFilter::Leftovers => trace.status == TraceStatus::Leftover,
-                            TraceFilter::Installed => trace.status == TraceStatus::Installed,
-                        };
-                        status
-                            && (query.is_empty()
-                                || trace.app.to_lowercase().contains(&query)
-                                || trace.location.to_lowercase().contains(&query)
-                                || trace.group.to_lowercase().contains(&query))
-                    })
-                    .map(|(idx, _)| idx)
-                    .collect();
+                // Keep the filtered index cached: filtering and lower-casing
+                // several hundred entries on every frame made scrolling and
+                // typing in the search box sluggish.
+                let view_key = (
+                    self.leftover_filter,
+                    self.leftover_search.clone(),
+                    self.leftover_gen,
+                );
+                if self.leftover_view_key.as_ref() != Some(&view_key) {
+                    let query = self.leftover_search.trim().to_lowercase();
+                    self.leftover_rows = self
+                        .leftovers
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, trace)| {
+                            let status = match self.leftover_filter {
+                                TraceFilter::All => true,
+                                TraceFilter::Leftovers => trace.status == TraceStatus::Leftover,
+                                TraceFilter::Installed => trace.status == TraceStatus::Installed,
+                            };
+                            status
+                                && (query.is_empty()
+                                    || trace.app.to_lowercase().contains(&query)
+                                    || trace.location.to_lowercase().contains(&query)
+                                    || trace.group.to_lowercase().contains(&query))
+                        })
+                        .map(|(idx, _)| idx)
+                        .collect();
+                    self.leftover_view_key = Some(view_key);
+                }
 
-                let list_h = ui.available_height().max(120.0);
-                self.section_frame().show(ui, |ui| {
+                let mut open_errors: Vec<String> = Vec::new();
+                let rows = &self.leftover_rows;
+                let traces = &self.leftovers;
+                let frame = self.section_frame();
+                let selected = &mut self.leftovers_selected;
+                let dark = self.theme.is_dark();
+                frame.show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [64.0, 18.0],
-                            egui::Label::new(egui::RichText::new("Status").small().strong()),
-                        );
-                        ui.add_sized(
-                            [58.0, 18.0],
-                            egui::Label::new(egui::RichText::new("Kind").small().strong()),
-                        );
-                        ui.add_sized(
-                            [170.0, 18.0],
-                            egui::Label::new(
-                                egui::RichText::new("Application / key").small().strong(),
-                            ),
-                        );
+                        ui.add_space(22.0);
+                        for (width, label) in [
+                            (64.0, "Status"),
+                            (58.0, "Kind"),
+                            (170.0, "Application / key"),
+                        ] {
+                            table_cell(
+                                ui,
+                                width,
+                                18.0,
+                                egui::RichText::new(label).small().strong(),
+                            );
+                        }
                         ui.label(egui::RichText::new("Location").small().strong());
                     });
                     if rows.is_empty() {
@@ -2079,25 +2110,38 @@ impl PusaApp {
                         return;
                     }
                     ui.separator();
+                    // `show_rows` measures the row pitch before running its
+                    // closure, so the vertical spacing must already be zero
+                    // here. Setting it inside the closure made the scroll math
+                    // assume 28 px rows while rows were 22 px high, which made
+                    // wheel scrolling stick and jump.
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let list_h = ui.available_height().max(60.0);
                     egui::ScrollArea::vertical()
                         .id_salt("leftovers_list")
                         .max_height(list_h)
                         .auto_shrink([false, false])
                         .show_rows(ui, 22.0, rows.len(), |ui, range| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
                             for i in range {
-                                let trace = self.leftovers[rows[i]].clone();
-                                self.leftover_row(ui, &trace);
+                                let trace = &traces[rows[i]];
+                                Self::leftover_row(ui, trace, selected, dark, &mut open_errors);
                             }
                         });
                 });
+                for error in open_errors {
+                    self.write_log(&format!("ERROR: {}", error));
+                }
             });
     }
 
-    fn leftover_row(&mut self, ui: &mut egui::Ui, trace: &AppTrace) {
-        let key = trace.key();
-        let mut checked = self.leftovers_selected.contains(&key);
-        let dark = self.theme.is_dark();
+    fn leftover_row(
+        ui: &mut egui::Ui,
+        trace: &AppTrace,
+        selected: &mut HashSet<String>,
+        dark: bool,
+        open_errors: &mut Vec<String>,
+    ) {
+        let mut checked = selected.contains(&trace.key());
         let status_color = match trace.status {
             TraceStatus::Installed if dark => egui::Color32::from_rgb(110, 210, 150),
             TraceStatus::Installed => egui::Color32::from_rgb(0, 140, 80),
@@ -2105,53 +2149,73 @@ impl PusaApp {
             TraceStatus::Leftover => egui::Color32::from_rgb(190, 96, 0),
             TraceStatus::Protected => ui.visuals().weak_text_color(),
         };
+        let row_w = ui.available_width();
         ui.allocate_ui_with_layout(
-            egui::vec2(ui.available_width(), 22.0),
+            egui::vec2(row_w, 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                if trace.cleanable {
-                    if ui
-                        .checkbox(&mut checked, "")
-                        .on_hover_text("Include this item in the cleanup")
-                        .changed()
-                    {
-                        if checked {
-                            self.leftovers_selected.insert(key.clone());
-                        } else {
-                            self.leftovers_selected.remove(&key);
+                ui.set_min_size(egui::vec2(row_w, 22.0));
+                ui.allocate_ui_with_layout(
+                    egui::vec2(22.0, 22.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_size(egui::vec2(22.0, 22.0));
+                        if trace.cleanable
+                            && ui
+                                .checkbox(&mut checked, "")
+                                .on_hover_text("Include this item in the cleanup")
+                                .changed()
+                        {
+                            if checked {
+                                selected.insert(trace.key());
+                            } else {
+                                selected.remove(&trace.key());
+                            }
                         }
-                    }
-                } else {
-                    ui.add_space(18.0);
-                }
-                ui.add_sized(
-                    [64.0, 18.0],
-                    egui::Label::new(
-                        egui::RichText::new(trace.status.label())
-                            .small()
-                            .color(status_color),
-                    )
-                    .truncate(),
+                    },
                 );
-                ui.add_sized(
-                    [58.0, 18.0],
-                    egui::Label::new(egui::RichText::new(trace.kind.label()).small().strong())
-                        .truncate(),
+                table_cell(
+                    ui,
+                    64.0,
+                    18.0,
+                    egui::RichText::new(trace.status.label())
+                        .small()
+                        .color(status_color),
                 );
-                ui.add_sized(
-                    [170.0, 18.0],
-                    egui::Label::new(egui::RichText::new(&trace.app).strong()).truncate(),
-                )
-                .on_hover_text(format!("{}\n{}", trace.app, trace.location));
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("{}  ·  {}", trace.group, trace.location))
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
-                    )
-                    .truncate(),
+                table_cell(
+                    ui,
+                    58.0,
+                    18.0,
+                    egui::RichText::new(trace.kind.label()).small().strong(),
+                );
+                table_cell(ui, 170.0, 18.0, egui::RichText::new(&trace.app).strong())
+                    .on_hover_text(format!("{}\n{}", trace.app, trace.location));
+                let open_w = 98.0;
+                let location_w = (ui.available_width() - open_w - 12.0).max(60.0);
+                table_cell(
+                    ui,
+                    location_w,
+                    18.0,
+                    egui::RichText::new(format!("{}  ·  {}", trace.group, trace.location))
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
                 )
                 .on_hover_text(&trace.location);
+                if ui
+                    .add_sized(
+                        [open_w, 20.0],
+                        egui::Button::new(egui::RichText::new("Open location").small()),
+                    )
+                    .on_hover_text(match trace.kind {
+                        TraceKind::AppData => "Open this folder in File Explorer",
+                        TraceKind::Registry => "Open this key in Registry Editor",
+                    })
+                    .clicked()
+                {
+                    if let Err(error) = open_trace_location(trace) {
+                        open_errors.push(error);
+                    }
+                }
             },
         );
     }
@@ -2169,7 +2233,8 @@ impl PusaApp {
                 ui.label(
                     "Programs and services Windows starts automatically: Run/RunOnce keys, \
                      Startup folders, scheduled tasks and auto-start services. This list is \
-                     read-only; PUSA does not change or disable these entries.",
+                     read-only; PUSA does not change or disable these entries. Entries \
+                     labelled \"Windows system\" are files that ship with Windows.",
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -2183,22 +2248,44 @@ impl PusaApp {
                         ui.spinner();
                         ui.label("Scanning...");
                     } else {
-                        ui.label(format!("{} entries", self.autoruns.len()));
+                        let system_count = self
+                            .autoruns
+                            .iter()
+                            .filter(|entry| entry.windows_system)
+                            .count();
+                        ui.label(format!(
+                            "{} entries  ·  {} Windows system",
+                            self.autoruns.len(),
+                            system_count
+                        ));
                     }
                 });
                 ui.add_space(4.0);
 
-                let rows = autoruns::filtered(&self.autoruns, &self.autoruns_search);
-                let list_h = ui.available_height().max(120.0);
+                let view_key = (self.autoruns_search.clone(), self.autorun_gen);
+                if self.autorun_view_key.as_ref() != Some(&view_key) {
+                    self.autorun_rows = autoruns::filtered(&self.autoruns, &self.autoruns_search);
+                    self.autorun_view_key = Some(view_key);
+                }
+
+                let mut open_errors: Vec<String> = Vec::new();
+                let rows = &self.autorun_rows;
+                let entries = &self.autoruns;
+                let heading = theme::heading_color(self.theme);
                 self.section_frame().show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [150.0, 18.0],
-                            egui::Label::new(egui::RichText::new("Entry").small().strong()),
+                        table_cell(
+                            ui,
+                            150.0,
+                            18.0,
+                            egui::RichText::new("Entry").small().strong(),
                         );
-                        ui.add_sized(
-                            [110.0, 18.0],
-                            egui::Label::new(egui::RichText::new("Type").small().strong()),
+                        table_cell(
+                            ui,
+                            110.0,
+                            18.0,
+                            egui::RichText::new("Type").small().strong(),
                         );
                         ui.label(egui::RichText::new("Command / location").small().strong());
                     });
@@ -2207,66 +2294,117 @@ impl PusaApp {
                         return;
                     }
                     ui.separator();
+                    // Row pitch (40 px row + 2 px spacing = 42 px) must match
+                    // the value `show_rows` reads before running the closure.
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let list_h = ui.available_height().max(60.0);
                     egui::ScrollArea::vertical()
                         .id_salt("autoruns_list")
                         .max_height(list_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 42.0, rows.len(), |ui, range| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
+                        .show_rows(ui, 40.0, rows.len(), |ui, range| {
                             for i in range {
-                                let entry = &self.autoruns[rows[i]];
+                                let entry = &entries[rows[i]];
+                                let row_w = ui.available_width();
                                 ui.allocate_ui_with_layout(
-                                    egui::vec2(ui.available_width(), 40.0),
+                                    egui::vec2(row_w, 40.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.add_sized(
-                                            [150.0, 36.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(&entry.name).strong(),
-                                            )
-                                            .truncate(),
-                                        )
-                                        .on_hover_text(&entry.name);
-                                        ui.add_sized(
-                                            [110.0, 36.0],
-                                            egui::Label::new(
-                                                egui::RichText::new(&entry.kind)
-                                                    .small()
-                                                    .color(ui.visuals().weak_text_color()),
-                                            )
-                                            .truncate(),
+                                        ui.set_min_size(egui::vec2(row_w, 40.0));
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(150.0, 40.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_min_size(egui::vec2(150.0, 40.0));
+                                                ui.add_space(3.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&entry.name).strong(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(&entry.name);
+                                                if entry.windows_system {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new("Windows system")
+                                                                .small()
+                                                                .strong()
+                                                                .color(heading),
+                                                        )
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text("This file ships with Windows");
+                                                }
+                                            },
                                         );
-                                        ui.vertical(|ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&entry.command).small(),
+                                        table_cell(
+                                            ui,
+                                            110.0,
+                                            36.0,
+                                            egui::RichText::new(&entry.kind)
+                                                .small()
+                                                .color(ui.visuals().weak_text_color()),
+                                        );
+                                        let open_w = 98.0;
+                                        let command_w =
+                                            (ui.available_width() - open_w - 12.0).max(80.0);
+                                        ui.allocate_ui_with_layout(
+                                            egui::vec2(command_w, 40.0),
+                                            egui::Layout::top_down(egui::Align::Min),
+                                            |ui| {
+                                                ui.set_min_size(egui::vec2(command_w, 40.0));
+                                                ui.add_space(3.0);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&entry.command).small(),
+                                                    )
+                                                    .truncate(),
                                                 )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&entry.command);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(format!(
-                                                        "{}{}",
-                                                        entry.location,
-                                                        if entry.enabled {
-                                                            ""
-                                                        } else {
-                                                            "  ·  disabled"
-                                                        }
-                                                    ))
-                                                    .small()
-                                                    .color(ui.visuals().weak_text_color()),
+                                                .on_hover_text(&entry.command);
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "{}{}",
+                                                            entry.location,
+                                                            if entry.enabled {
+                                                                ""
+                                                            } else {
+                                                                "  ·  disabled"
+                                                            }
+                                                        ))
+                                                        .small()
+                                                        .color(ui.visuals().weak_text_color()),
+                                                    )
+                                                    .truncate(),
                                                 )
-                                                .truncate(),
+                                                .on_hover_text(&entry.location);
+                                            },
+                                        );
+                                        if ui
+                                            .add_sized(
+                                                [open_w, 22.0],
+                                                egui::Button::new(
+                                                    egui::RichText::new("Open location").small(),
+                                                ),
                                             )
-                                            .on_hover_text(&entry.location);
-                                        });
+                                            .on_hover_text(
+                                                "Open this file or its folder in File Explorer",
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Err(error) = open_autorun_location(entry) {
+                                                open_errors.push(error);
+                                            }
+                                        }
                                     },
                                 );
                             }
                         });
                 });
+                for error in open_errors {
+                    self.write_log(&format!("ERROR: {}", error));
+                }
             });
     }
 
@@ -2625,6 +2763,7 @@ impl PusaApp {
                     match result {
                         Ok(report) => {
                             self.leftovers = report.traces;
+                            self.leftover_gen = self.leftover_gen.wrapping_add(1);
                             self.leftovers_loaded = true;
                             self.leftovers_selected.clear();
                             self.leftover_status = format!(
@@ -2687,6 +2826,7 @@ impl PusaApp {
                                     }
                                 });
                             self.autoruns = entries;
+                            self.autorun_gen = self.autorun_gen.wrapping_add(1);
                             self.autoruns_loaded = true;
                         }
                         Err(e) => {
@@ -3240,6 +3380,59 @@ fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
         index += 1;
     }
     index
+}
+
+/// A fixed-width, left-aligned, single-line table cell. egui's `add_sized`
+/// centres label text, which made headers and rows sit in different columns.
+fn table_cell(ui: &mut egui::Ui, width: f32, height: f32, text: egui::RichText) -> egui::Response {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            // Without `set_min_size` egui shrinks the cell to the label's own
+            // width, which misaligned the columns.
+            ui.set_min_size(egui::vec2(width, height));
+            ui.add(egui::Label::new(text).truncate())
+        },
+    )
+    .inner
+}
+
+/// Open the item's folder in File Explorer or its key in Registry Editor.
+fn open_trace_location(trace: &AppTrace) -> Result<(), String> {
+    match trace.kind {
+        TraceKind::AppData => shell_open::open_explorer(Path::new(&trace.location)),
+        TraceKind::Registry => shell_open::open_registry_key(&trace.location),
+    }
+}
+
+/// Open the executable/file an autostart entry starts, falling back to the
+/// registry key (Run/Service) or task XML when no file on disk is known.
+fn open_autorun_location(entry: &AutorunEntry) -> Result<(), String> {
+    if let Some(target) = entry.target.as_deref().filter(|t| !t.trim().is_empty()) {
+        let path = Path::new(target);
+        if path.exists() {
+            return shell_open::open_explorer(path);
+        }
+        if let Some(parent) = path.parent().filter(|p| p.is_dir()) {
+            return shell_open::open_explorer(parent);
+        }
+    }
+    if entry.location.starts_with("HKCU\\") || entry.location.starts_with("HKLM\\") {
+        return shell_open::open_registry_key(&entry.location);
+    }
+    if let Ok(root) = std::env::var("SystemRoot") {
+        if !root.trim().is_empty() {
+            let task = Path::new(&root)
+                .join("System32")
+                .join("Tasks")
+                .join(entry.location.trim_start_matches('\\'));
+            if task.exists() {
+                return shell_open::open_explorer(&task);
+            }
+        }
+    }
+    Err(format!("no file location found for {}", entry.name))
 }
 
 fn desktop_dir() -> String {

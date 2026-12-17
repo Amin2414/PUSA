@@ -24,6 +24,7 @@ pub mod maintenance;
 pub mod progress;
 pub mod settings;
 pub mod setup;
+pub mod shell_open;
 pub mod tap;
 pub mod theme;
 pub mod unpack;

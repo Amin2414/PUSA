@@ -10,10 +10,13 @@ It offers five workflows:
 3. **Restore from a backup** — open a `.psbu` file, choose the applications it
    contains and install them on another PC, offline.
 4. **Registry & AppData** — audit registry keys and AppData folders for
-   installed applications, see what was left behind after uninstalled apps, and
-   clean those leftovers after confirming.
+   installed applications, see what was left behind after uninstalled apps,
+   clean those leftovers after confirming, and open any entry's folder in File
+   Explorer or key in Registry Editor.
 5. **Autoruns** — a read-only list of Windows autostart entries: Run/RunOnce
    keys, Startup folders, scheduled tasks and automatic services/drivers.
+   Entries that ship with Windows are labelled **Windows system**, and each row
+   can open its file location in File Explorer.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -164,6 +167,7 @@ pusa-rs/
     capture.rs             skill_capture.py — app/registry/OS-integration capture
     leftovers.rs           registry/AppData audit and leftover cleanup
     autoruns.rs            read-only autostart scan (Run keys, Startup, tasks, services)
+    shell_open.rs          open folders/files in File Explorer and keys in Registry Editor
     backup.rs              one-file .psbu bundles: create, inspect, restore
     setup.rs               build_nsi.py — Rust setup builder (replaces NSIS)
     unpack.rs              skill_unpack.py — unpack + repack flow
@@ -258,7 +262,10 @@ against the applications Windows still lists and still has on disk:
   offered for cleanup.
 
 The list can be filtered to leftovers, installed apps or everything, and
-searched by name or path. **Clean all leftovers** selects every leftover and
+searched by name or path. The **Open location** button on each row opens an
+AppData folder in File Explorer or a registry key in Registry Editor (selected
+through Registry Editor's last-key setting, so no write-warning prompt
+appears). **Clean all leftovers** selects every leftover and
 opens a confirmation dialog that shows how many registry keys and AppData
 folders will be deleted; individual rows can also be checked for a partial
 cleanup. Deletion runs on a worker thread, asks for no elevation on its own
@@ -275,6 +282,11 @@ folders, Task Scheduler XML files under `System32\Tasks` and automatic or
 boot-start services/drivers from `HKLM\SYSTEM\CurrentControlSet\Services`.
 Localized display names are resolved through Windows, disabled tasks are
 marked, and the list can be filtered by entry name, command, type or location.
+Entries whose executable or file is inside the Windows folder (or another
+folder that ships with Windows) carry a **Windows system** label and are
+counted in the header, and **Open location** selects the executable or file in
+File Explorer (falling back to the registry key or task file when no file is
+found).
 
 ### Settings
 

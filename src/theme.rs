@@ -191,6 +191,21 @@ fn visuals(theme: ThemeKind) -> Visuals {
     v.widgets.open.bg_fill = p.widget_hover;
     v.widgets.open.weak_bg_fill = p.widget_hover;
 
+    // egui's default widget visuals grow by one pixel on hover. That makes a
+    // button change size while the pointer moves over it, which looks like a
+    // layout jump and forces the surrounding UI to reflow. PUSA animates the
+    // colours instead (see `animated_button` in `app.rs`), so keep every state
+    // exactly the same size.
+    for visuals in [
+        &mut v.widgets.noninteractive,
+        &mut v.widgets.inactive,
+        &mut v.widgets.hovered,
+        &mut v.widgets.active,
+        &mut v.widgets.open,
+    ] {
+        visuals.expansion = 0.0;
+    }
+
     v
 }
 

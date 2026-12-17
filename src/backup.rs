@@ -12,7 +12,7 @@
 //! applications (and the optional AppData/registry payloads) so the GUI can
 //! show what the backup contains before anything is installed.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -99,8 +99,7 @@ pub fn create_backup(
         }
     }
 
-    let file = File::create(out_file)
-        .map_err(|e| format!("Cannot create backup {}: {}", out_file.display(), e))?;
+    let (file, out_file) = create_backup_file(out_file)?;
     let mut zip = ZipWriter::new(file);
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let packed = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -202,7 +201,7 @@ pub fn create_backup(
     zip.finish()
         .map_err(|e| format!("Cannot finish backup: {}", e))?;
 
-    let size = fs::metadata(out_file).map(|m| m.len()).unwrap_or(0);
+    let size = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
     log(&format!(
         "Backup created: {} ({} application(s), {})",
         out_file.display(),
@@ -414,11 +413,23 @@ pub fn ensure_extension(path: &Path) -> PathBuf {
 
 /// Pick a path that does not overwrite an existing backup.
 ///
-/// A second backup created on the same day should be kept next to the first
-/// one instead of silently replacing it, so `name.psbu` becomes `name-2.psbu`,
-/// then `name-3.psbu`, and so on.
+/// PUSA never replaces an earlier backup. If `name.psbu` already exists the
+/// new file is saved as `name1.psbu`, then `name2.psbu`, `name3.psbu` and so
+/// on, right next to the original.
 pub fn unique_backup_path(path: &Path) -> PathBuf {
-    if !path.exists() {
+    for n in 0..10_000u32 {
+        let candidate = backup_candidate(path, n);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    backup_candidate(path, 10_000)
+}
+
+/// Candidate number `n` for a requested backup path: `0` is the path exactly
+/// as the user typed it, `1` adds `1`, `2` adds `2`, and so on.
+fn backup_candidate(path: &Path, n: u32) -> PathBuf {
+    if n == 0 {
         return path.to_path_buf();
     }
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
@@ -430,17 +441,34 @@ pub fn unique_backup_path(path: &Path) -> PathBuf {
         .extension()
         .map(|ext| ext.to_string_lossy().to_string())
         .unwrap_or_else(|| BACKUP_EXT.to_string());
-    for n in 2..10_000u32 {
-        let candidate = parent.join(format!("{}-{}.{}", stem, n, extension));
-        if !candidate.exists() {
-            return candidate;
+    parent.join(format!("{}{}.{}", stem, n, extension))
+}
+
+/// Create the backup file without ever replacing an existing file, even if
+/// another process creates the chosen name between the uniqueness check and
+/// the write. Returns the open file and the path that was actually created.
+fn create_backup_file(requested: &Path) -> Result<(File, PathBuf), String> {
+    for n in 0..10_000u32 {
+        let candidate = backup_candidate(requested, n);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Cannot create backup {}: {}",
+                    candidate.display(),
+                    e
+                ))
+            }
         }
     }
-    parent.join(format!(
-        "{}-{}.{}",
-        stem,
-        chrono::Local::now().format("%Y%m%d%H%M%S"),
-        extension
+    Err(format!(
+        "Cannot create backup {}: no free file name.",
+        requested.display()
     ))
 }
 
@@ -552,10 +580,24 @@ mod tests {
         let first = dir.join("PUSA-backup.psbu");
         assert_eq!(unique_backup_path(&first), first);
         fs::write(&first, b"first").unwrap();
-        let second = dir.join("PUSA-backup-2.psbu");
+        let second = dir.join("PUSA-backup1.psbu");
         assert_eq!(unique_backup_path(&first), second);
         fs::write(&second, b"second").unwrap();
-        assert_eq!(unique_backup_path(&first), dir.join("PUSA-backup-3.psbu"));
+        assert_eq!(unique_backup_path(&first), dir.join("PUSA-backup2.psbu"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creating_a_backup_never_replaces_an_existing_file() {
+        let dir = std::env::temp_dir().join(format!("pusa_backup_create_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("apps.psbu");
+        fs::write(&first, b"old backup").unwrap();
+        let (file, path) = create_backup_file(&first).expect("create file");
+        drop(file);
+        assert_eq!(path, dir.join("apps1.psbu"));
+        assert_eq!(fs::read(&first).unwrap(), b"old backup");
         let _ = fs::remove_dir_all(&dir);
     }
 }

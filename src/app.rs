@@ -19,7 +19,15 @@ use crate::unpack;
 
 enum Msg {
     Log(String),
-    Apps(Result<Vec<AppInfo>, String>),
+    Apps {
+        scan_id: u64,
+        refresh: bool,
+        result: Result<Vec<AppInfo>, String>,
+    },
+    Icon {
+        key: String,
+        image: Option<egui::ColorImage>,
+    },
     Done {
         error_title: &'static str,
         result: Result<String, String>,
@@ -56,8 +64,12 @@ pub struct PusaApp {
     last_search: String,
     show_all_apps: bool,
     selected: Option<usize>,
-    icons: HashMap<usize, egui::TextureHandle>,
-    icon_attempted: HashSet<usize>,
+    /// Icons keyed by a stable description of the application, so a refresh
+    /// keeps the bitmaps that are already on the GPU.
+    icons: HashMap<String, egui::TextureHandle>,
+    /// Icon keys requested from the background icon worker.
+    icon_pending: HashSet<String>,
+    icon_tx: Sender<(String, AppInfo)>,
     t2_folder: String,
     t2_app: String,
     t2_scope: String,
@@ -89,8 +101,15 @@ pub struct PusaApp {
     /// Mirrors the "Enable animations" preference in Settings.
     animations: bool,
     settings_open: bool,
+    settings_button_rect: Option<egui::Rect>,
+    settings_rect: Option<egui::Rect>,
+    theme_menu_open: bool,
+    theme_menu_anchor: Option<egui::Rect>,
     /// True until the background scan of installed applications reports back.
     apps_loading: bool,
+    /// Incremented for every scan, so a slow, superseded scan can never
+    /// overwrite the list produced by a newer one.
+    scan_id: u64,
     log_text: String,
     /// Text currently painted by the log panel; catches up with `log_text`
     /// one character at a time.
@@ -125,12 +144,17 @@ impl PusaApp {
         let log_sink: Log = Arc::new(move |line: &str| {
             let _ = log_tx.send(Msg::Log(line.to_string()));
         });
-        // Scan the registry on a worker thread so the window paints
-        // immediately even when the machine is slow.
-        let scan_tx = tx.clone();
+        // Icon extraction reads files, runs shell APIs and decodes PNGs. Doing
+        // that on the UI thread made the first visit to the app list and every
+        // refresh stall; the worker returns ready-to-upload bitmaps instead.
+        let (icon_tx, icon_rx) = channel::<(String, AppInfo)>();
+        let icon_msg_tx = tx.clone();
+        let icon_log = log_sink.clone();
         std::thread::spawn(move || {
-            let result = capture::list_installed_apps();
-            let _ = scan_tx.send(Msg::Apps(result));
+            while let Ok((key, app)) = icon_rx.recv() {
+                let image = load_icon_image(&app, &icon_log);
+                let _ = icon_msg_tx.send(Msg::Icon { key, image });
+            }
         });
 
         let mut app = Self {
@@ -151,7 +175,8 @@ impl PusaApp {
             show_all_apps: false,
             selected: None,
             icons: HashMap::new(),
-            icon_attempted: HashSet::new(),
+            icon_pending: HashSet::new(),
+            icon_tx,
             t2_folder: String::new(),
             t2_app: String::new(),
             t2_scope: "user".to_string(),
@@ -179,7 +204,12 @@ impl PusaApp {
             theme,
             animations: preferences.animations,
             settings_open: false,
-            apps_loading: true,
+            settings_button_rect: None,
+            settings_rect: None,
+            theme_menu_open: false,
+            theme_menu_anchor: None,
+            apps_loading: false,
+            scan_id: 0,
             log_text: String::new(),
             log_display: String::new(),
             log_galley: None,
@@ -193,6 +223,9 @@ impl PusaApp {
             tx,
             rx,
         };
+        // Sweep the registry on a worker thread so the window paints
+        // immediately even on a slow machine.
+        app.start_app_scan(false);
         // Point `.psbu` at the running executable and install the backup icon,
         // so double-clicking a backup always opens this build. Successful
         // registration stays silent; only problems are worth reporting.
@@ -233,91 +266,243 @@ impl PusaApp {
         });
     }
 
-    /// Theme picker, kept compact so it never crowds the tab row.
+    /// Theme picker, kept compact so it never crowds the tab row. The popup is
+    /// drawn by [`Self::theme_menu`] so it can fade in and out instead of
+    /// disappearing abruptly like the stock combo box.
     fn theme_selector(&mut self, ui: &mut egui::Ui) {
-        let before = self.theme;
         ui.label("Theme:");
-        egui::ComboBox::from_id_salt("theme_combo")
-            .selected_text(self.theme.label())
-            .width(112.0)
-            .show_ui(ui, |ui| {
-                for option in ThemeKind::ALL {
-                    ui.selectable_value(&mut self.theme, option, option.label());
-                }
-            });
-        if self.theme != before {
-            theme::apply(ui.ctx(), self.theme);
-            self.save_settings();
+        let label = format!("{}  ▾", self.theme.label());
+        let response = animated_button(
+            ui,
+            true,
+            Some(self.theme_menu_open),
+            egui::Button::selectable(self.theme_menu_open, label).min_size(egui::vec2(112.0, 0.0)),
+        );
+        self.theme_menu_anchor = Some(response.rect);
+        if response.clicked() {
+            self.theme_menu_open = !self.theme_menu_open;
+            if self.theme_menu_open {
+                self.settings_open = false;
+            }
         }
     }
 
     /// Compact settings entry point in the top bar.
     fn settings_button(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .selectable_label(self.settings_open, egui::RichText::new("Settings").strong())
-            .clicked()
-        {
+        let response = animated_button(
+            ui,
+            true,
+            Some(self.settings_open),
+            egui::Button::selectable(self.settings_open, egui::RichText::new("Settings").strong()),
+        );
+        self.settings_button_rect = Some(response.rect);
+        if response.clicked() {
             self.settings_open = !self.settings_open;
+            if self.settings_open {
+                self.theme_menu_open = false;
+            }
         }
     }
 
-    /// Settings window: appearance and performance. Every change is written to
-    /// `ui-state.json` immediately, so the next launch starts with the same
-    /// theme and animation choice.
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.settings_open {
+    /// Animated theme dropdown. The area keeps drawing while the open value
+    /// falls back to zero, so closing the popup fades and slides instead of
+    /// blinking out; clicking anywhere else also closes it.
+    fn theme_menu(&mut self, ctx: &egui::Context) {
+        let open = ctx.animate_bool_with_time(
+            egui::Id::unique("theme_menu_fade"),
+            self.theme_menu_open,
+            0.14,
+        );
+        if open <= 0.001 {
             return;
         }
-        let mut open = self.settings_open;
+        let Some(anchor) = self.theme_menu_anchor else {
+            return;
+        };
+
+        let mut picked = None;
+        let area = egui::Area::new(egui::Id::unique("theme_menu_area"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(anchor.left(), anchor.bottom() + 4.0))
+            .show(ctx, |ui| {
+                let window_fill = ui.visuals().window_fill;
+                let border = ui.visuals().window_stroke;
+                egui::Frame::window(ui.style())
+                    .fill(window_fill.gamma_multiply(open))
+                    .stroke(egui::Stroke::new(
+                        border.width,
+                        border.color.gamma_multiply(open),
+                    ))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_opacity(open);
+                        ui.with_visual_transform(
+                            egui::emath::TSTransform::from_translation(egui::vec2(
+                                0.0,
+                                (1.0 - open) * -6.0,
+                            )),
+                            |ui| {
+                                ui.set_width(132.0);
+                                for option in ThemeKind::ALL {
+                                    let selected = self.theme == option;
+                                    let response = animated_button(
+                                        ui,
+                                        true,
+                                        Some(selected),
+                                        egui::Button::selectable(selected, option.label())
+                                            .min_size(egui::vec2(124.0, 0.0)),
+                                    );
+                                    if response.clicked() {
+                                        picked = Some(option);
+                                    }
+                                }
+                            },
+                        );
+                    });
+            });
+
+        if let Some(option) = picked {
+            self.theme = option;
+            theme::apply(ctx, option);
+            self.save_settings();
+            self.theme_menu_open = false;
+        } else if self.theme_menu_open && ctx.input(|i| i.pointer.any_click()) {
+            let inside = ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|pos| area.response.rect.contains(pos) || anchor.contains(pos));
+            if !inside {
+                self.theme_menu_open = false;
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Settings panel: appearance and performance. Every change is written to
+    /// `ui-state.json` immediately, so the next launch starts with the same
+    /// theme and animation choice. Closing (X or a click anywhere outside)
+    /// fades the panel out; the panel also animates while opening.
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        let open = ctx.animate_bool_with_time(
+            egui::Id::unique("settings_panel_fade"),
+            self.settings_open,
+            0.16,
+        );
+        if open <= 0.001 {
+            self.settings_rect = None;
+            return;
+        }
+
+        let mut close = false;
         let mut changed = false;
-        egui::Window::new("Settings")
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
+        let area = egui::Area::new(egui::Id::unique("settings_area"))
+            .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 64.0))
             .show(ctx, |ui| {
-                ui.set_width(330.0);
-                ui.label(egui::RichText::new("Appearance").strong());
-                ui.horizontal(|ui| {
-                    ui.label("Theme:");
-                    let before = self.theme;
-                    egui::ComboBox::from_id_salt("settings_theme")
-                        .selected_text(self.theme.label())
-                        .width(170.0)
-                        .show_ui(ui, |ui| {
-                            for option in ThemeKind::ALL {
-                                ui.selectable_value(&mut self.theme, option, option.label());
-                            }
-                        });
-                    if self.theme != before {
-                        theme::apply(ctx, self.theme);
-                        changed = true;
-                    }
-                });
+                let window_fill = ui.visuals().window_fill;
+                let border = ui.visuals().window_stroke;
+                egui::Frame::window(ui.style())
+                    .fill(window_fill.gamma_multiply(open))
+                    .stroke(egui::Stroke::new(
+                        border.width,
+                        border.color.gamma_multiply(open),
+                    ))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_opacity(open);
+                        ui.with_visual_transform(
+                            egui::emath::TSTransform::from_translation(egui::vec2(
+                                0.0,
+                                (1.0 - open) * -10.0,
+                            )),
+                            |ui| {
+                                ui.set_width(330.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Settings")
+                                            .size(18.0)
+                                            .strong()
+                                            .color(theme::heading_color(self.theme)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if animated_button(
+                                                ui,
+                                                true,
+                                                None,
+                                                egui::Button::new("✕"),
+                                            )
+                                            .clicked()
+                                            {
+                                                close = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.add_space(4.0);
+                                ui.separator();
+                                ui.add_space(6.0);
 
-                ui.add_space(10.0);
-                ui.separator();
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new("Performance").strong());
-                if ui
-                    .checkbox(&mut self.animations, "Enable animations")
-                    .changed()
-                {
-                    changed = true;
-                    if !self.animations {
-                        self.finish_animations();
-                    }
-                }
-                ui.label(
-                    egui::RichText::new(
-                        "Turn animations off on older PCs: screens open instantly and the \
-                         log updates without the typing effect.",
-                    )
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-                );
+                                ui.label(egui::RichText::new("Appearance").strong());
+                                ui.horizontal(|ui| {
+                                    ui.label("Theme:");
+                                    for option in ThemeKind::ALL {
+                                        let selected = self.theme == option;
+                                        let response = animated_button(
+                                            ui,
+                                            true,
+                                            Some(selected),
+                                            egui::Button::selectable(selected, option.label()),
+                                        );
+                                        if response.clicked() && !selected {
+                                            self.theme = option;
+                                            theme::apply(ctx, option);
+                                            changed = true;
+                                        }
+                                    }
+                                });
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Performance").strong());
+                                if ui
+                                    .checkbox(&mut self.animations, "Enable animations")
+                                    .changed()
+                                {
+                                    changed = true;
+                                    if !self.animations {
+                                        self.finish_animations();
+                                    }
+                                }
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Turn animations off on older PCs: screens open instantly \
+                                         and the log updates without the typing effect.",
+                                    )
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                            },
+                        );
+                    });
             });
-        self.settings_open = open;
+        self.settings_rect = Some(area.response.rect);
+
+        if self.settings_open && !close && ctx.input(|i| i.pointer.any_click()) {
+            let inside = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
+                self.settings_rect.is_some_and(|rect| rect.contains(pos))
+                    || self
+                        .settings_button_rect
+                        .is_some_and(|rect| rect.contains(pos))
+            });
+            if !inside {
+                close = true;
+            }
+        }
+        if close {
+            self.settings_open = false;
+        }
         if changed {
             self.save_settings();
             ctx.request_repaint();
@@ -353,12 +538,13 @@ impl PusaApp {
         ui.add_space(4.0);
         match self.tab {
             0 => {
-                if ui
-                    .add_enabled(
-                        !self.t1_busy,
-                        egui::Button::new("Unpack & repack as standalone setup"),
-                    )
-                    .clicked()
+                if animated_button(
+                    ui,
+                    !self.t1_busy,
+                    None,
+                    egui::Button::new("Unpack & repack as standalone setup"),
+                )
+                .clicked()
                 {
                     self.run_repack();
                 }
@@ -375,18 +561,19 @@ impl PusaApp {
                 } else {
                     format!("Create backup ({} selected)", count)
                 };
-                if ui
-                    .add_enabled(!self.b3_busy, egui::Button::new(label))
-                    .clicked()
-                {
+                if animated_button(ui, !self.b3_busy, None, egui::Button::new(label)).clicked() {
                     self.run_backup();
                 }
                 self.action_status(ui, self.b3_status.clone());
             }
             1 => {
-                if ui
-                    .add_enabled(!self.t2_busy, egui::Button::new("Capture & build setup"))
-                    .clicked()
+                if animated_button(
+                    ui,
+                    !self.t2_busy,
+                    None,
+                    egui::Button::new("Capture & build setup"),
+                )
+                .clicked()
                 {
                     self.run_capture();
                 }
@@ -394,7 +581,7 @@ impl PusaApp {
             _ => {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
                 let label = format!("Install selected apps ({})", self.imp_selected.len());
-                if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                if animated_button(ui, enabled, None, egui::Button::new(label)).clicked() {
                     self.run_import();
                 }
                 self.action_status(ui, self.imp_status.clone());
@@ -405,9 +592,8 @@ impl PusaApp {
         // installed applications, drops the current selection and clears the
         // log so the new scan starts from a clean slate.
         let busy = self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy;
-        ui.add_space(10.0);
-        if ui
-            .add_enabled(!busy, egui::Button::new("Refresh"))
+        ui.add_space(8.0);
+        if animated_button(ui, !busy, None, egui::Button::new("Refresh"))
             .on_hover_text(
                 "Rescan the installed applications, clear the log and drop the current selection.",
             )
@@ -418,11 +604,19 @@ impl PusaApp {
         }
     }
 
-    /// Green progress note shown under the primary action.
+    /// Single-line status note under the primary action. Long messages (such
+    /// as full backup paths) are elided with the complete text on hover, so
+    /// the bottom panel and the Refresh button never move.
     fn action_status(&self, ui: &mut egui::Ui, text: String) {
         if !text.is_empty() {
-            ui.add_space(6.0);
-            ui.label(egui::RichText::new(text).color(egui::Color32::from_rgb(0, 140, 80)));
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(text.clone()).color(egui::Color32::from_rgb(0, 140, 80)),
+                )
+                .truncate(),
+            )
+            .on_hover_text(text);
         }
     }
 
@@ -526,10 +720,11 @@ impl PusaApp {
             let n = self.list_anim_old_len.max(1) as f64;
             let step = (0.55 / n).clamp(0.004, 0.045);
             if now - self.list_anim_phase_start >= n * step + 0.02 {
-                self.load_apps();
-                self.list_anim_phase = 2;
-                self.list_anim_phase_start = now;
-                self.list_anim_new_len = self.filtered.len();
+                // Ask the worker for fresh data while the list is collapsed. A
+                // synchronous registry scan here used to freeze the whole
+                // window for a second or more on slower PCs.
+                self.list_anim_phase = 3;
+                self.start_app_scan(true);
             }
         } else if self.list_anim_phase == 2 {
             let n = self.list_anim_new_len.max(1) as f64;
@@ -562,6 +757,9 @@ impl PusaApp {
             let start = row as f64 * step;
             let t = ((now - self.list_anim_phase_start - start) / step).clamp(0.0, 1.0) as f32;
             ease_out_cubic(t)
+        } else if self.list_anim_phase == 3 {
+            // Waiting for the background scan; the old list stays collapsed.
+            0.0
         } else {
             1.0
         }
@@ -598,12 +796,14 @@ impl PusaApp {
     }
 
     /// Drop the current selection, rewind the log and start the app-list
-    /// collapse/grow animation; the actual rescan happens between phases.
-    /// With animations disabled the rescan happens immediately.
+    /// collapse/grow animation; the actual rescan runs on a worker thread.
+    /// With animations disabled the rescan also happens in the background, so
+    /// pressing Refresh never freezes the window.
     fn refresh_apps(&mut self, now: f64) {
         self.selected = None;
         self.t2_app.clear();
         self.t2_folder.clear();
+        self.b3_selected.clear();
         self.log_text.clear();
         self.log_galley = None;
         if !self.animations {
@@ -611,7 +811,7 @@ impl PusaApp {
             self.log_wipe = false;
             self.list_anim_start = None;
             self.list_anim_phase = 0;
-            self.load_apps();
+            self.start_app_scan(true);
             return;
         }
         self.log_wipe = true;
@@ -622,21 +822,27 @@ impl PusaApp {
         self.list_anim_start = Some(now);
     }
 
-    fn load_apps(&mut self) {
-        match capture::list_installed_apps() {
-            Ok(apps) => self.set_apps(apps),
-            Err(e) => {
-                self.apps.clear();
-                self.filtered.clear();
-                self.log_error("Error listing applications", &e);
-            }
-        }
+    /// Start a registry sweep on a worker thread. `scan_id` makes sure that a
+    /// slow, older scan cannot replace the results of a newer one.
+    fn start_app_scan(&mut self, refresh: bool) {
+        self.scan_id = self.scan_id.wrapping_add(1);
+        let scan_id = self.scan_id;
+        self.apps_loading = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = capture::list_installed_apps();
+            let _ = tx.send(Msg::Apps {
+                scan_id,
+                refresh,
+                result,
+            });
+        });
     }
 
     fn set_apps(&mut self, apps: Vec<AppInfo>) {
         self.apps = apps;
-        self.icons.clear();
-        self.icon_attempted.clear();
+        // Icons are keyed by application, not by row index, so they survive a
+        // refresh without being extracted and uploaded again.
         self.selected = None;
         self.b3_selected.clear();
         self.rebuild_filter();
@@ -698,7 +904,13 @@ impl PusaApp {
             return;
         }
         let idx = self.filtered[row];
-        self.ensure_icon(ui.ctx(), idx);
+        let icon_key = app_icon_key(&self.apps[idx]);
+        if !self.icons.contains_key(&icon_key) && !self.icon_pending.contains(&icon_key) {
+            let app = self.apps[idx].clone();
+            self.ensure_icon(&icon_key, &app);
+        }
+        let app = &self.apps[idx];
+        let name = &app.name;
         let selected = self.selected == Some(idx);
         let width = ui.available_width();
         let (_id, rect) = ui.allocate_space(egui::vec2(width, LIST_ROW_HEIGHT * factor));
@@ -708,14 +920,13 @@ impl PusaApp {
                 .max_rect(rect)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
-                if let Some(tex) = self.icons.get(&idx) {
+                if let Some(tex) = self.icons.get(&icon_key) {
                     let icon = (16.0 * factor).clamp(2.0, 16.0);
                     ui.add(egui::Image::new(egui::load::SizedTexture::new(
                         tex.id(),
                         egui::vec2(icon, icon),
                     )));
                 }
-                let name = &self.apps[idx].name;
                 let label_width = ui.available_width();
                 let button_h = (LIST_ROW_HEIGHT - 3.0) * factor;
                 clicked = ui
@@ -732,34 +943,13 @@ impl PusaApp {
         }
     }
 
-    fn ensure_icon(&mut self, ctx: &egui::Context, idx: usize) {
-        if self.icon_attempted.contains(&idx) {
+    /// Ask the icon worker for an application icon. Extraction and decoding
+    /// happen off the UI thread; the texture is uploaded when it arrives.
+    fn ensure_icon(&mut self, key: &str, app: &AppInfo) {
+        if self.icons.contains_key(key) || !self.icon_pending.insert(key.to_string()) {
             return;
         }
-        self.icon_attempted.insert(idx);
-        let app = self.apps[idx].clone();
-        if let Some(path) = icon::extract_app_icon(&app.display_icon, Some(&app), &self.log_sink) {
-            if let Ok(img) = image::open(&path) {
-                // Icons are drawn at 16 px; keeping the original 256 px bitmap
-                // wastes tens of megabytes of GPU memory and makes the first
-                // scroll slow on weak machines.
-                const ICON_PX: u32 = 32;
-                let img = if img.width() > ICON_PX || img.height() > ICON_PX {
-                    img.resize(ICON_PX, ICON_PX, image::imageops::FilterType::Triangle)
-                } else {
-                    img
-                };
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let tex = ctx.load_texture(
-                    format!("app_icon_{}", idx),
-                    color,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.icons.insert(idx, tex);
-            }
-        }
+        let _ = self.icon_tx.send((key.to_string(), app.clone()));
     }
 
     fn run_repack(&mut self) {
@@ -885,7 +1075,14 @@ impl PusaApp {
                 self.section_frame().show(ui, |ui| {
                     ui.label(egui::RichText::new("Setup source").strong());
                     ui.horizontal(|ui| {
-                        if ui.button("Choose a PickMeApp setup file...").clicked() {
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new("Choose a PickMeApp setup file..."),
+                        )
+                        .clicked()
+                        {
                             if let Some(path) = rfd::FileDialog::new()
                                 .set_title("Pick the PickMeApp-packed setup file")
                                 .add_filter("PickMeApp setup", &["exe"])
@@ -925,7 +1122,8 @@ impl PusaApp {
                     ui.horizontal(|ui| {
                         ui.label("Output setup file:");
                         ui.add(egui::TextEdit::singleline(&mut self.t1_out).desired_width(420.0));
-                        if ui.button("Browse...").clicked() {
+                        if animated_button(ui, true, None, egui::Button::new("Browse...")).clicked()
+                        {
                             if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                 self.t1_out = dir.to_string_lossy().to_string();
                             }
@@ -951,21 +1149,29 @@ impl PusaApp {
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(
+                    if animated_button(
+                        ui,
+                        true,
+                        Some(!self.t2_backup),
+                        egui::Button::selectable(
                             !self.t2_backup,
                             egui::RichText::new("  Capture an installed app  ").strong(),
-                        )
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         self.t2_backup = false;
                     }
-                    if ui
-                        .selectable_label(
+                    if animated_button(
+                        ui,
+                        true,
+                        Some(self.t2_backup),
+                        egui::Button::selectable(
                             self.t2_backup,
                             egui::RichText::new("  Back up apps to one file  ").strong(),
-                        )
-                        .clicked()
+                        ),
+                    )
+                    .clicked()
                     {
                         self.t2_backup = true;
                     }
@@ -996,7 +1202,9 @@ impl PusaApp {
                                 .desired_width(300.0)
                                 .hint_text("name or publisher"),
                         );
-                        if ui.button("Refresh app list").clicked() {
+                        if animated_button(ui, true, None, egui::Button::new("Refresh app list"))
+                            .clicked()
+                        {
                             let now = ui.input(|i| i.time);
                             self.refresh_apps(now);
                         }
@@ -1050,12 +1258,10 @@ impl PusaApp {
                         let row_h = LIST_ROW_HEIGHT;
                         let now = ui.input(|i| i.time);
                         let total = self.filtered.len();
-                        if total == 0 {
-                            ui.label(if self.apps_loading {
-                                "Scanning installed applications..."
-                            } else {
-                                "No applications match the filter."
-                            });
+                        if self.apps_loading {
+                            ui.label("Scanning installed applications...");
+                        } else if total == 0 {
+                            ui.label("No applications match the filter.");
                         }
                         // The refresh animation needs every row's own height, so
                         // it draws all rows itself. Idle lists are virtualised:
@@ -1130,7 +1336,14 @@ impl PusaApp {
                                             egui::TextEdit::singleline(&mut self.t2_folder)
                                                 .desired_width(field_w),
                                         );
-                                        if ui.button("Browse...").clicked() {
+                                        if animated_button(
+                                            ui,
+                                            true,
+                                            None,
+                                            egui::Button::new("Browse..."),
+                                        )
+                                        .clicked()
+                                        {
                                             if let Some(dir) = rfd::FileDialog::new().pick_folder()
                                             {
                                                 self.t2_folder = dir.to_string_lossy().to_string();
@@ -1194,7 +1407,14 @@ impl PusaApp {
                                             egui::TextEdit::singleline(&mut self.t2_out)
                                                 .desired_width(field_w),
                                         );
-                                        if ui.button("Browse...").clicked() {
+                                        if animated_button(
+                                            ui,
+                                            true,
+                                            None,
+                                            egui::Button::new("Browse..."),
+                                        )
+                                        .clicked()
+                                        {
                                             if let Some(dir) = rfd::FileDialog::new().pick_folder()
                                             {
                                                 self.t2_out = dir.to_string_lossy().to_string();
@@ -1288,10 +1508,24 @@ impl PusaApp {
                                                 .desired_width(180.0)
                                                 .hint_text("name or publisher"),
                                         );
-                                        if ui.button("Select all").clicked() {
+                                        if animated_button(
+                                            ui,
+                                            true,
+                                            None,
+                                            egui::Button::new("Select all"),
+                                        )
+                                        .clicked()
+                                        {
                                             self.b3_selected = candidates.iter().copied().collect();
                                         }
-                                        if ui.button("Select none").clicked() {
+                                        if animated_button(
+                                            ui,
+                                            true,
+                                            None,
+                                            egui::Button::new("Select none"),
+                                        )
+                                        .clicked()
+                                        {
                                             self.b3_selected.clear();
                                         }
                                         ui.label(format!("{} selected", self.b3_selected.len()));
@@ -1310,48 +1544,63 @@ impl PusaApp {
                                     .id_salt("backup_app_list")
                                     .max_height(240.0)
                                     .auto_shrink([false, true])
-                                    .show(ui, |ui| {
+                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
                                         if rows.is_empty() {
                                             ui.label("No applications match the search.");
+                                            return;
                                         }
-                                        for (idx, label, publisher) in &rows {
-                                            self.ensure_icon(ui.ctx(), *idx);
-                                            ui.horizontal(|ui| {
-                                                if let Some(tex) = self.icons.get(idx) {
-                                                    ui.add(egui::Image::new(
-                                                        egui::load::SizedTexture::new(
-                                                            tex.id(),
-                                                            egui::vec2(16.0, 16.0),
-                                                        ),
-                                                    ));
-                                                }
-                                                if self.b3_all {
-                                                    ui.label(label).on_hover_text(
-                                                        if publisher.is_empty() {
-                                                            label.as_str()
-                                                        } else {
-                                                            publisher.as_str()
-                                                        },
-                                                    );
-                                                } else {
-                                                    let mut checked =
-                                                        self.b3_selected.contains(idx);
-                                                    let response = ui
-                                                        .checkbox(&mut checked, label)
-                                                        .on_hover_text(if publisher.is_empty() {
-                                                            label.as_str()
-                                                        } else {
-                                                            publisher.as_str()
-                                                        });
-                                                    if response.changed() {
-                                                        if checked {
-                                                            self.b3_selected.insert(*idx);
-                                                        } else {
-                                                            self.b3_selected.remove(idx);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for i in range {
+                                            let (idx, label, publisher) = &rows[i];
+                                            let key = app_icon_key(&self.apps[*idx]);
+                                            if !self.icons.contains_key(&key)
+                                                && !self.icon_pending.contains(&key)
+                                            {
+                                                let app = self.apps[*idx].clone();
+                                                self.ensure_icon(&key, &app);
+                                            }
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(ui.available_width(), 22.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    if let Some(tex) = self.icons.get(&key) {
+                                                        ui.add(egui::Image::new(
+                                                            egui::load::SizedTexture::new(
+                                                                tex.id(),
+                                                                egui::vec2(16.0, 16.0),
+                                                            ),
+                                                        ));
+                                                    }
+                                                    if self.b3_all {
+                                                        ui.label(label).on_hover_text(
+                                                            if publisher.is_empty() {
+                                                                label.as_str()
+                                                            } else {
+                                                                publisher.as_str()
+                                                            },
+                                                        );
+                                                    } else {
+                                                        let mut checked =
+                                                            self.b3_selected.contains(idx);
+                                                        let response = ui
+                                                            .checkbox(&mut checked, label)
+                                                            .on_hover_text(
+                                                                if publisher.is_empty() {
+                                                                    label.as_str()
+                                                                } else {
+                                                                    publisher.as_str()
+                                                                },
+                                                            );
+                                                        if response.changed() {
+                                                            if checked {
+                                                                self.b3_selected.insert(*idx);
+                                                            } else {
+                                                                self.b3_selected.remove(idx);
+                                                            }
                                                         }
                                                     }
-                                                }
-                                            });
+                                                },
+                                            );
                                         }
                                     });
                             });
@@ -1390,7 +1639,14 @@ impl PusaApp {
                                             (ui.available_width() - 84.0).max(120.0),
                                         ),
                                     );
-                                    if ui.button("Browse...").clicked() {
+                                    if animated_button(
+                                        ui,
+                                        true,
+                                        None,
+                                        egui::Button::new("Browse..."),
+                                    )
+                                    .clicked()
+                                    {
                                         let file_name = Path::new(self.b3_out.trim())
                                             .file_name()
                                             .map(|n| n.to_string_lossy().to_string())
@@ -1457,7 +1713,14 @@ impl PusaApp {
                                         .desired_width(340.0)
                                         .hint_text("drag & drop a .psbu here"),
                                 );
-                                if ui.button("Choose .psbu file...").clicked() {
+                                if animated_button(
+                                    ui,
+                                    true,
+                                    None,
+                                    egui::Button::new("Choose .psbu file..."),
+                                )
+                                .clicked()
+                                {
                                     self.choose_backup_file();
                                 }
                             });
@@ -1473,10 +1736,14 @@ impl PusaApp {
                                     ui.label(
                                         egui::RichText::new("Applications in this backup").strong(),
                                     );
-                                    if ui.button("Select all").clicked() {
+                                    if animated_button(ui, true, None, egui::Button::new("Select all"))
+                                        .clicked()
+                                    {
                                         self.imp_selected = (0..self.imp_apps.len()).collect();
                                     }
-                                    if ui.button("Select none").clicked() {
+                                    if animated_button(ui, true, None, egui::Button::new("Select none"))
+                                        .clicked()
+                                    {
                                         self.imp_selected.clear();
                                     }
                                     ui.label(format!("{} selected", self.imp_selected.len()));
@@ -1485,8 +1752,10 @@ impl PusaApp {
                                     .id_salt("restore_app_list")
                                     .max_height(210.0)
                                     .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        for (idx, app) in &rows {
+                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        for i in range {
+                                            let (idx, app) = &rows[i];
                                             let mut label = app.name.clone();
                                             if !app.version.is_empty() {
                                                 label.push_str(&format!("  v{}", app.version));
@@ -1500,21 +1769,27 @@ impl PusaApp {
                                             if app.include_registry {
                                                 label.push_str("  [registry]");
                                             }
-                                            let mut checked = self.imp_selected.contains(idx);
-                                            let response = ui.checkbox(&mut checked, label).on_hover_text(
-                                                if app.publisher.is_empty() {
-                                                    app.name.as_str()
-                                                } else {
-                                                    app.publisher.as_str()
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(ui.available_width(), 22.0),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    let mut checked = self.imp_selected.contains(idx);
+                                                    let response = ui
+                                                        .checkbox(&mut checked, label)
+                                                        .on_hover_text(if app.publisher.is_empty() {
+                                                            app.name.as_str()
+                                                        } else {
+                                                            app.publisher.as_str()
+                                                        });
+                                                    if response.changed() {
+                                                        if checked {
+                                                            self.imp_selected.insert(*idx);
+                                                        } else {
+                                                            self.imp_selected.remove(idx);
+                                                        }
+                                                    }
                                                 },
                                             );
-                                            if response.changed() {
-                                                if checked {
-                                                    self.imp_selected.insert(*idx);
-                                                } else {
-                                                    self.imp_selected.remove(idx);
-                                                }
-                                            }
                                         }
                                     });
                             }
@@ -1595,7 +1870,8 @@ impl PusaApp {
                     .unwrap_or_default()
             ));
         }
-        self.b3_out = out.to_string_lossy().to_string();
+        // Keep the name the user typed in the field. Updating it to `name1`
+        // would make the next backup `name11` instead of `name2`.
         let apps: Vec<AppInfo> = targets.iter().map(|&idx| self.apps[idx].clone()).collect();
         let include_appdata = self.b3_appdata;
         let include_registry = self.b3_reg;
@@ -1687,19 +1963,55 @@ impl PusaApp {
         });
     }
 
-    fn drain_messages(&mut self) {
+    fn drain_messages(&mut self, now: f64, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Log(line) => self.write_log(&line),
-                Msg::Apps(result) => {
+                Msg::Apps {
+                    scan_id,
+                    refresh,
+                    result,
+                } => {
+                    if scan_id != self.scan_id {
+                        // A newer scan was started while this one was running.
+                        continue;
+                    }
                     self.apps_loading = false;
                     match result {
-                        Ok(apps) => self.set_apps(apps),
+                        Ok(apps) => {
+                            self.set_apps(apps);
+                            if refresh {
+                                if self.animations && self.list_anim_start.is_some() {
+                                    // Grow the fresh list now that the data has
+                                    // arrived, instead of blocking the search.
+                                    self.list_anim_phase = 2;
+                                    self.list_anim_phase_start = now;
+                                    self.list_anim_new_len = self.filtered.len();
+                                    self.list_anim_start = Some(now);
+                                } else {
+                                    self.list_anim_start = None;
+                                    self.list_anim_phase = 0;
+                                }
+                            }
+                        }
                         Err(e) => {
                             self.apps.clear();
                             self.filtered.clear();
+                            self.list_anim_start = None;
+                            self.list_anim_phase = 0;
                             self.log_error("Error listing applications", &e);
                         }
+                    }
+                }
+                Msg::Icon { key, image } => {
+                    self.icon_pending.remove(&key);
+                    if let Some(image) = image {
+                        let tex = ctx.load_texture(
+                            format!("app_icon_{}", key),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        self.icons.insert(key, tex);
                     }
                 }
                 Msg::Done {
@@ -1767,7 +2079,7 @@ impl PusaApp {
 impl eframe::App for PusaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = ui.input(|i| i.time);
-        self.drain_messages();
+        self.drain_messages(now, ui.ctx());
         if self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy || progress::any() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
@@ -1775,6 +2087,10 @@ impl eframe::App for PusaApp {
         // schedule a frame.
         if self.apps_loading {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+        // Icon decoding runs on a worker; poll until the visible ones arrive.
+        if !self.icon_pending.is_empty() {
+            ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
 
         self.animate_list(now);
@@ -1825,6 +2141,14 @@ impl eframe::App for PusaApp {
                         bottom: 12,
                     })
                     .show(ui, |ui| {
+                        // Pin the panel to the height it already has. The
+                        // bottom panel grows to fit its contents, so without
+                        // this clamp every new log line makes the panel taller
+                        // and slides the Action buttons out from under the
+                        // pointer.
+                        let panel_h = ui.available_height();
+                        ui.set_min_height(panel_h);
+                        ui.set_max_height(panel_h);
                         ui.scope(|ui| {
                             ui.set_opacity(open_eased);
                             ui.with_visual_transform(
@@ -1859,7 +2183,14 @@ impl eframe::App for PusaApp {
                                                                     self.theme,
                                                                 )),
                                                         );
-                                                        if ui.button("Clear log").clicked() {
+                                                        if animated_button(
+                                                            ui,
+                                                            true,
+                                                            None,
+                                                            egui::Button::new("Clear log"),
+                                                        )
+                                                        .clicked()
+                                                        {
                                                             self.log_text.clear();
                                                             self.log_wipe = true;
                                                         }
@@ -1906,7 +2237,21 @@ impl eframe::App for PusaApp {
                                             |ui| {
                                                 ui.set_min_width(action_w);
                                                 self.section_frame().show(ui, |ui| {
-                                                    self.action_pane(ui);
+                                                    // The status note under the action buttons
+                                                    // can grow to several wrapped lines (long
+                                                    // backup paths). Keep the pane the same
+                                                    // height as the log pane so it scrolls
+                                                    // instead of stretching the bottom panel
+                                                    // and moving the buttons under the
+                                                    // pointer.
+                                                    let pane_h = ui.available_height();
+                                                    egui::ScrollArea::vertical()
+                                                        .id_salt("action_scroll")
+                                                        .auto_shrink([false, false])
+                                                        .max_height(pane_h)
+                                                        .show(ui, |ui| {
+                                                            self.action_pane(ui);
+                                                        });
                                                 });
                                             },
                                         );
@@ -1915,6 +2260,10 @@ impl eframe::App for PusaApp {
                             );
                         });
                     });
+                // Keep the panel at the height the user chose. Without this the
+                // panel shrinks and grows with the log contents, which moves
+                // the action buttons under the pointer while the log updates.
+                ui.take_available_space();
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1947,30 +2296,42 @@ impl eframe::App for PusaApp {
                     let inline_theme = ui.available_width() >= 900.0;
                     ui.horizontal(|ui| {
                         ui.add_space(EDGE_INSET);
-                        if ui
-                            .selectable_label(
+                        if animated_button(
+                            ui,
+                            true,
+                            Some(self.tab == 0),
+                            egui::Button::selectable(
                                 self.tab == 0,
                                 egui::RichText::new("  1. Open a PickMeApp setup  ").strong(),
-                            )
-                            .clicked()
+                            ),
+                        )
+                        .clicked()
                         {
                             self.switch_tab(0, now);
                         }
-                        if ui
-                            .selectable_label(
+                        if animated_button(
+                            ui,
+                            true,
+                            Some(self.tab == 1),
+                            egui::Button::selectable(
                                 self.tab == 1,
                                 egui::RichText::new("  2. Capture & back up apps  ").strong(),
-                            )
-                            .clicked()
+                            ),
+                        )
+                        .clicked()
                         {
                             self.switch_tab(1, now);
                         }
-                        if ui
-                            .selectable_label(
+                        if animated_button(
+                            ui,
+                            true,
+                            Some(self.tab == 2),
+                            egui::Button::selectable(
                                 self.tab == 2,
                                 egui::RichText::new("  3. Restore from a backup  ").strong(),
-                            )
-                            .clicked()
+                            ),
+                        )
+                        .clicked()
                         {
                             self.switch_tab(2, now);
                         }
@@ -2025,6 +2386,7 @@ impl eframe::App for PusaApp {
                 );
             });
         });
+        self.theme_menu(ui.ctx());
         self.settings_window(ui.ctx());
     }
 }
@@ -2107,6 +2469,109 @@ fn log_job(
 
 fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
+}
+
+/// A button whose fill and outline fade between the idle, hovered and pressed
+/// colours. egui switches widget colours instantly; on a slow machine that
+/// flicker is easy to notice. The layout is never touched, so hovering does
+/// not change the button size.
+fn animated_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    selected: Option<bool>,
+    button: egui::Button<'_>,
+) -> egui::Response {
+    let ctx = ui.ctx().clone();
+    // `Button` will use exactly this id, so the previous frame's rectangle is
+    // available even though the response only exists after layout.
+    let id = ui.next_auto_id();
+    let pointer = ctx.input(|i| i.pointer.hover_pos());
+    let previous_rect = ctx.read_response(id).and_then(|response| {
+        let rect = response.rect;
+        (rect.is_positive() && rect.is_finite()).then_some(rect)
+    });
+    let hovered =
+        enabled && pointer.is_some_and(|pos| previous_rect.is_some_and(|rect| rect.contains(pos)));
+    let pressed = hovered && ctx.input(|i| i.pointer.primary_down());
+    let hover_t = if enabled {
+        ctx.animate_bool(id.with("hover_fade"), hovered)
+    } else {
+        0.0
+    };
+    let press_t = if enabled {
+        ctx.animate_bool(id.with("press_fade"), pressed)
+    } else {
+        0.0
+    };
+
+    let visuals = ui.visuals();
+    let selected = selected.unwrap_or(false);
+    let idle = if selected {
+        visuals.selection.bg_fill
+    } else {
+        visuals.widgets.inactive.weak_bg_fill
+    };
+    let hover = if selected {
+        visuals
+            .selection
+            .bg_fill
+            .lerp_to_gamma(visuals.widgets.hovered.weak_bg_fill, 0.45)
+    } else {
+        visuals.widgets.hovered.weak_bg_fill
+    };
+    let active = if selected {
+        visuals
+            .selection
+            .bg_fill
+            .lerp_to_gamma(visuals.widgets.active.weak_bg_fill, 0.6)
+    } else {
+        visuals.widgets.active.weak_bg_fill
+    };
+    let fill = idle
+        .lerp_to_gamma(hover, hover_t)
+        .lerp_to_gamma(active, press_t);
+    let stroke = if selected {
+        visuals.selection.stroke
+    } else {
+        let idle = visuals.widgets.inactive.bg_stroke;
+        let hovered = visuals.widgets.hovered.bg_stroke;
+        egui::Stroke::new(
+            idle.width + (hovered.width - idle.width) * hover_t,
+            idle.color.lerp_to_gamma(hovered.color, hover_t),
+        )
+    };
+
+    ui.add_enabled(enabled, button.fill(fill).stroke(stroke))
+}
+
+/// Stable identity for an application icon. Row indices change after every
+/// refresh, so the cache is keyed by the source icon and the app location.
+fn app_icon_key(app: &AppInfo) -> String {
+    format!(
+        "{}\u{1f}{}\u{1f}{}",
+        app.display_icon, app.name, app.install_location
+    )
+}
+
+/// Decode one application icon on the icon worker thread and return a small
+/// bitmap that is ready to upload. Icons are drawn at 16 px; keeping the
+/// original 256 px bitmap wastes GPU memory and makes scrolling slow on weak
+/// machines.
+fn load_icon_image(app: &AppInfo, log: &Log) -> Option<egui::ColorImage> {
+    let path = icon::extract_app_icon(&app.display_icon, Some(app), log)?;
+    let img = image::open(&path).ok()?;
+    const ICON_PX: u32 = 32;
+    let img = if img.width() > ICON_PX || img.height() > ICON_PX {
+        img.resize(ICON_PX, ICON_PX, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        size,
+        rgba.as_raw(),
+    ))
 }
 
 /// Largest char boundary at or below `index`.

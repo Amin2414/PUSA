@@ -369,6 +369,23 @@ unsafe fn write_icon_group(target: &Path, group: &IconGroup) -> Result<(), Strin
     Ok(())
 }
 
+/// Check the minimum a patched prefix must satisfy to stay runnable: an MZ
+/// header and a PE signature at the offset it points to. The patched file may
+/// legitimately be smaller than the pristine stub because replacing a large
+/// default icon with a smaller application icon shrinks the resource section
+/// when Windows rewrites it, so the size is not a validity criterion.
+fn looks_like_pe(bytes: &[u8]) -> bool {
+    if bytes.len() < 0x40 || &bytes[..2] != b"MZ" {
+        return false;
+    }
+    let pe_offset =
+        u32::from_le_bytes([bytes[0x3c], bytes[0x3d], bytes[0x3e], bytes[0x3f]]) as usize;
+    match pe_offset.checked_add(4) {
+        Some(end) if end <= bytes.len() => &bytes[pe_offset..end] == b"PE\0\0",
+        _ => false,
+    }
+}
+
 /// Return the stub bytes with the icon of `source_exe` embedded.
 ///
 /// The caller passes the pristine stub; a temporary copy is patched and read
@@ -395,8 +412,8 @@ pub fn with_application_icon(
 
     result?;
     let patched = patched?;
-    if patched.len() < stub.len() {
-        return Err("patched installer stub is unexpectedly small".to_string());
+    if !looks_like_pe(&patched) {
+        return Err("patched installer stub is not a valid executable".to_string());
     }
     Ok(patched)
 }
@@ -453,5 +470,19 @@ mod tests {
         let group = read_icon_group_from_ico(&path).unwrap();
         assert!(!group.entries.is_empty());
         assert_eq!(group.header, [0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn accepts_a_pe_image_with_only_headers() {
+        assert!(!looks_like_pe(b""));
+        assert!(!looks_like_pe(b"MZ"));
+        let mut bytes = vec![0u8; 0x80];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        assert!(!looks_like_pe(&bytes));
+        bytes[0x40..0x44].copy_from_slice(b"PE\0\0");
+        assert!(looks_like_pe(&bytes));
+        bytes[0x3c..0x40].copy_from_slice(&0x1000u32.to_le_bytes());
+        assert!(!looks_like_pe(&bytes));
     }
 }

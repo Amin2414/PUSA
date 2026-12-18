@@ -142,12 +142,28 @@ extractor availability, installed app count and a sample icon extraction):
 cargo run -- --selftest
 ```
 
-If a machine with an old Intel OpenGL driver (for example the 2019 UHD 630
-driver, `ig9icd64.dll`) has issues, PUSA renders through DirectX 12 by default
-and does not use OpenGL. To force another wgpu backend, set
-`PUSA_GPU_BACKEND=gl` (or `vulkan`, `dx12`) before starting PUSA. If the window
-cannot be created, the error is shown in a message box and written to
-`%LOCALAPPDATA%\PickUsSomeApp\startup-error.txt`.
+### Graphics on Windows 10 and Windows 11
+
+PUSA uses wgpu/egui and starts on both Windows 10 and Windows 11, including
+machines without DirectX 12 hardware, VMs/RDP sessions, and laptops with both
+an integrated and a discrete GPU. It tries these backends in order:
+
+1. DirectX 12 hardware (discrete GPU preferred over integrated).
+2. Vulkan hardware (discrete GPU preferred over integrated).
+3. DirectX 12 WARP software rendering (pure CPU, no GPU driver involved).
+4. OpenGL, only as a last resort.
+
+Each step is a separate startup attempt, so on the common Windows 10/11
+machines with DirectX 12 neither Vulkan nor the OpenGL driver is loaded.
+OpenGL is deliberately last because old Intel OpenGL drivers (for example the
+2019 UHD 630 driver, `ig9icd64.dll`) can crash with an access violation during
+startup; picking DirectX 12/Vulkan first, and falling back to WARP instead of
+OpenGL, avoids that driver on Windows 10 and Windows 11 alike.
+
+To force a backend, set `PUSA_GPU_BACKEND` to `dx12`, `vulkan`, `gl`, `warp` or
+`auto` before starting PUSA (`WGPU_BACKEND` works as well and is passed
+straight to wgpu). If every attempt fails, the error is shown in a message box
+and written to `%LOCALAPPDATA%\PickUsSomeApp\startup-error.txt`.
 
 ## Layout
 

@@ -142,6 +142,13 @@ extractor availability, installed app count and a sample icon extraction):
 cargo run -- --selftest
 ```
 
+If a machine with an old Intel OpenGL driver (for example the 2019 UHD 630
+driver, `ig9icd64.dll`) has issues, PUSA renders through DirectX 12 by default
+and does not use OpenGL. To force another wgpu backend, set
+`PUSA_GPU_BACKEND=gl` (or `vulkan`, `dx12`) before starting PUSA. If the window
+cannot be created, the error is shown in a message box and written to
+`%LOCALAPPDATA%\PickUsSomeApp\startup-error.txt`.
+
 ## Layout
 
 ```

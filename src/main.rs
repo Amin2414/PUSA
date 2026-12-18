@@ -21,7 +21,7 @@ fn main() -> eframe::Result<()> {
         .map(PathBuf::from)
         .find(|path| path.is_file());
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([860.0, 700.0])
             .with_min_inner_size([720.0, 560.0])
@@ -29,12 +29,92 @@ fn main() -> eframe::Result<()> {
             .with_icon(window_icon()),
         ..Default::default()
     };
+    // PUSA renders through wgpu/egui. eframe enables the OpenGL (GLES) backend
+    // as a fallback, but old Intel OpenGL drivers (ig9icd64.dll, e.g. the 2019
+    // UHD 630 driver) crash with an access violation inside that DLL during
+    // startup. Restrict the default to DirectX 12, which every Windows 10/11
+    // GPU driver supports, and let `PUSA_GPU_BACKEND` / `WGPU_BACKEND` opt in
+    // to GL or Vulkan when needed.
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = gpu_backends();
+    }
 
-    eframe::run_native(
+    let result = eframe::run_native(
         "PickUsSomeApp",
         options,
         Box::new(move |cc| Ok(Box::new(app::PusaApp::new(cc, startup_file.clone())))),
-    )
+    );
+    if let Err(error) = &result {
+        report_startup_error(&error.to_string());
+    }
+    result
+}
+
+/// Graphics backends wgpu may use. `WGPU_BACKEND` (read by wgpu itself) wins;
+/// otherwise `PUSA_GPU_BACKEND`; otherwise DirectX 12 only.
+fn gpu_backends() -> eframe::wgpu::Backends {
+    if let Some(backends) = eframe::wgpu::Backends::from_env() {
+        return backends;
+    }
+    parse_gpu_backend(std::env::var("PUSA_GPU_BACKEND").ok().as_deref())
+}
+
+fn parse_gpu_backend(value: Option<&str>) -> eframe::wgpu::Backends {
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("gl") | Some("opengl") | Some("gles") => eframe::wgpu::Backends::GL,
+        Some("vulkan") => eframe::wgpu::Backends::VULKAN,
+        _ => eframe::wgpu::Backends::DX12,
+    }
+}
+
+/// A GUI-subsystem app that fails before its window exists looks like "nothing
+/// happens" when double-clicked, so show the error and save it next to the
+/// log for troubleshooting.
+fn report_startup_error(message: &str) {
+    let dir = core::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join("startup-error.txt"), message);
+    #[cfg(windows)]
+    unsafe {
+        use winapi::um::winuser::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let text: Vec<u16> = format!(
+            "PUSA could not start its window.\n\n{}\n\nIf this keeps happening, set the environment variable PUSA_GPU_BACKEND to gl or vulkan and start PUSA again.",
+            message
+        )
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+        let caption: Vec<u16> = "PickUsSomeApp".encode_utf16().chain(Some(0)).collect();
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_directx_12_and_honours_override() {
+        let dx12 = eframe::wgpu::Backends::DX12;
+        assert_eq!(parse_gpu_backend(None), dx12);
+        assert_eq!(parse_gpu_backend(Some("")), dx12);
+        assert_eq!(parse_gpu_backend(Some("dx12")), dx12);
+        assert_eq!(parse_gpu_backend(Some("GL")), eframe::wgpu::Backends::GL);
+        assert_eq!(
+            parse_gpu_backend(Some("opengl")),
+            eframe::wgpu::Backends::GL
+        );
+        assert_eq!(
+            parse_gpu_backend(Some("vulkan")),
+            eframe::wgpu::Backends::VULKAN
+        );
+        assert_eq!(parse_gpu_backend(Some("unknown")), dx12);
+    }
 }
 
 fn window_icon() -> eframe::egui::IconData {

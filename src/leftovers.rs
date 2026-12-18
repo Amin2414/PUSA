@@ -470,7 +470,11 @@ fn is_protected(name: &str, list: &[&str]) -> bool {
 #[derive(Default)]
 struct InstalledIndex {
     exact: HashMap<String, String>,
-    tokens: Vec<(String, String)>,
+    /// `(token, application name, weight)`. Tokens from the application name
+    /// and install folder are stronger evidence than a token taken from the
+    /// publisher, so `Google` prefers `Google Drive` over an unrelated Google
+    /// SDK whose publisher is also Google.
+    tokens: Vec<(String, String, u8)>,
     apps: Vec<AppInfo>,
 }
 
@@ -480,10 +484,35 @@ fn exe_from_command(command: &str) -> Option<PathBuf> {
         return None;
     }
     let expanded = core_expand(trimmed);
+    let expanded = expanded.trim();
     let exe = if let Some(rest) = expanded.strip_prefix('"') {
-        rest.split('"').next().unwrap_or(rest)
+        rest.split('"').next().unwrap_or(rest).to_string()
+    } else if Path::new(expanded).is_file() {
+        // DisplayIcon and UninstallString are often unquoted even when the
+        // path contains spaces (`C:\Program Files\Google\...`). Treating the
+        // first whitespace-separated token as the path would reduce it to
+        // `C:\Program` and incorrectly mark a live application as a leftover.
+        expanded.to_string()
     } else {
-        expanded.split_whitespace().next().unwrap_or(&expanded)
+        let lower = expanded.to_ascii_lowercase();
+        let mut found = None;
+        for extension in [".exe", ".com", ".bat", ".cmd", ".msi", ".sys"] {
+            if let Some(pos) = lower.find(extension) {
+                let end = pos + extension.len();
+                let candidate = expanded[..end].trim().trim_matches('"');
+                if !candidate.is_empty() {
+                    found = Some(candidate.to_string());
+                    break;
+                }
+            }
+        }
+        found.unwrap_or_else(|| {
+            expanded
+                .split_whitespace()
+                .next()
+                .unwrap_or(expanded)
+                .to_string()
+        })
     };
     let exe = exe.trim().trim_end_matches(',');
     if exe.is_empty() {
@@ -522,8 +551,11 @@ pub fn app_is_installed(app: &AppInfo) -> bool {
         return true;
     }
     let location = app.install_location.trim().trim_matches('"');
-    if !location.is_empty() && Path::new(location).is_dir() {
-        return true;
+    if !location.is_empty() {
+        let path = Path::new(location);
+        if path.is_dir() || path.is_file() {
+            return true;
+        }
     }
     if let Some(exe) = display_icon_executable(&app.display_icon) {
         if exe.is_file() {
@@ -566,20 +598,20 @@ impl InstalledIndex {
                 .entry(app_norm.clone())
                 .or_insert_with(|| name.to_string());
 
-            let mut add_tokens = |text: &str| {
+            let mut add_tokens = |text: &str, weight: u8| {
                 for token in words(text) {
-                    index.tokens.push((token, name.to_string()));
+                    index.tokens.push((token, name.to_string(), weight));
                 }
             };
-            add_tokens(name);
-            add_tokens(&app.publisher);
+            add_tokens(name, 3);
+            add_tokens(&app.publisher, 1);
             if let Some(folder) = Path::new(app.install_location.trim().trim_matches('"'))
                 .file_name()
                 .and_then(|n| n.to_str())
             {
                 let token = normalize(folder);
                 if token.len() >= 3 && !GENERIC_WORDS.contains(&token.as_str()) {
-                    index.tokens.push((token, name.to_string()));
+                    index.tokens.push((token, name.to_string(), 2));
                 }
             }
             for command in [&app.display_icon, &app.uninstall_string] {
@@ -598,7 +630,7 @@ impl InstalledIndex {
                         && !GENERIC_WORDS.contains(&token.as_str())
                         && !matches!(token.as_str(), "unins000" | "uninstall")
                     {
-                        index.tokens.push((token, name.to_string()));
+                        index.tokens.push((token, name.to_string(), 2));
                     }
                 }
             }
@@ -617,8 +649,8 @@ impl InstalledIndex {
         if norm.len() < 3 {
             return None;
         }
-        let mut best: Option<&str> = None;
-        for (token, app) in &self.tokens {
+        let mut best: Option<(&str, &str, u8)> = None;
+        for (token, app, weight) in &self.tokens {
             if token.len() < 3 {
                 continue;
             }
@@ -629,24 +661,24 @@ impl InstalledIndex {
                     && norm.len() >= 5
                     && (norm.contains(token.as_str()) || token.contains(norm.as_str())));
             if hit {
-                match best {
-                    Some(current) if current.len() >= token.len() => {}
-                    _ => best = Some(token.as_str()),
+                let better = match best {
+                    None => true,
+                    Some((best_token, _, best_weight)) => {
+                        *weight > best_weight
+                            || (*weight == best_weight && token.len() > best_token.len())
+                    }
+                };
+                if better {
+                    best = Some((token.as_str(), app.as_str(), *weight));
                 }
-                if *token == norm {
+                // A name/folder match beats a publisher match.
+                if *token == norm && *weight >= 2 {
                     return Some(app.clone());
                 }
             }
         }
-        if let Some(token) = best {
-            if let Some(app) = self
-                .tokens
-                .iter()
-                .find(|(t, _)| t == token)
-                .map(|(_, app)| app.clone())
-            {
-                return Some(app);
-            }
+        if let Some((_, app, _)) = best {
+            return Some(app.to_string());
         }
         // Versioned, compound or vendor-prefixed names: `7-Zip` against
         // `7-Zip 26.03 (x64 edition)` and `GitForWindows` against `Git`.
@@ -1101,6 +1133,41 @@ mod tests {
     fn normalizes_names_for_matching() {
         assert_eq!(normalize("Visual Studio Code 1.2"), "visualstudiocode12");
         assert_eq!(normalize("7-Zip"), "7zip");
+    }
+
+    #[test]
+    fn google_drive_style_unquoted_path_with_spaces_is_installed() {
+        let root = std::env::temp_dir().join(format!("pusa_google_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let drive_dir = root.join("Google Drive");
+        let sdk_dir = root.join("Android SDK");
+        fs::create_dir_all(&drive_dir).unwrap();
+        fs::create_dir_all(&sdk_dir).unwrap();
+        let drive_exe = drive_dir.join("GoogleDriveFS.exe");
+        fs::write(&drive_exe, b"x").unwrap();
+        let exe_text = drive_exe.to_string_lossy().to_string();
+        let drive = AppInfo {
+            name: "Google Drive".to_string(),
+            publisher: "Google LLC".to_string(),
+            install_location: exe_text.clone(),
+            display_icon: format!("{},0", exe_text),
+            uninstall_string: exe_text.clone(),
+            ..Default::default()
+        };
+        let sdk = AppInfo {
+            name: "Android SDK Platform-Tools".to_string(),
+            publisher: "Google LLC".to_string(),
+            install_location: sdk_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert!(app_is_installed(&drive));
+        let index = InstalledIndex::build(&[sdk, drive]);
+        assert_eq!(index.match_name("Google").as_deref(), Some("Google Drive"));
+        assert_eq!(
+            exe_from_command(&exe_text).as_deref(),
+            Some(drive_exe.as_path())
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

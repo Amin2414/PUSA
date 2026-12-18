@@ -8,6 +8,7 @@
 //! Defaults on a fresh install: Light theme with animations enabled. The user's
 //! choices are written immediately when they change.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
@@ -16,6 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::core;
 use crate::theme::ThemeKind;
+
+/// Stable identifiers for the five workflow tabs. The GUI maps them to labels;
+/// keeping the keys in this module lets an old `ui-state.json` survive a label
+/// change or a removed tab.
+pub const DEFAULT_TAB_ORDER: &[&str] = &["unpack", "capture", "restore", "leftovers", "autoruns"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -26,6 +32,18 @@ pub struct Settings {
     /// Folder used by the next file/folder picker and by the output fields, so
     /// the app reopens where the user last saved or opened a file.
     pub last_dir: String,
+    /// When true, visible tabs are ordered by `tab_usage` (most used first).
+    /// Ties keep the manual order below.
+    pub sort_tabs_by_usage: bool,
+    /// Manual tab order. Hidden tabs stay in this list so they reappear in the
+    /// same place when the user shows them again.
+    pub tab_order: Vec<String>,
+    /// Tabs the user chose not to show. The active tab can never be the only
+    /// hidden tab; the GUI always keeps at least one tab visible.
+    pub hidden_tabs: Vec<String>,
+    /// Number of times each tab was opened. Used only when
+    /// `sort_tabs_by_usage` is enabled.
+    pub tab_usage: BTreeMap<String, u64>,
 }
 
 impl Default for Settings {
@@ -34,6 +52,13 @@ impl Default for Settings {
             theme: ThemeKind::Light,
             animations: true,
             last_dir: String::new(),
+            sort_tabs_by_usage: true,
+            tab_order: DEFAULT_TAB_ORDER
+                .iter()
+                .map(|key| key.to_string())
+                .collect(),
+            hidden_tabs: Vec::new(),
+            tab_usage: BTreeMap::new(),
         }
     }
 }
@@ -48,6 +73,14 @@ struct Stored {
     animations: Option<bool>,
     #[serde(default)]
     last_dir: Option<String>,
+    #[serde(default)]
+    sort_tabs_by_usage: Option<bool>,
+    #[serde(default)]
+    tab_order: Option<Vec<String>>,
+    #[serde(default)]
+    hidden_tabs: Option<Vec<String>>,
+    #[serde(default)]
+    tab_usage: Option<BTreeMap<String, u64>>,
 }
 
 fn config_path() -> PathBuf {
@@ -59,6 +92,17 @@ fn config_path() -> PathBuf {
         }
     }
     core::data_dir().join("ui-state.json")
+}
+
+fn clean_keys(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        let key = value.trim().to_ascii_lowercase();
+        if !key.is_empty() && !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
 }
 
 /// Parse a stored file. Unknown themes (such as the removed `metallic`) and
@@ -77,6 +121,27 @@ fn parse(text: &str) -> Settings {
     if let Some(dir) = stored.last_dir {
         settings.last_dir = dir.trim().to_string();
     }
+    if let Some(sort) = stored.sort_tabs_by_usage {
+        settings.sort_tabs_by_usage = sort;
+    }
+    if let Some(order) = stored.tab_order {
+        let order = clean_keys(order);
+        if !order.is_empty() {
+            settings.tab_order = order;
+        }
+    }
+    if let Some(hidden) = stored.hidden_tabs {
+        settings.hidden_tabs = clean_keys(hidden);
+    }
+    if let Some(usage) = stored.tab_usage {
+        settings.tab_usage = usage
+            .into_iter()
+            .filter_map(|(key, count)| {
+                let key = key.trim().to_ascii_lowercase();
+                (count > 0 && !key.is_empty()).then_some((key, count))
+            })
+            .collect();
+    }
     settings
 }
 
@@ -94,6 +159,10 @@ pub fn save(settings: &Settings) {
         theme: &'a str,
         animations: bool,
         last_dir: &'a str,
+        sort_tabs_by_usage: bool,
+        tab_order: &'a [String],
+        hidden_tabs: &'a [String],
+        tab_usage: &'a BTreeMap<String, u64>,
     }
 
     let path = config_path();
@@ -104,6 +173,10 @@ pub fn save(settings: &Settings) {
         theme: settings.theme.key(),
         animations: settings.animations,
         last_dir: &settings.last_dir,
+        sort_tabs_by_usage: settings.sort_tabs_by_usage,
+        tab_order: &settings.tab_order,
+        hidden_tabs: &settings.hidden_tabs,
+        tab_usage: &settings.tab_usage,
     };
     if let Ok(text) = serde_json::to_string_pretty(&out) {
         let _ = fs::write(path, text);
@@ -119,6 +192,9 @@ mod tests {
         let defaults = Settings::default();
         assert_eq!(defaults.theme, ThemeKind::Light);
         assert!(defaults.animations);
+        assert!(defaults.sort_tabs_by_usage);
+        assert_eq!(defaults.tab_order.len(), DEFAULT_TAB_ORDER.len());
+        assert!(defaults.hidden_tabs.is_empty());
     }
 
     #[test]
@@ -132,6 +208,7 @@ mod tests {
     fn removed_theme_falls_back_to_light() {
         let parsed = parse(r#"{"theme":"metallic","animations":true}"#);
         assert_eq!(parsed.theme, ThemeKind::Light);
+        assert!(parsed.sort_tabs_by_usage);
         assert!(parsed.animations);
     }
 
@@ -146,17 +223,39 @@ mod tests {
     }
 
     #[test]
+    fn tab_preferences_round_trip() {
+        let parsed = parse(
+            r#"{
+                "sort_tabs_by_usage": true,
+                "tab_order": ["autoruns", "unpack", "capture", "restore", "leftovers"],
+                "hidden_tabs": ["restore", "leftovers"],
+                "tab_usage": {"autoruns": 9, "unpack": 2}
+            }"#,
+        );
+        assert!(parsed.sort_tabs_by_usage);
+        assert_eq!(parsed.tab_order[0], "autoruns");
+        assert_eq!(parsed.hidden_tabs, vec!["restore", "leftovers"]);
+        assert_eq!(parsed.tab_usage.get("autoruns"), Some(&9));
+        assert_eq!(parsed.tab_usage.get("unpack"), Some(&2));
+    }
+
+    #[test]
     fn round_trips_through_disk() {
         let old = env::var_os("APPDATA");
         let root = std::env::temp_dir().join(format!("pusa_settings_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         env::set_var("APPDATA", &root);
 
-        let chosen = Settings {
+        let mut chosen = Settings {
             theme: ThemeKind::Midnight,
             animations: false,
             last_dir: r"C:\Users\Test\Documents".to_string(),
+            ..Settings::default()
         };
+        chosen.sort_tabs_by_usage = true;
+        chosen.tab_order.swap(0, 1);
+        chosen.hidden_tabs.push("leftovers".to_string());
+        chosen.tab_usage.insert("capture".to_string(), 12);
         save(&chosen);
         assert_eq!(load(), chosen);
 

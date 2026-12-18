@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use eframe::egui;
 
-use crate::autoruns::{self, AutorunEntry};
+use crate::autoruns::{self, AutorunEntry, AutorunRisk};
 use crate::backup::{self, BackupApp};
 use crate::capture::{self, AppInfo};
 use crate::core::{self, Log};
@@ -21,7 +21,10 @@ use crate::theme::{self, ThemeKind};
 use crate::unpack;
 
 enum Msg {
-    Log(String),
+    Log {
+        feature: Feature,
+        line: String,
+    },
     Apps {
         scan_id: u64,
         refresh: bool,
@@ -32,6 +35,7 @@ enum Msg {
         image: Option<egui::ColorImage>,
     },
     Done {
+        feature: Feature,
         error_title: &'static str,
         result: Result<String, String>,
         open: Option<PathBuf>,
@@ -61,12 +65,92 @@ enum TraceFilter {
     Installed,
 }
 
+/// One of the five workflow features. Tabs can be reordered, hidden and sorted
+/// by use, so the UI works with feature identities rather than fixed indices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Feature {
+    UnpackPma,
+    CaptureBackup,
+    Restore,
+    Leftovers,
+    Autoruns,
+}
+
+impl Feature {
+    const ALL: [Feature; 5] = [
+        Feature::UnpackPma,
+        Feature::CaptureBackup,
+        Feature::Restore,
+        Feature::Leftovers,
+        Feature::Autoruns,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Feature::UnpackPma => 0,
+            Feature::CaptureBackup => 1,
+            Feature::Restore => 2,
+            Feature::Leftovers => 3,
+            Feature::Autoruns => 4,
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Feature::UnpackPma => "unpack",
+            Feature::CaptureBackup => "capture",
+            Feature::Restore => "restore",
+            Feature::Leftovers => "leftovers",
+            Feature::Autoruns => "autoruns",
+        }
+    }
+
+    fn from_key(key: &str) -> Option<Feature> {
+        match key {
+            "unpack" => Some(Feature::UnpackPma),
+            "capture" => Some(Feature::CaptureBackup),
+            "restore" => Some(Feature::Restore),
+            "leftovers" => Some(Feature::Leftovers),
+            "autoruns" => Some(Feature::Autoruns),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Feature::UnpackPma => "UnpackPMA",
+            Feature::CaptureBackup => "Capture & Back up",
+            Feature::Restore => "Restore from a backup",
+            Feature::Leftovers => "Registry & AppData",
+            Feature::Autoruns => "Autoruns",
+        }
+    }
+
+    fn short_label(self) -> &'static str {
+        match self {
+            Feature::UnpackPma => "UnpackPMA",
+            Feature::CaptureBackup => "Capture & Back up",
+            Feature::Restore => "Restore",
+            Feature::Leftovers => "Leftovers",
+            Feature::Autoruns => "Autoruns",
+        }
+    }
+}
+
 /// Cache key and shaped galley for the log panel: text length, theme, pixels
 /// per point and rounded wrap width.
 type LogGalley = Option<((usize, ThemeKind, u32, i32), Arc<egui::Galley>)>;
 
 pub struct PusaApp {
-    tab: usize,
+    current: Feature,
+    /// Manual tab order. Hidden tabs stay in this list so showing them again
+    /// puts them back where the user arranged them.
+    tab_order: Vec<Feature>,
+    hidden: [bool; 5],
+    /// When true, visible tabs are sorted by `tab_usage` (most used first).
+    sort_tabs_by_usage: bool,
+    /// Number of times each feature was opened, persisted in settings.
+    tab_usage: [u64; 5],
     tab_anim_start: Option<f64>,
     tab_anim_dir: f32,
     opened_at: Option<f64>,
@@ -140,6 +224,9 @@ pub struct PusaApp {
     autorun_rows: Vec<usize>,
     autorun_view_key: Option<(String, u64)>,
     autorun_gen: u64,
+    /// Index into `autoruns` for the detail dialog opened by clicking a row.
+    autorun_selected: Option<usize>,
+    autorun_detail_open: bool,
     // Shared
     theme: ThemeKind,
     /// Mirrors the "Enable animations" preference in Settings.
@@ -155,6 +242,10 @@ pub struct PusaApp {
     /// Incremented for every scan, so a slow, superseded scan can never
     /// overwrite the list produced by a newer one.
     scan_id: u64,
+    /// Per-feature log buffers. The visible log panel only shows the buffer of
+    /// the active tab, so an autoruns scan never displays application counts
+    /// and a leftovers scan never displays capture output.
+    tab_logs: [String; 5],
     log_text: String,
     /// Text currently painted by the log panel; catches up with `log_text`
     /// one character at a time.
@@ -170,9 +261,18 @@ pub struct PusaApp {
     list_anim_phase_start: f64,
     list_anim_old_len: usize,
     list_anim_new_len: usize,
-    log_sink: Log,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+}
+
+fn tagged_log(tx: &Sender<Msg>, feature: Feature) -> Log {
+    let tx = tx.clone();
+    Arc::new(move |line: &str| {
+        let _ = tx.send(Msg::Log {
+            feature,
+            line: line.to_string(),
+        });
+    })
 }
 
 impl PusaApp {
@@ -185,16 +285,47 @@ impl PusaApp {
         });
 
         let (tx, rx) = channel::<Msg>();
-        let log_tx = tx.clone();
-        let log_sink: Log = Arc::new(move |line: &str| {
-            let _ = log_tx.send(Msg::Log(line.to_string()));
-        });
+
+        let mut tab_order: Vec<Feature> = preferences
+            .tab_order
+            .iter()
+            .filter_map(|key| Feature::from_key(key))
+            .collect();
+        for feature in Feature::ALL {
+            if !tab_order.contains(&feature) {
+                tab_order.push(feature);
+            }
+        }
+        let mut hidden = [false; 5];
+        for key in &preferences.hidden_tabs {
+            if let Some(feature) = Feature::from_key(key) {
+                hidden[feature.index()] = true;
+            }
+        }
+        // Never start with every tab hidden, even if an old preferences file
+        // somehow contains all five keys.
+        if hidden.iter().all(|is_hidden| *is_hidden) {
+            hidden = [false; 5];
+        }
+        let mut tab_usage = [0u64; 5];
+        for (key, count) in &preferences.tab_usage {
+            if let Some(feature) = Feature::from_key(key) {
+                tab_usage[feature.index()] = *count;
+            }
+        }
+        let sort_tabs_by_usage = preferences.sort_tabs_by_usage;
+        let current = Feature::ALL
+            .iter()
+            .copied()
+            .find(|feature| !hidden[feature.index()])
+            .unwrap_or(Feature::UnpackPma);
+
         // Icon extraction reads files, runs shell APIs and decodes PNGs. Doing
         // that on the UI thread made the first visit to the app list and every
         // refresh stall; the worker returns ready-to-upload bitmaps instead.
         let (icon_tx, icon_rx) = channel::<(String, AppInfo)>();
         let icon_msg_tx = tx.clone();
-        let icon_log = log_sink.clone();
+        let icon_log = tagged_log(&tx, Feature::CaptureBackup);
         std::thread::spawn(move || {
             while let Ok((key, app)) = icon_rx.recv() {
                 let image = load_icon_image(&app, &icon_log);
@@ -212,7 +343,11 @@ impl PusaApp {
         };
         let backup_out = default_backup_path_in(&start_dir);
         let mut app = Self {
-            tab: 0,
+            current,
+            tab_order,
+            hidden,
+            sort_tabs_by_usage,
+            tab_usage,
             tab_anim_start: None,
             tab_anim_dir: 1.0,
             opened_at: None,
@@ -275,6 +410,8 @@ impl PusaApp {
             autorun_rows: Vec::new(),
             autorun_view_key: None,
             autorun_gen: 0,
+            autorun_selected: None,
+            autorun_detail_open: false,
             theme,
             animations: preferences.animations,
             last_dir: start_dir,
@@ -283,6 +420,7 @@ impl PusaApp {
             settings_rect: None,
             apps_loading: false,
             scan_id: 0,
+            tab_logs: std::array::from_fn(|_| String::new()),
             log_text: String::new(),
             log_display: String::new(),
             log_galley: None,
@@ -292,10 +430,14 @@ impl PusaApp {
             list_anim_phase_start: 0.0,
             list_anim_old_len: 0,
             list_anim_new_len: 0,
-            log_sink,
             tx,
             rx,
         };
+        app.current = app
+            .visible_features()
+            .first()
+            .copied()
+            .unwrap_or(Feature::UnpackPma);
         // Sweep the registry on a worker thread so the window paints
         // immediately even on a slow machine.
         app.start_app_scan(false);
@@ -308,22 +450,49 @@ impl PusaApp {
         // Uninstallers written by older PUSA builds cannot close a running app
         // before deleting its files. Refresh them in the background so Control
         // Panel picks up the fixed cleanup logic without reinstalling.
-        let repair_log = app.log_sink.clone();
+        let repair_log = app.log_sink_for(Feature::Restore);
         std::thread::spawn(move || {
             crate::maintenance::refresh_uninstallers(&repair_log);
         });
         if let Some(path) = startup_file {
             if backup::is_backup_path(&path) {
                 app.load_backup(path);
-                app.tab = 2;
+                app.switch_feature(Feature::Restore, 0.0);
             } else {
-                app.write_log(&format!(
-                    "Ignoring startup file {}: only .psbu backups open in PUSA.",
-                    path.display()
-                ));
+                app.write_log_for(
+                    Feature::Restore,
+                    &format!(
+                        "Ignoring startup file {}: only .psbu backups open in PUSA.",
+                        path.display()
+                    ),
+                );
             }
         }
         app
+    }
+
+    /// A log sink that tags every line with the feature it belongs to. Worker
+    /// threads use this so their output lands in the right tab's log buffer.
+    fn log_sink_for(&self, feature: Feature) -> Log {
+        tagged_log(&self.tx, feature)
+    }
+
+    /// Visible tabs in the order they should be painted and numbered.
+    fn visible_features(&self) -> Vec<Feature> {
+        let mut visible: Vec<Feature> = self
+            .tab_order
+            .iter()
+            .copied()
+            .filter(|feature| !self.hidden[feature.index()])
+            .collect();
+        if visible.is_empty() {
+            visible.push(Feature::UnpackPma);
+        }
+        if self.sort_tabs_by_usage {
+            // Stable sort: equal usage keeps the user's manual order.
+            visible.sort_by(|a, b| self.tab_usage[b.index()].cmp(&self.tab_usage[a.index()]));
+        }
+        visible
     }
 
     /// Bold, theme-coloured headline used by every panel. A short accent bar
@@ -392,7 +561,7 @@ impl PusaApp {
                                 (1.0 - open) * -10.0,
                             )),
                             |ui| {
-                                ui.set_width(330.0);
+                                ui.set_width(390.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new("Settings")
@@ -460,6 +629,108 @@ impl PusaApp {
                                     .small()
                                     .color(ui.visuals().weak_text_color()),
                                 );
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                ui.label(egui::RichText::new("Tabs").strong());
+                                if ui
+                                    .checkbox(
+                                        &mut self.sort_tabs_by_usage,
+                                        "Order tabs by most used",
+                                    )
+                                    .on_hover_text(
+                                        "The most used tab moves to position 1, the second most \
+                                         used to position 2, and so on. Ties keep your manual order.",
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Reorder with ↑/↓, uncheck Show to hide a tab. When \
+                                         automatic ordering is on, use counts decide the order and \
+                                         the arrows only break ties.",
+                                    )
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                                );
+                                ui.add_space(4.0);
+                                let visible_count = Feature::ALL
+                                    .iter()
+                                    .filter(|feature| !self.hidden[feature.index()])
+                                    .count();
+                                for index in 0..self.tab_order.len() {
+                                    let feature = self.tab_order[index];
+                                    ui.horizontal(|ui| {
+                                        ui.label(format!("{}.", index + 1));
+                                        ui.add_sized(
+                                            [175.0, 20.0],
+                                            egui::Label::new(feature.label()).truncate(),
+                                        );
+                                        if animated_button(
+                                            ui,
+                                            index > 0,
+                                            None,
+                                            egui::Button::new("↑").small(),
+                                        )
+                                        .on_hover_text("Move this tab up")
+                                        .clicked()
+                                        {
+                                            self.tab_order.swap(index, index - 1);
+                                            changed = true;
+                                        }
+                                        if animated_button(
+                                            ui,
+                                            index + 1 < self.tab_order.len(),
+                                            None,
+                                            egui::Button::new("↓").small(),
+                                        )
+                                        .on_hover_text("Move this tab down")
+                                        .clicked()
+                                        {
+                                            self.tab_order.swap(index, index + 1);
+                                            changed = true;
+                                        }
+                                        let mut shown = !self.hidden[feature.index()];
+                                        let can_toggle = shown || visible_count > 1;
+                                        if ui
+                                            .add_enabled(
+                                                can_toggle,
+                                                egui::Checkbox::new(&mut shown, "Show"),
+                                            )
+                                            .on_hover_text(if visible_count == 1 && shown {
+                                                "At least one tab must stay visible."
+                                            } else {
+                                                "Show or hide this tab in the tab strip."
+                                            })
+                                            .changed()
+                                        {
+                                            self.hidden[feature.index()] = !shown;
+                                            changed = true;
+                                        }
+                                    });
+                                }
+                                ui.add_space(4.0);
+                                if animated_button(
+                                    ui,
+                                    true,
+                                    None,
+                                    egui::Button::new("Reset tab order & usage"),
+                                )
+                                .on_hover_text(
+                                    "Restore the default tab order, show every tab and clear the \
+                                     use counters.",
+                                )
+                                .clicked()
+                                {
+                                    self.tab_order = Feature::ALL.to_vec();
+                                    self.hidden = [false; 5];
+                                    self.tab_usage = [0; 5];
+                                    self.sort_tabs_by_usage = true;
+                                    changed = true;
+                                }
                             },
                         );
                     });
@@ -483,14 +754,44 @@ impl PusaApp {
         if changed {
             self.save_settings();
             ctx.request_repaint();
+            if self.hidden[self.current.index()] {
+                let next = self
+                    .visible_features()
+                    .first()
+                    .copied()
+                    .unwrap_or(Feature::UnpackPma);
+                if next != self.current {
+                    let now = ctx.input(|i| i.time);
+                    self.switch_feature(next, now);
+                }
+            }
         }
     }
 
     fn save_settings(&self) {
+        let mut tab_usage = std::collections::BTreeMap::new();
+        for feature in Feature::ALL {
+            let count = self.tab_usage[feature.index()];
+            if count > 0 {
+                tab_usage.insert(feature.key().to_string(), count);
+            }
+        }
         settings::save(&settings::Settings {
             theme: self.theme,
             animations: self.animations,
             last_dir: self.last_dir.clone(),
+            sort_tabs_by_usage: self.sort_tabs_by_usage,
+            tab_order: self
+                .tab_order
+                .iter()
+                .map(|feature| feature.key().to_string())
+                .collect(),
+            hidden_tabs: Feature::ALL
+                .iter()
+                .filter(|feature| self.hidden[feature.index()])
+                .map(|feature| feature.key().to_string())
+                .collect(),
+            tab_usage,
         });
     }
 
@@ -570,8 +871,10 @@ impl PusaApp {
             .on_hover_text("Empty the log panel. The log file on disk keeps its history.")
             .clicked()
         {
+            self.tab_logs[self.current.index()].clear();
             self.log_text.clear();
             self.log_wipe = true;
+            self.log_galley = None;
         }
 
         // Refresh rescans the current tab. The installed-app list is the base
@@ -585,12 +888,12 @@ impl PusaApp {
             .clicked()
         {
             let now = ui.input(|i| i.time);
-            match self.tab {
-                3 => {
+            match self.current {
+                Feature::Leftovers => {
                     self.start_app_scan(true);
                     self.start_leftover_scan();
                 }
-                4 => self.start_autorun_scan(),
+                Feature::Autoruns => self.start_autorun_scan(),
                 _ => self.refresh_apps(now),
             }
         }
@@ -599,8 +902,8 @@ impl PusaApp {
         // Refresh, and is filled with the accent colour so it is easy to tell
         // apart from the utility buttons.
         ui.add_space(10.0);
-        match self.tab {
-            0 => {
+        match self.current {
+            Feature::UnpackPma => {
                 if primary_button(ui, !self.t1_busy, "Unpack & repack as standalone setup")
                     .clicked()
                 {
@@ -608,7 +911,7 @@ impl PusaApp {
                 }
                 self.action_status(ui, self.t1_status.clone());
             }
-            1 if self.t2_backup => {
+            Feature::CaptureBackup if self.t2_backup => {
                 let count = if self.b3_all {
                     self.backup_candidate_count()
                 } else {
@@ -624,12 +927,12 @@ impl PusaApp {
                 }
                 self.action_status(ui, self.b3_status.clone());
             }
-            1 => {
+            Feature::CaptureBackup => {
                 if primary_button(ui, !self.t2_busy, "Capture & build setup").clicked() {
                     self.run_capture();
                 }
             }
-            2 => {
+            Feature::Restore => {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
                 let label = format!("Install selected apps ({})", self.imp_selected.len());
                 if primary_button(ui, enabled, label).clicked() {
@@ -637,7 +940,7 @@ impl PusaApp {
                 }
                 self.action_status(ui, self.imp_status.clone());
             }
-            3 => {
+            Feature::Leftovers => {
                 let total = leftovers::leftover_count(&self.leftovers);
                 let count = self.leftovers_selected.len();
                 // With nothing checked, the accent button offers the full
@@ -667,7 +970,7 @@ impl PusaApp {
                 }
                 self.action_status(ui, self.leftover_status.clone());
             }
-            _ => {
+            Feature::Autoruns => {
                 if primary_button(ui, !self.autoruns_loading, "Rescan autoruns").clicked() {
                     self.start_autorun_scan();
                 }
@@ -837,40 +1140,91 @@ impl PusaApp {
         }
     }
 
-    fn switch_tab(&mut self, tab: usize, now: f64) {
-        if tab == self.tab {
+    fn switch_feature(&mut self, feature: Feature, now: f64) {
+        if feature == self.current {
             return;
         }
-        self.tab_anim_dir = if tab > self.tab { 1.0 } else { -1.0 };
-        self.tab = tab;
+        let visible = self.visible_features();
+        let old_pos = visible
+            .iter()
+            .position(|item| *item == self.current)
+            .unwrap_or(0);
+        let new_pos = visible
+            .iter()
+            .position(|item| *item == feature)
+            .unwrap_or(old_pos);
+        self.tab_anim_dir = if new_pos >= old_pos { 1.0 } else { -1.0 };
+
+        // Keep a separate log buffer for every feature. Switching tabs swaps
+        // the buffer shown in the log panel, so leftover output never shows
+        // application counts and autoruns output never shows capture jobs.
+        self.tab_logs[self.current.index()] = self.log_text.clone();
+        self.current = feature;
+        self.log_text = self.tab_logs[feature.index()].clone();
+        self.log_galley = None;
+        if self.animations {
+            self.log_display.clear();
+            self.log_wipe = false;
+        } else {
+            self.log_display = self.log_text.clone();
+        }
         self.tab_anim_start = if self.animations { Some(now) } else { None };
-        if tab == 3 && !self.leftovers_loaded && !self.leftovers_loading {
+
+        // Count every visit to a tab; the Settings switch decides whether
+        // this count reorders the tab strip. Persist immediately so a crash
+        // or a quick close does not lose the learned order.
+        self.tab_usage[feature.index()] = self.tab_usage[feature.index()].saturating_add(1);
+        self.save_settings();
+
+        if feature == Feature::Leftovers && !self.leftovers_loaded && !self.leftovers_loading {
             self.start_leftover_scan();
         }
-        if tab == 4 && !self.autoruns_loaded && !self.autoruns_loading {
+        if feature == Feature::Autoruns && !self.autoruns_loaded && !self.autoruns_loading {
             self.start_autorun_scan();
         }
     }
 
-    fn write_log(&mut self, line: &str) {
-        self.log_text.push_str(line);
-        self.log_text.push('\n');
-        if self.log_text.len() > 1_000_000 {
-            let keep = self.log_text.len() - 500_000;
-            self.log_text.drain(..keep);
-        }
-        if !self.animations {
-            self.log_display.push_str(line);
-            self.log_display.push('\n');
+    /// Write one line to a specific feature's log buffer, and to the visible
+    /// log panel when that feature is the active tab.
+    fn write_log_for(&mut self, feature: Feature, line: &str) {
+        Self::append_log_buf(&mut self.tab_logs[feature.index()], line);
+        if feature == self.current {
+            Self::append_log_buf(&mut self.log_text, line);
+            if !self.animations {
+                Self::append_log_buf(&mut self.log_display, line);
+            }
         }
         core::file_log(line);
     }
 
+    fn write_log(&mut self, line: &str) {
+        self.write_log_for(self.current, line);
+    }
+
+    /// Append one line to a log buffer, trimming the oldest half when it grows
+    /// past a megabyte so long sessions stay responsive.
+    fn append_log_buf(buf: &mut String, line: &str) {
+        buf.push_str(line);
+        buf.push('\n');
+        if buf.len() > 1_000_000 {
+            let keep = buf.len() - 500_000;
+            let cut = buf[keep..]
+                .find('\n')
+                .map(|pos| keep + pos + 1)
+                .unwrap_or(keep);
+            buf.drain(..cut);
+        }
+    }
+
     /// Write an error to the log panel and show the matching message box, so
     /// problems stay visible after the dialog is dismissed.
-    fn log_error(&mut self, title: &str, text: &str) {
-        self.write_log(&format!("ERROR: {}", text));
+    fn log_error_for(&mut self, feature: Feature, title: &str, text: &str) {
+        self.write_log_for(feature, &format!("ERROR: {}", text));
         error_dialog(title, text);
+    }
+
+    fn log_error(&mut self, title: &str, text: &str) {
+        self.log_error_for(self.current, title, text);
     }
 
     /// Drop the current selection, rewind the log and start the app-list
@@ -882,6 +1236,7 @@ impl PusaApp {
         self.t2_app.clear();
         self.t2_folder.clear();
         self.b3_selected.clear();
+        self.tab_logs[self.current.index()].clear();
         self.log_text.clear();
         self.log_galley = None;
         if !self.animations {
@@ -926,7 +1281,7 @@ impl PusaApp {
         self.leftovers_selected.clear();
         self.leftover_status = "Scanning registry keys and AppData...".to_string();
         let tx = self.tx.clone();
-        let log = self.log_sink.clone();
+        let log = self.log_sink_for(Feature::Leftovers);
         std::thread::spawn(move || {
             let result = leftovers::scan(&log);
             let _ = tx.send(Msg::Leftovers { result });
@@ -940,8 +1295,31 @@ impl PusaApp {
         self.autoruns_loading = true;
         self.autoruns_status = "Scanning Windows autostart entries...".to_string();
         let tx = self.tx.clone();
+        let log = self.log_sink_for(Feature::Autoruns);
         std::thread::spawn(move || {
             let result = autoruns::scan();
+            if let Ok(entries) = &result {
+                let high = entries
+                    .iter()
+                    .filter(|entry| entry.risk == AutorunRisk::High)
+                    .count();
+                let review = entries
+                    .iter()
+                    .filter(|entry| entry.risk == AutorunRisk::Review)
+                    .count();
+                let trusted = entries
+                    .iter()
+                    .filter(|entry| entry.risk == AutorunRisk::Trusted)
+                    .count();
+                log(&format!(
+                    "Scanned {} autostart entr{}: {} Windows component(s), {} possibly malicious, {} with malicious indicators.",
+                    entries.len(),
+                    if entries.len() == 1 { "y" } else { "ies" },
+                    trusted,
+                    review,
+                    high
+                ));
+            }
             let _ = tx.send(Msg::Autoruns { result });
         });
     }
@@ -961,12 +1339,15 @@ impl PusaApp {
         }
         self.leftover_busy = true;
         self.leftover_status = format!("Cleaning {} leftover item(s)...", selected.len());
-        self.write_log(&format!(
-            "==== Cleanup started: {} leftover item(s) ====",
-            selected.len()
-        ));
+        self.write_log_for(
+            Feature::Leftovers,
+            &format!(
+                "==== Cleanup started: {} leftover item(s) ====",
+                selected.len()
+            ),
+        );
         let tx = self.tx.clone();
-        let log = self.log_sink.clone();
+        let log = self.log_sink_for(Feature::Leftovers);
         std::thread::spawn(move || {
             let result = leftovers::clean(&selected, &log);
             let _ = tx.send(Msg::CleanDone { result });
@@ -986,12 +1367,15 @@ impl PusaApp {
             .iter()
             .filter(|a| !a.system_component && !is_system_dependency(a))
             .count();
-        self.write_log(&format!(
-            "Loaded {} application(s): {} installed, {} system component(s).",
-            total,
-            installed,
-            total - installed
-        ));
+        self.write_log_for(
+            Feature::CaptureBackup,
+            &format!(
+                "Loaded {} application(s): {} installed, {} system component(s).",
+                total,
+                installed,
+                total - installed
+            ),
+        );
     }
 
     fn rebuild_filter(&mut self) {
@@ -1106,7 +1490,7 @@ impl PusaApp {
         self.t1_status = "Working...".to_string();
         self.write_log("==== Repack job started ====");
 
-        let log = self.log_sink.clone();
+        let log = self.log_sink_for(Feature::UnpackPma);
         let tx = self.tx.clone();
         let scope = self.t1_scope.clone();
         std::thread::spawn(move || {
@@ -1117,6 +1501,7 @@ impl PusaApp {
             progress::finish("repack");
             let open = result.as_ref().ok().map(PathBuf::from);
             let _ = tx.send(Msg::Done {
+                feature: Feature::UnpackPma,
                 error_title: "Repack failed",
                 result,
                 open,
@@ -1163,7 +1548,7 @@ impl PusaApp {
         self.t2_busy = true;
         self.write_log(&format!("==== Capture job started: {} ====", app));
 
-        let log = self.log_sink.clone();
+        let log = self.log_sink_for(Feature::CaptureBackup);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             progress::begin("capture", format!("Capturing {}", app));
@@ -1188,6 +1573,7 @@ impl PusaApp {
             progress::finish("capture");
             let open = result.as_ref().ok().map(PathBuf::from);
             let _ = tx.send(Msg::Done {
+                feature: Feature::CaptureBackup,
                 error_title: "Capture failed",
                 result,
                 open,
@@ -2233,8 +2619,9 @@ impl PusaApp {
                 ui.label(
                     "Programs and services Windows starts automatically: Run/RunOnce keys, \
                      Startup folders, scheduled tasks and auto-start services. This list is \
-                     read-only; PUSA does not change or disable these entries. Entries \
-                     labelled \"Windows system\" are files that ship with Windows.",
+                     read-only; PUSA does not change or disable these entries. Click any entry \
+                     to see what it does, where it points and why it was labelled. Risk labels \
+                     are local heuristic indicators, not an antivirus verdict.",
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
@@ -2242,7 +2629,7 @@ impl PusaApp {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.autoruns_search)
                             .desired_width(280.0)
-                            .hint_text("name, command, task or service"),
+                            .hint_text("name, command, task, service or risk"),
                     );
                     if self.autoruns_loading {
                         ui.spinner();
@@ -2251,12 +2638,24 @@ impl PusaApp {
                         let system_count = self
                             .autoruns
                             .iter()
-                            .filter(|entry| entry.windows_system)
+                            .filter(|entry| entry.risk == AutorunRisk::Trusted)
+                            .count();
+                        let review_count = self
+                            .autoruns
+                            .iter()
+                            .filter(|entry| entry.risk == AutorunRisk::Review)
+                            .count();
+                        let high_count = self
+                            .autoruns
+                            .iter()
+                            .filter(|entry| entry.risk == AutorunRisk::High)
                             .count();
                         ui.label(format!(
-                            "{} entries  ·  {} Windows system",
+                            "{} entries  ·  {} Windows components  ·  {} possibly malicious  ·  {} malicious indicators",
                             self.autoruns.len(),
-                            system_count
+                            system_count,
+                            review_count,
+                            high_count
                         ));
                     }
                 });
@@ -2269,9 +2668,10 @@ impl PusaApp {
                 }
 
                 let mut open_errors: Vec<String> = Vec::new();
+                let mut open_selected: Option<usize> = None;
                 let rows = &self.autorun_rows;
                 let entries = &self.autoruns;
-                let heading = theme::heading_color(self.theme);
+                let dark = self.theme.is_dark();
                 self.section_frame().show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
@@ -2304,9 +2704,11 @@ impl PusaApp {
                         .auto_shrink([false, false])
                         .show_rows(ui, 40.0, rows.len(), |ui, range| {
                             for i in range {
-                                let entry = &entries[rows[i]];
+                                let entry_index = rows[i];
+                                let entry = &entries[entry_index];
                                 let row_w = ui.available_width();
-                                ui.allocate_ui_with_layout(
+                                let mut open_clicked = false;
+                                let row_response = ui.allocate_ui_with_layout(
                                     egui::vec2(row_w, 40.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
@@ -2324,18 +2726,18 @@ impl PusaApp {
                                                     .truncate(),
                                                 )
                                                 .on_hover_text(&entry.name);
-                                                if entry.windows_system {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new("Windows system")
-                                                                .small()
-                                                                .strong()
-                                                                .color(heading),
-                                                        )
-                                                        .truncate(),
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(entry.risk.label())
+                                                            .small()
+                                                            .strong()
+                                                            .color(autorun_risk_color(
+                                                                entry.risk, dark,
+                                                            )),
                                                     )
-                                                    .on_hover_text("This file ships with Windows");
-                                                }
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(entry.risk_reasons.join("\n"));
                                             },
                                         );
                                         table_cell(
@@ -2393,19 +2795,160 @@ impl PusaApp {
                                             )
                                             .clicked()
                                         {
+                                            open_clicked = true;
                                             if let Err(error) = open_autorun_location(entry) {
                                                 open_errors.push(error);
                                             }
                                         }
                                     },
                                 );
+                                let row_rect = row_response.response.rect;
+                                // Leave the right-hand "Open location" button
+                                // outside the row click area so pressing it
+                                // never opens the detail dialog instead.
+                                let mut click_rect = row_rect;
+                                click_rect.max.x = (click_rect.max.x - 110.0).max(click_rect.min.x);
+                                let row_id =
+                                    ui.make_persistent_id(("autorun_row_click", entry_index));
+                                let row_click =
+                                    ui.interact(click_rect, row_id, egui::Sense::click())
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(
+                                            "Click to see what this entry does and why it is labelled",
+                                        );
+                                if row_click.hovered() {
+                                    ui.painter().rect_stroke(
+                                        row_rect,
+                                        4.0,
+                                        egui::Stroke::new(
+                                            1.0,
+                                            ui.visuals().widgets.hovered.bg_stroke.color,
+                                        ),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                if row_click.clicked() && !open_clicked {
+                                    open_selected = Some(entry_index);
+                                }
                             }
                         });
                 });
                 for error in open_errors {
-                    self.write_log(&format!("ERROR: {}", error));
+                    self.write_log_for(Feature::Autoruns, &format!("ERROR: {}", error));
+                }
+                if let Some(index) = open_selected {
+                    self.autorun_selected = Some(index);
+                    self.autorun_detail_open = true;
                 }
             });
+    }
+
+    /// Detail dialog opened by clicking an autoruns row. Explains the autostart
+    /// type, why the heuristic label was chosen, and what to do next.
+    fn autorun_detail_window(&mut self, ctx: &egui::Context) {
+        if !self.autorun_detail_open {
+            return;
+        }
+        let Some(index) = self.autorun_selected else {
+            self.autorun_detail_open = false;
+            return;
+        };
+        let Some(entry) = self.autoruns.get(index).cloned() else {
+            self.autorun_detail_open = false;
+            return;
+        };
+        let mut close = false;
+        let mut open_clicked = false;
+        let dark = self.theme.is_dark();
+        let modal = egui::Modal::new(egui::Id::unique("autorun_detail")).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(
+                egui::RichText::new(&entry.name)
+                    .size(19.0)
+                    .strong()
+                    .color(theme::heading_color(self.theme)),
+            );
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(entry.risk.label())
+                        .strong()
+                        .color(autorun_risk_color(entry.risk, dark)),
+                );
+                ui.label(
+                    egui::RichText::new(format!("- {}", entry.kind))
+                        .color(ui.visuals().weak_text_color()),
+                );
+                if !entry.enabled {
+                    ui.label(
+                        egui::RichText::new("- disabled").color(ui.visuals().weak_text_color()),
+                    );
+                }
+            });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("What it does").strong());
+            ui.label(entry.purpose());
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Command").strong());
+            ui.add(
+                egui::Label::new(egui::RichText::new(&entry.command).monospace().small()).wrap(),
+            );
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new("Location").strong());
+            ui.add(
+                egui::Label::new(egui::RichText::new(&entry.location).monospace().small()).wrap(),
+            );
+            if let Some(target) = entry.target.as_deref().filter(|t| !t.trim().is_empty()) {
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Target file").strong());
+                ui.add(egui::Label::new(egui::RichText::new(target).monospace().small()).wrap());
+            }
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Why this label").strong());
+            if entry.risk_reasons.is_empty() {
+                ui.label("No suspicious indicators were found.");
+            } else {
+                for reason in &entry.risk_reasons {
+                    ui.label(format!("- {}", reason));
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("What to do").strong());
+            ui.label(entry.risk.recommendation());
+            ui.add_space(6.0);
+            ui.label(
+                egui::RichText::new(
+                    "These labels come from local rules (file location, command patterns and \
+                     Windows system paths). They cannot prove a file is malicious or safe; \
+                     check the publisher and digital signature, or scan the file with \
+                     Microsoft Defender, before deleting anything.",
+                )
+                .small()
+                .color(ui.visuals().weak_text_color()),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if animated_button(ui, true, None, egui::Button::new("Close")).clicked() {
+                    close = true;
+                }
+                if animated_button(ui, true, None, egui::Button::new("Open location")).clicked() {
+                    open_clicked = true;
+                }
+            });
+        });
+        if modal.backdrop_response.clicked() {
+            close = true;
+        }
+        if open_clicked {
+            if let Err(error) = open_autorun_location(&entry) {
+                self.write_log_for(Feature::Autoruns, &format!("ERROR: {}", error));
+            }
+        }
+        if close {
+            self.autorun_detail_open = false;
+        }
     }
 
     /// Confirmation for the destructive cleanup action. Nothing is deleted
@@ -2565,7 +3108,7 @@ impl PusaApp {
             apps.len()
         ));
 
-        let log = self.log_sink.clone();
+        let log = self.log_sink_for(Feature::CaptureBackup);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             progress::begin("backup", "Creating the backup file");
@@ -2600,17 +3143,20 @@ impl PusaApp {
                 self.imp_apps = manifest.apps;
                 self.imp_selected = (0..self.imp_apps.len()).collect();
                 self.imp_status = format!("{} application(s) in this backup.", self.imp_apps.len());
-                self.write_log(&format!(
-                    "Opened backup {}: {} application(s).",
-                    path.display(),
-                    self.imp_apps.len()
-                ));
+                self.write_log_for(
+                    Feature::Restore,
+                    &format!(
+                        "Opened backup {}: {} application(s).",
+                        path.display(),
+                        self.imp_apps.len()
+                    ),
+                );
             }
             Err(e) => {
                 self.imp_created.clear();
                 self.imp_apps.clear();
                 self.imp_selected.clear();
-                self.write_log(&format!("ERROR reading backup: {}", e));
+                self.write_log_for(Feature::Restore, &format!("ERROR reading backup: {}", e));
                 error_dialog("Cannot read backup", &e);
             }
         }
@@ -2640,7 +3186,7 @@ impl PusaApp {
             selected.len()
         ));
 
-        let log = self.log_sink.clone();
+        let log = self.log_sink_for(Feature::Restore);
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             progress::begin("restore", "Restoring applications");
@@ -2653,7 +3199,7 @@ impl PusaApp {
     fn drain_messages(&mut self, now: f64, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Log(line) => self.write_log(&line),
+                Msg::Log { feature, line } => self.write_log_for(feature, &line),
                 Msg::Apps {
                     scan_id,
                     refresh,
@@ -2702,22 +3248,30 @@ impl PusaApp {
                     }
                 }
                 Msg::Done {
+                    feature,
                     error_title,
                     result,
                     open,
                 } => {
-                    self.t1_busy = false;
-                    self.t2_busy = false;
-                    self.t1_status.clear();
+                    match feature {
+                        Feature::UnpackPma => {
+                            self.t1_busy = false;
+                            self.t1_status.clear();
+                        }
+                        Feature::CaptureBackup => {
+                            self.t2_busy = false;
+                        }
+                        _ => {}
+                    }
                     match result {
                         Ok(value) => {
-                            self.write_log(&format!("DONE: {}", value));
+                            self.write_log_for(feature, &format!("DONE: {}", value));
                             if let Some(path) = open {
                                 core::open_in_explorer(&path);
                             }
                         }
                         Err(e) => {
-                            self.write_log(&format!("ERROR: {}", e));
+                            self.write_log_for(feature, &format!("ERROR: {}", e));
                             error_dialog(error_title, &e);
                         }
                     }
@@ -2727,11 +3281,14 @@ impl PusaApp {
                     match result {
                         Ok(message) => {
                             self.b3_status = message.clone();
-                            self.write_log(&format!("DONE: {}", message));
+                            self.write_log_for(
+                                Feature::CaptureBackup,
+                                &format!("DONE: {}", message),
+                            );
                         }
                         Err(e) => {
                             self.b3_status.clear();
-                            self.write_log(&format!("ERROR: {}", e));
+                            self.write_log_for(Feature::CaptureBackup, &format!("ERROR: {}", e));
                             error_dialog("Backup failed", &e);
                         }
                     }
@@ -2741,19 +3298,19 @@ impl PusaApp {
                     match result {
                         Ok(message) => {
                             self.imp_status = message.clone();
-                            self.write_log(&format!("DONE: {}", message));
+                            self.write_log_for(Feature::Restore, &format!("DONE: {}", message));
                             // Restored setups may embed an uninstaller built by
                             // an older PUSA that cannot close a running app.
                             // Refresh them now so Control Panel works straight
                             // away instead of after the next PUSA launch.
-                            let repair_log = self.log_sink.clone();
+                            let repair_log = self.log_sink_for(Feature::Restore);
                             std::thread::spawn(move || {
                                 crate::maintenance::refresh_uninstallers(&repair_log);
                             });
                         }
                         Err(e) => {
                             self.imp_status.clear();
-                            self.write_log(&format!("ERROR: {}", e));
+                            self.write_log_for(Feature::Restore, &format!("ERROR: {}", e));
                             error_dialog("Restore failed", &e);
                         }
                     }
@@ -2770,10 +3327,20 @@ impl PusaApp {
                                 "{} leftover(s): {} registry key(s), {} AppData folder(s).",
                                 report.leftovers, report.leftover_registry, report.leftover_appdata
                             );
+                            self.write_log_for(
+                                Feature::Leftovers,
+                                &format!(
+                                    "Scanned registry and AppData: {} leftover(s), {} installed item(s) kept.",
+                                    report.leftovers, report.installed
+                                ),
+                            );
                         }
                         Err(e) => {
                             self.leftover_status.clear();
-                            self.write_log(&format!("ERROR scanning registry and AppData: {}", e));
+                            self.write_log_for(
+                                Feature::Leftovers,
+                                &format!("ERROR scanning registry and AppData: {}", e),
+                            );
                             error_dialog("Registry & AppData scan failed", &e);
                         }
                     }
@@ -2792,7 +3359,7 @@ impl PusaApp {
                         }
                     );
                     self.leftover_status = message.clone();
-                    self.write_log(&format!("DONE: {}", message));
+                    self.write_log_for(Feature::Leftovers, &format!("DONE: {}", message));
                     if result.failed > 0 {
                         let detail = result
                             .failures
@@ -2831,7 +3398,10 @@ impl PusaApp {
                         }
                         Err(e) => {
                             self.autoruns_status.clear();
-                            self.write_log(&format!("ERROR scanning autoruns: {}", e));
+                            self.write_log_for(
+                                Feature::Autoruns,
+                                &format!("ERROR scanning autoruns: {}", e),
+                            );
                             error_dialog("Autoruns scan failed", &e);
                         }
                     }
@@ -2875,7 +3445,7 @@ impl eframe::App for PusaApp {
         if !dropped.is_empty() {
             if let Some(path) = dropped.into_iter().find(|p| backup::is_backup_path(p)) {
                 self.load_backup(path);
-                self.switch_tab(2, now);
+                self.switch_feature(Feature::Restore, now);
             } else {
                 self.write_log("Ignored a dropped file: only .psbu backups open in PUSA.");
             }
@@ -2945,10 +3515,18 @@ impl eframe::App for PusaApp {
                                                             theme::heading_color(self.theme),
                                                         ),
                                                     );
-                                                    // Every active worker reports into this list;
-                                                    // drawing one bar per job makes concurrent capture
-                                                    // and backup work visible at the same time.
-                                                    let jobs = progress::snapshots();
+                                                    // Only show progress bars that belong to the
+                                                    // active tab, so a background capture never
+                                                    // appears in another tab's log panel.
+                                                    let jobs: Vec<_> = progress::snapshots()
+                                                        .into_iter()
+                                                        .filter(|job| {
+                                                            progress_belongs_to(
+                                                                self.current,
+                                                                job.job,
+                                                            )
+                                                        })
+                                                        .collect();
                                                     for job in &jobs {
                                                         let percent =
                                                             (job.fraction * 100.0).round() as i32;
@@ -3044,31 +3622,36 @@ impl eframe::App for PusaApp {
                     ui.set_min_width(strip_w);
                     // On a narrow window the long tab captions would run under
                     // Settings, so shorten them instead of wrapping the row.
-                    let compact = strip_w < 980.0;
-                    let tabs: [(&str, &str); 5] = [
-                        (" 1. Open a PickMeApp setup ", " 1. Open "),
-                        (" 2. Capture & back up apps ", " 2. Back up "),
-                        (" 3. Restore from a backup ", " 3. Restore "),
-                        (" 4. Registry & AppData ", " 4. Leftovers "),
-                        (" 5. Autoruns ", " 5. Autoruns "),
-                    ];
+                    let compact = strip_w < 820.0;
+                    // Snapshot the visible order so a click can reorder the
+                    // strip in the same frame without borrowing `self` twice.
+                    let visible = self.visible_features();
+                    let mut clicked_feature = None;
                     ui.horizontal(|ui| {
                         ui.add_space(EDGE_INSET);
-                        for (index, (full, short)) in tabs.iter().enumerate() {
-                            let label = if compact { *short } else { *full };
+                        for (position, feature) in visible.iter().enumerate() {
+                            let label = if compact {
+                                format!(" {}. {} ", position + 1, feature.short_label())
+                            } else {
+                                format!(" {}. {} ", position + 1, feature.label())
+                            };
+                            let selected = self.current == *feature;
                             if animated_button(
                                 ui,
                                 true,
-                                Some(self.tab == index),
+                                Some(selected),
                                 egui::Button::selectable(
-                                    self.tab == index,
+                                    selected,
                                     egui::RichText::new(label).strong(),
                                 ),
                             )
                             .clicked()
                             {
-                                self.switch_tab(index, now);
+                                clicked_feature = Some(*feature);
                             }
+                        }
+                        if let Some(feature) = clicked_feature {
+                            self.switch_feature(feature, now);
                         }
 
                         // Settings keeps its place at the right edge of the tab
@@ -3101,18 +3684,19 @@ impl eframe::App for PusaApp {
                 ui.set_opacity(opacity);
                 ui.with_visual_transform(
                     egui::emath::TSTransform::from_translation(offset),
-                    |ui| match self.tab {
-                        0 => self.tab1(ui),
-                        1 => self.tab2(ui),
-                        2 => self.restore_tab(ui),
-                        3 => self.leftovers_tab(ui),
-                        _ => self.autoruns_tab(ui),
+                    |ui| match self.current {
+                        Feature::UnpackPma => self.tab1(ui),
+                        Feature::CaptureBackup => self.tab2(ui),
+                        Feature::Restore => self.restore_tab(ui),
+                        Feature::Leftovers => self.leftovers_tab(ui),
+                        Feature::Autoruns => self.autoruns_tab(ui),
                     },
                 );
             });
         });
         self.settings_window(ui.ctx());
         self.leftover_confirm_window(ui.ctx());
+        self.autorun_detail_window(ui.ctx());
     }
 }
 
@@ -3295,10 +3879,14 @@ fn animated_button_with(
             let stroke = if selected {
                 visuals.selection.stroke
             } else {
+                // Keep the outline width constant (the idle width) and fade
+                // only its colour. A width that grew on hover made egui lay
+                // the button out wider mid-frame, pushing every neighbouring
+                // tab sideways.
                 let idle = visuals.widgets.inactive.bg_stroke;
                 let hovered = visuals.widgets.hovered.bg_stroke;
                 egui::Stroke::new(
-                    idle.width + (hovered.width - idle.width) * hover_t,
+                    idle.width.max(1.0),
                     idle.color.lerp_to_gamma(hovered.color, hover_t),
                 )
             };
@@ -3361,6 +3949,16 @@ fn load_icon_image(app: &AppInfo, log: &Log) -> Option<egui::ColorImage> {
 }
 
 /// Largest char boundary at or below `index`.
+/// Whether a progress job belongs in the log panel of the given feature.
+fn progress_belongs_to(feature: Feature, job: &str) -> bool {
+    match feature {
+        Feature::UnpackPma => job == "repack",
+        Feature::CaptureBackup => matches!(job, "capture" | "backup"),
+        Feature::Restore => job == "restore",
+        Feature::Leftovers | Feature::Autoruns => false,
+    }
+}
+
 fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     if index >= text.len() {
         return text.len();
@@ -3396,6 +3994,41 @@ fn table_cell(ui: &mut egui::Ui, width: f32, height: f32, text: egui::RichText) 
         },
     )
     .inner
+}
+
+/// Colour used for heuristic autostart risk labels. Trusted entries use the
+/// theme heading colour, "review" entries amber, and high indicators red.
+fn autorun_risk_color(risk: AutorunRisk, dark: bool) -> egui::Color32 {
+    match risk {
+        AutorunRisk::Trusted => {
+            if dark {
+                egui::Color32::from_rgb(142, 207, 155)
+            } else {
+                egui::Color32::from_rgb(28, 110, 62)
+            }
+        }
+        AutorunRisk::Low => {
+            if dark {
+                egui::Color32::from_rgb(176, 190, 214)
+            } else {
+                egui::Color32::from_rgb(70, 82, 100)
+            }
+        }
+        AutorunRisk::Review => {
+            if dark {
+                egui::Color32::from_rgb(240, 192, 92)
+            } else {
+                egui::Color32::from_rgb(138, 92, 0)
+            }
+        }
+        AutorunRisk::High => {
+            if dark {
+                egui::Color32::from_rgb(255, 122, 122)
+            } else {
+                egui::Color32::from_rgb(168, 32, 32)
+            }
+        }
+    }
 }
 
 /// Open the item's folder in File Explorer or its key in Registry Editor.

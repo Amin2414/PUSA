@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 /// A single active job, as shown in the log panel.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    pub job: &'static str,
     pub label: String,
     pub fraction: f32,
 }
@@ -43,6 +44,7 @@ fn publish(job: &'static str, label: &str, fraction: f32) {
         map.insert(
             job,
             Snapshot {
+                job,
                 label: label.to_string(),
                 fraction: fraction.clamp(0.0, 1.0),
             },

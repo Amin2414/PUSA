@@ -2,9 +2,9 @@
 
 It offers five workflows:
 
-1. **Open a PickMeApp setup** — unpack a PickMeApp-packed `*_packed_*.exe`,
+1. **UnpackPMA** — unpack a PickMeApp-packed `*_packed_*.exe`,
    reverse its `.tap` payload and rebuild the contents as a standalone setup.
-2. **Capture & back up apps** — capture one installed application as a
+2. **Capture & Back up** — capture one installed application as a
    standalone setup, or package all installed applications (or a selection)
    into one `.psbu` file with optional AppData and registry data.
 3. **Restore from a backup** — open a `.psbu` file, choose the applications it
@@ -15,8 +15,10 @@ It offers five workflows:
    Explorer or key in Registry Editor.
 5. **Autoruns** — a read-only list of Windows autostart entries: Run/RunOnce
    keys, Startup folders, scheduled tasks and automatic services/drivers.
-   Entries that ship with Windows are labelled **Windows system**, and each row
-   can open its file location in File Explorer.
+   Click any entry to see what it does and why it was labelled; local
+   heuristics mark entries as **Windows component**, **Likely safe**,
+   **Possibly malicious** or **Malicious indicators** (these labels are
+   explainable indicators, not an antivirus verdict).
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -304,26 +306,40 @@ deletes an autostart entry. It reads `Run`/`RunOnce` keys under `HKCU`,
 folders, Task Scheduler XML files under `System32\Tasks` and automatic or
 boot-start services/drivers from `HKLM\SYSTEM\CurrentControlSet\Services`.
 Localized display names are resolved through Windows, disabled tasks are
-marked, and the list can be filtered by entry name, command, type or location.
-Entries whose executable or file is inside the Windows folder (or another
-folder that ships with Windows) carry a **Windows system** label and are
-counted in the header, and **Open location** selects the executable or file in
-File Explorer (falling back to the registry key or task file when no file is
-found).
+marked, and the list can be filtered by entry name, command, type, location or
+risk label. Clicking an entry opens a detail dialog that explains what that
+kind of autostart does, shows the exact command, target, location and the
+reasons behind its label, and recommends what to check. Entries whose
+executable or file is inside the Windows folder (or another folder that ships
+with Windows, including Microsoft Defender) are labelled **Windows component**;
+local heuristic checks mark scripts, encoded or hidden PowerShell, download
+tools, Temp/Downloads executables, user-writable targets, double extensions and
+lookalike system names as **Possibly malicious** or **Malicious indicators**.
+The label is based on local rules and is not a malware scan result. **Open
+location** selects the executable or file in File Explorer (falling back to
+the registry key or task file when no file is found).
 
 ### Settings
 
 The **Settings** button in the top bar opens a small window with the theme
 picker and an **Enable animations** switch. Turning animations off removes every
 fade, slide and typing effect, so screens switch instantly — the recommended
-setting for older PCs. The window also opens with only the visible rows built:
-the installed-app list is virtualised, icons are downscaled to 32 px, the
-registry scan runs on a worker thread and the log keeps only its newest 800
-lines shaped, which keeps scrolling smooth on weak hardware.
+setting for older PCs. The **Tabs** section lets you reorder tabs with ↑/↓,
+hide unwanted tabs with the **Show** checkboxes (at least one tab always stays
+visible), and turn on **Order tabs by most used**: PUSA counts visits to each
+tab, persists the counters in `ui-state.json` and puts the most-used tab first
+(ties keep the manual order). **Reset tab order & usage** restores the default
+order, shows every tab and clears the counters. The window also opens with only
+the visible rows built: the installed-app list is virtualised, icons are
+downscaled to 32 px, the registry scan runs on a worker thread and the log
+keeps only its newest 800 lines shaped, which keeps scrolling smooth on weak
+hardware. The log panel is per-tab: each workflow keeps its own buffer and
+progress bars, so a Leftovers scan never displays installed-application counts
+and an Autoruns scan never displays capture output.
 
 ## Backup file (`.psbu`)
 
-The **Capture & back up apps** tab has two modes. *Capture an installed app*
+The **Capture & Back up** tab has two modes. *Capture an installed app*
 builds one standalone setup. *Back up apps to one file* packages installed
 applications into one `.psbu` file for offline migration to another PC. It can
 back up **all installed applications** or a **selection**, with optional

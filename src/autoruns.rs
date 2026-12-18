@@ -16,6 +16,55 @@ use winreg::enums::*;
 use winreg::RegKey;
 use winreg::HKEY;
 
+/// How risky an autostart entry looks based on local, explainable checks.
+/// This is not an antivirus verdict: `High` means "suspicious indicators were
+/// found", not "Windows Defender confirms malware".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AutorunRisk {
+    /// A file inside a Windows system folder.
+    Trusted,
+    /// Nothing suspicious was found.
+    Low,
+    /// Worth checking: missing file, script/interpreter, user-writable path.
+    Review,
+    /// Strong malware-like indicators (encoded PowerShell, Temp/Downloads
+    /// executable, double extension, remote payload, and similar).
+    High,
+}
+
+impl AutorunRisk {
+    pub fn label(self) -> &'static str {
+        match self {
+            AutorunRisk::Trusted => "Windows component",
+            AutorunRisk::Low => "Likely safe",
+            AutorunRisk::Review => "Possibly malicious",
+            AutorunRisk::High => "Malicious indicators",
+        }
+    }
+
+    pub fn recommendation(self) -> &'static str {
+        match self {
+            AutorunRisk::Trusted => {
+                "This file ships with Windows. Leave the entry alone unless Windows itself is \
+                 malfunctioning."
+            }
+            AutorunRisk::Low => {
+                "No suspicious pattern was found. Keep it if you recognise the application; \
+                 disabling a working entry is usually unnecessary."
+            }
+            AutorunRisk::Review => {
+                "Check the publisher, the file location and the command. If you do not recognise \
+                 it, disable the entry from its own settings, Task Scheduler or Services. Do not \
+                 delete the file first."
+            }
+            AutorunRisk::High => {
+                "Treat this entry as suspicious. Do not run the file. Scan it with Microsoft \
+                 Defender and check its digital signature and publisher before doing anything else."
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AutorunEntry {
     pub name: String,
@@ -28,6 +77,10 @@ pub struct AutorunEntry {
     pub target: Option<String>,
     /// True when the target is a file that ships with Windows.
     pub windows_system: bool,
+    /// Local heuristic assessment shown in the GUI.
+    pub risk: AutorunRisk,
+    /// Short, human-readable reasons behind `risk`.
+    pub risk_reasons: Vec<String>,
 }
 
 impl AutorunEntry {
@@ -39,8 +92,336 @@ impl AutorunEntry {
             || self.command.to_lowercase().contains(query)
             || self.location.to_lowercase().contains(query)
             || self.kind.to_lowercase().contains(query)
+            || self.risk.label().to_lowercase().contains(query)
             || (self.windows_system && "windows system".contains(query))
     }
+
+    /// Plain-language explanation of what this class of autostart entry does.
+    pub fn purpose(&self) -> &'static str {
+        if self.kind.starts_with("RunOnce") {
+            "Windows runs this command once when the user signs in, then removes the RunOnce \
+             value. It is normally used to finish an installation."
+        } else if self.kind.starts_with("Run") {
+            "Windows runs this command every time the user signs in. It stays in the registry \
+             until an application or the user removes it."
+        } else if self.kind.starts_with("Startup folder") {
+            "Windows opens every program, shortcut or script in this Startup folder when the user \
+             signs in. Anything placed here runs without a separate confirmation prompt."
+        } else if self.kind == "Scheduled task" {
+            "Task Scheduler runs this command when the task's trigger fires: at sign-in, on a \
+             schedule, after a system event, or when the machine is idle."
+        } else if self.kind == "Service" {
+            "The Windows Service Control Manager starts this background service automatically at \
+             boot. Services usually have no window and can run with SYSTEM privileges."
+        } else if self.kind == "Driver" {
+            "Windows loads this kernel driver at boot. Drivers run with high privileges and can \
+             affect every process on the machine."
+        } else {
+            "Windows or an application starts this item automatically."
+        }
+    }
+}
+
+fn escalate(risk: AutorunRisk, minimum: AutorunRisk) -> AutorunRisk {
+    risk.max(minimum)
+}
+
+fn contains_any(text: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| text.contains(needle))
+}
+
+fn is_user_writable_path(text: &str) -> bool {
+    let text = text.replace('/', "\\").to_ascii_lowercase();
+    // Microsoft-managed locations under ProgramData (Defender, Windows
+    // Update, Edge updates) are protected by ACLs and must not be treated as
+    // user-writable just because the parent folder is ProgramData.
+    if text.contains("\\programdata\\microsoft\\") {
+        return false;
+    }
+    contains_any(
+        &text,
+        &[
+            "\\appdata\\",
+            "\\temp\\",
+            "\\tmp\\",
+            "\\downloads\\",
+            "\\users\\public\\",
+            "\\programdata\\",
+            "\\startup\\",
+            "\\desktop\\",
+            "\\documents\\",
+        ],
+    )
+}
+
+fn is_high_risk_folder(text: &str) -> bool {
+    let text = text.replace('/', "\\").to_ascii_lowercase();
+    contains_any(
+        &text,
+        &[
+            "\\temp\\",
+            "\\tmp\\",
+            "\\downloads\\",
+            "\\users\\public\\",
+            "\\$recycle.bin\\",
+        ],
+    )
+}
+
+fn is_script_path(text: &str) -> bool {
+    let text = text.trim().trim_matches('"').to_ascii_lowercase();
+    contains_any(
+        &text,
+        &[
+            ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".wsh", ".bat", ".cmd", ".hta", ".scr",
+            ".msi", ".jar",
+        ],
+    )
+}
+
+fn has_double_extension(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    [
+        ".pdf.exe",
+        ".doc.exe",
+        ".docx.exe",
+        ".xls.exe",
+        ".xlsx.exe",
+        ".jpg.exe",
+        ".jpeg.exe",
+        ".png.exe",
+        ".txt.exe",
+        ".zip.exe",
+        ".rar.exe",
+        ".mp3.exe",
+        ".mp4.exe",
+    ]
+    .iter()
+    .any(|extension| text.contains(extension))
+}
+
+/// Assess one entry with explainable local checks. The GUI shows both the
+/// resulting label and the reasons, so a user can decide for themselves.
+pub fn assess_entry(entry: &AutorunEntry) -> (AutorunRisk, Vec<String>) {
+    let mut risk = AutorunRisk::Low;
+    let mut reasons = Vec::new();
+    let command = entry.command.to_ascii_lowercase();
+    let name = entry.name.to_ascii_lowercase();
+    let target_text = entry
+        .target
+        .as_deref()
+        .unwrap_or("")
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let target_exists = entry
+        .target
+        .as_deref()
+        .is_some_and(|path| Path::new(path).exists());
+    let target_missing = entry.target.is_none() || !target_exists;
+    let user_writable = is_user_writable_path(&target_text) || is_user_writable_path(&command);
+    let high_risk_folder = is_high_risk_folder(&target_text) || is_high_risk_folder(&command);
+    let script = is_script_path(&target_text) || is_script_path(&command);
+
+    if entry.windows_system {
+        reasons.push("The target file is inside a Windows system folder.".to_string());
+        return (AutorunRisk::Trusted, reasons);
+    }
+
+    // Built-in kernel drivers such as Beep, Null and CimFS have no ImagePath;
+    // Windows loads them directly and there is no file to inspect.
+    if entry.kind == "Driver" && entry.command.trim().is_empty() {
+        reasons.push(
+            "This is a built-in Windows driver with no separate executable path.".to_string(),
+        );
+        return (AutorunRisk::Trusted, reasons);
+    }
+
+    if contains_any(&command, &["powershell", "pwsh"]) {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons.push("The entry launches PowerShell.".to_string());
+        if contains_any(
+            &command,
+            &[
+                "-enc",
+                "-encodedcommand",
+                "frombase64string",
+                "downloadstring",
+                "invoke-webrequest",
+                "start-bitstransfer",
+                "iwr ",
+                "curl ",
+                "wget ",
+            ],
+        ) {
+            risk = AutorunRisk::High;
+            reasons.push(
+                "PowerShell is used to decode or download hidden content. Legitimate startup \
+                 entries almost never do this."
+                    .to_string(),
+            );
+        }
+        if contains_any(
+            &command,
+            &[
+                "-windowstyle hidden",
+                "-w hidden",
+                "-nop",
+                "-noprofile",
+                "bypass",
+            ],
+        ) {
+            risk = escalate(risk, AutorunRisk::Review);
+            reasons.push(
+                "PowerShell is started with hidden-window or execution-policy bypass flags."
+                    .to_string(),
+            );
+        }
+    }
+
+    if contains_any(&command, &["mshta", "regsvr32", "rundll32"]) {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons.push(
+            "The command uses a Windows host process that malware often abuses to run scripts or \
+             remote content."
+                .to_string(),
+        );
+        if contains_any(
+            &command,
+            &["http://", "https://", "javascript:", "vbscript:"],
+        ) {
+            risk = AutorunRisk::High;
+            reasons.push("The host process is pointed at a remote or script URL.".to_string());
+        }
+    }
+
+    if contains_any(&command, &["wscript", "cscript"]) {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons.push("The entry runs a Windows script host.".to_string());
+    }
+
+    if contains_any(&command, &["certutil", "bitsadmin"]) {
+        risk = AutorunRisk::High;
+        reasons.push(
+            "certutil/bitsadmin are being used from an autostart entry; these tools are commonly \
+             abused to download payloads."
+                .to_string(),
+        );
+    }
+
+    if contains_any(&command, &["cmd.exe /c", "cmd /c", "cmd.exe /k", "cmd /k"]) {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons.push("The entry starts a command shell.".to_string());
+    }
+
+    if contains_any(&command, &["http://", "https://", "ftp://"]) {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons.push("The command contains a network address.".to_string());
+        if user_writable || script {
+            risk = AutorunRisk::High;
+            reasons.push(
+                "A network address is combined with a user-writable file or script, which is a \
+                 common malware pattern."
+                    .to_string(),
+            );
+        }
+    }
+
+    if has_double_extension(&target_text) || has_double_extension(&command) {
+        risk = AutorunRisk::High;
+        reasons.push(
+            "The file name uses a double extension (for example .pdf.exe) to disguise an \
+             executable."
+                .to_string(),
+        );
+    }
+
+    if high_risk_folder && (script || target_text.ends_with(".exe")) {
+        risk = AutorunRisk::High;
+        reasons.push(
+            "The program is stored in Temp, Downloads, Public or the Recycle Bin. Normal \
+             applications install under Program Files or a vendor folder."
+                .to_string(),
+        );
+    } else if user_writable {
+        if script || target_missing {
+            risk = escalate(risk, AutorunRisk::Review);
+            reasons.push(
+                "The target is in a user-writable folder and is a script or is missing. Such \
+                 entries are easy for other programs to replace."
+                    .to_string(),
+            );
+        } else {
+            reasons.push(
+                "The target is in a user profile folder. This is normal for per-user apps, but \
+                 the file is writable by the user."
+                    .to_string(),
+            );
+        }
+    }
+
+    if script {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons
+            .push("The entry runs a script rather than a normal installed executable.".to_string());
+    }
+
+    if target_missing {
+        reasons.push(
+            "The target file could not be found. The entry may be stale, or the command may be \
+             hidden behind another interpreter."
+                .to_string(),
+        );
+    }
+
+    if matches!(entry.kind.as_str(), "Service" | "Driver" | "Scheduled task")
+        && user_writable
+        && !high_risk_folder
+    {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons.push(
+            "A privileged service, driver or scheduled task points into a user-writable folder."
+                .to_string(),
+        );
+    }
+
+    let impersonates_system = contains_any(
+        &name,
+        &[
+            "svchost",
+            "lsass",
+            "csrss",
+            "winlogon",
+            "explorer",
+            "windows update",
+            "security center",
+            "defender",
+        ],
+    );
+    if impersonates_system {
+        risk = escalate(risk, AutorunRisk::Review);
+        reasons.push(
+            "The entry name imitates a Windows component, but its file is not in a Windows \
+             system folder."
+                .to_string(),
+        );
+    }
+
+    if risk == AutorunRisk::Low {
+        reasons.push(
+            "No suspicious command pattern was found. The file is in a normal program folder or \
+             could not be assessed further."
+                .to_string(),
+        );
+    }
+
+    (risk, reasons)
+}
+
+fn finalize_entry(mut entry: AutorunEntry) -> AutorunEntry {
+    let (risk, reasons) = assess_entry(&entry);
+    entry.risk = risk;
+    entry.risk_reasons = reasons;
+    entry
 }
 
 pub fn filtered(entries: &[AutorunEntry], query: &str) -> Vec<usize> {
@@ -164,19 +545,25 @@ fn windows_system_dirs() -> Vec<PathBuf> {
             }
         }
     }
+    // Defender's platform binaries live under ProgramData, not Program Files.
+    if let Ok(base) = env::var("ProgramData") {
+        if !base.trim().is_empty() {
+            dirs.push(Path::new(&base).join("Microsoft").join("Windows Defender"));
+        }
+    }
     dirs
 }
 
 /// Whether `path` lives in the Windows folder (or another folder that ships
 /// with Windows), which means the entry is a Windows system feature.
 pub fn is_windows_system_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
+    let text = path.to_string_lossy().replace('/', "\\");
     let text = text.trim();
     if text.is_empty() {
         return false;
     }
     windows_system_dirs().iter().any(|dir| {
-        let dir = dir.to_string_lossy();
+        let dir = dir.to_string_lossy().replace('/', "\\");
         let dir = dir.trim_end_matches(['\\', '/']);
         crate::core::strip_prefix_ci(text, dir).is_some()
     })
@@ -268,7 +655,6 @@ fn bare_exe_candidates(name: &str) -> Vec<PathBuf> {
 fn resolve_command(command: &str) -> Option<PathBuf> {
     let text = command_text(command);
     let candidates = command_candidates(&text);
-    let mut fallback: Option<PathBuf> = None;
     for candidate in &candidates {
         let candidate = candidate.trim().trim_end_matches(',');
         if candidate.is_empty() {
@@ -285,14 +671,31 @@ fn resolve_command(command: &str) -> Option<PathBuf> {
             {
                 return Some(found);
             }
-        } else if fallback.is_none()
-            && !candidate.chars().any(char::is_whitespace)
-            && candidate.as_bytes().get(1) == Some(&b':')
-        {
-            fallback = Some(path.to_path_buf());
         }
     }
-    fallback
+    // Nothing exists on disk (stale entry, or the service is stopped). Still
+    // report the most plausible executable path instead of a truncated token
+    // such as `C:\Program` from an unquoted `C:\Program Files\...` command.
+    candidates
+        .iter()
+        .map(|candidate| candidate.trim().trim_end_matches(',').trim_matches('"'))
+        .filter(|candidate| !candidate.is_empty())
+        .find(|candidate| {
+            let lower = candidate.replace('/', "\\").to_ascii_lowercase();
+            [".exe", ".com", ".bat", ".cmd", ".sys", ".dll", ".msi"]
+                .iter()
+                .any(|extension| lower.ends_with(extension))
+        })
+        .or_else(|| {
+            candidates
+                .iter()
+                .map(|candidate| candidate.trim().trim_end_matches(','))
+                .find(|candidate| {
+                    candidate.as_bytes().get(1) == Some(&b':')
+                        && !candidate.chars().any(char::is_whitespace)
+                })
+        })
+        .map(PathBuf::from)
 }
 
 fn target_fields(command: &str) -> (Option<String>, bool) {
@@ -354,7 +757,7 @@ fn run_keys() -> Vec<AutorunEntry> {
                     continue;
                 }
                 let (target, windows_system) = target_fields(&command);
-                out.push(AutorunEntry {
+                out.push(finalize_entry(AutorunEntry {
                     name,
                     kind: kind.to_string(),
                     command,
@@ -362,7 +765,9 @@ fn run_keys() -> Vec<AutorunEntry> {
                     enabled: true,
                     target,
                     windows_system,
-                });
+                    risk: AutorunRisk::Low,
+                    risk_reasons: Vec::new(),
+                }));
             }
         }
     }
@@ -406,7 +811,7 @@ fn startup_folders() -> Vec<AutorunEntry> {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| file_name.clone());
             let windows_system = is_windows_system_path(&path);
-            out.push(AutorunEntry {
+            out.push(finalize_entry(AutorunEntry {
                 name,
                 kind: kind.to_string(),
                 command: path.to_string_lossy().to_string(),
@@ -414,7 +819,9 @@ fn startup_folders() -> Vec<AutorunEntry> {
                 enabled: true,
                 target: Some(path.to_string_lossy().to_string()),
                 windows_system,
-            });
+                risk: AutorunRisk::Low,
+                risk_reasons: Vec::new(),
+            }));
         }
     }
     out
@@ -496,7 +903,7 @@ fn scheduled_tasks() -> Vec<AutorunEntry> {
         // If the task command no longer resolves, opening the task XML file
         // itself is still useful.
         let target = command_target.or_else(|| Some(path.to_path_buf()));
-        out.push(AutorunEntry {
+        out.push(finalize_entry(AutorunEntry {
             name: name.clone(),
             kind: "Scheduled task".to_string(),
             command,
@@ -504,7 +911,9 @@ fn scheduled_tasks() -> Vec<AutorunEntry> {
             enabled,
             target: target.map(|p| p.to_string_lossy().to_string()),
             windows_system,
-        });
+            risk: AutorunRisk::Low,
+            risk_reasons: Vec::new(),
+        }));
     }
     out
 }
@@ -536,7 +945,7 @@ fn services() -> Vec<AutorunEntry> {
             continue;
         }
         let (target, windows_system) = target_fields(&image);
-        out.push(AutorunEntry {
+        out.push(finalize_entry(AutorunEntry {
             name: display,
             kind: if driver { "Driver" } else { "Service" }.to_string(),
             command: image,
@@ -544,7 +953,9 @@ fn services() -> Vec<AutorunEntry> {
             enabled: true,
             target,
             windows_system,
-        });
+            risk: AutorunRisk::Low,
+            risk_reasons: Vec::new(),
+        }));
     }
     out
 }
@@ -612,6 +1023,8 @@ mod tests {
                 enabled: true,
                 target: None,
                 windows_system: false,
+                risk: AutorunRisk::Low,
+                risk_reasons: Vec::new(),
             },
             AutorunEntry {
                 name: "Driver".to_string(),
@@ -621,6 +1034,8 @@ mod tests {
                 enabled: true,
                 target: None,
                 windows_system: true,
+                risk: AutorunRisk::Low,
+                risk_reasons: Vec::new(),
             },
         ];
         assert_eq!(filtered(&entries, "onedrive"), vec![0]);
@@ -649,5 +1064,96 @@ mod tests {
         assert!(!is_windows_system_path(Path::new(
             r"C:\Program Files\SomeApp\app.exe"
         )));
+    }
+
+    fn entry(name: &str, kind: &str, command: &str, target: Option<&str>) -> AutorunEntry {
+        AutorunEntry {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            command: command.to_string(),
+            location: "HKCU\\Run".to_string(),
+            enabled: true,
+            target: target.map(str::to_string),
+            windows_system: false,
+            risk: AutorunRisk::Low,
+            risk_reasons: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn windows_components_are_trusted() {
+        let mut item = entry(
+            "Security Health",
+            "Run (HKLM)",
+            r"C:\Windows\System32\SecurityHealthSystray.exe",
+            Some(r"C:\Windows\System32\SecurityHealthSystray.exe"),
+        );
+        item.windows_system = true;
+        let (risk, reasons) = assess_entry(&item);
+        assert_eq!(risk, AutorunRisk::Trusted);
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("Windows system")));
+    }
+
+    #[test]
+    fn flags_encoded_powershell_from_temp_as_malicious() {
+        let item = entry(
+            "Windows Update",
+            "Run (HKCU)",
+            r#"powershell -nop -w hidden -enc SQBFAFgAIAAoAE4AZQB3AC0ATwBiAGoAZQBjAHQAIABOAGUAdAAuAFcAZQBiAEMAbABpAGUAbgB0ACkA"#,
+            Some(r"C:\Users\Amin\AppData\Local\Temp\update.exe"),
+        );
+        let (risk, reasons) = assess_entry(&item);
+        assert_eq!(risk, AutorunRisk::High);
+        assert!(reasons.iter().any(|reason| reason.contains("PowerShell")));
+        assert!(reasons.iter().any(|reason| reason.contains("imitate")));
+    }
+
+    #[test]
+    fn a_stale_program_files_entry_stays_low_but_explains_itself() {
+        let item = entry(
+            "Old Startup Helper",
+            "Run (HKCU)",
+            r"C:\Program Files\OldApp\helper.exe",
+            Some(r"C:\Program Files\OldApp\helper.exe"),
+        );
+        let (risk, reasons) = assess_entry(&item);
+        assert_eq!(risk, AutorunRisk::Low);
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("could not be found")));
+    }
+
+    #[test]
+    fn a_missing_target_in_a_user_writable_folder_needs_review() {
+        let item = entry(
+            "Updater",
+            "Run (HKCU)",
+            r"C:\Users\Amin\AppData\Roaming\Updater\run.exe",
+            Some(r"C:\Users\Amin\AppData\Roaming\Updater\run.exe"),
+        );
+        let (risk, reasons) = assess_entry(&item);
+        assert_eq!(risk, AutorunRisk::Review);
+        assert!(reasons
+            .iter()
+            .any(|reason| reason.contains("user-writable")));
+    }
+
+    #[test]
+    fn unquoted_missing_path_with_spaces_is_not_truncated() {
+        let resolved = resolve_command(r"C:\Program Files\Old App\helper.exe --startup");
+        assert_eq!(
+            resolved.as_deref(),
+            Some(Path::new(r"C:\Program Files\Old App\helper.exe"))
+        );
+    }
+
+    #[test]
+    fn builtin_drivers_without_image_are_trusted() {
+        let item = entry("Beep", "Driver", "", None);
+        let (risk, reasons) = assess_entry(&item);
+        assert_eq!(risk, AutorunRisk::Trusted);
+        assert!(reasons.iter().any(|reason| reason.contains("built-in")));
     }
 }

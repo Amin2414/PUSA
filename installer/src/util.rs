@@ -95,13 +95,34 @@ pub fn relaunch_elevated(args: &[String]) -> Result<(), String> {
             dropped.len()
         ));
     }
+    // Keep the launching user's profile folders when UAC hands the setup to
+    // another administrator account, so captured AppData still lands in the
+    // profile that started the setup.
+    let mut profile_args: Vec<String> = Vec::new();
+    for (flag, var) in [
+        ("--pusa-appdata=", "APPDATA"),
+        ("--pusa-localappdata=", "LOCALAPPDATA"),
+        ("--pusa-userprofile=", "USERPROFILE"),
+    ] {
+        if let Ok(value) = std::env::var(var) {
+            if !value.trim().is_empty() && !value.contains('"') {
+                profile_args.push(format!("{flag}{value}"));
+            }
+        }
+    }
     let mut params: Vec<String> = args
         .iter()
         .skip(1)
         .filter(|a| a.as_str() != "--elevated")
         .filter(|a| !a.contains('"'))
+        .filter(|a| {
+            !a.starts_with("--pusa-appdata=")
+                && !a.starts_with("--pusa-localappdata=")
+                && !a.starts_with("--pusa-userprofile=")
+        })
         .map(|a| quote(a))
         .collect();
+    params.extend(profile_args.iter().map(|a| quote(a)));
     params.push("--elevated".to_string());
     let params = params.join(" ");
     let result = unsafe {

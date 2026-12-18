@@ -412,6 +412,18 @@ When the setup installs into a different folder, captured absolute paths in
 registry string values, scheduled-task XML and environment values are rewritten
 to the chosen directory, so shell extensions and App Paths keep working.
 
+**Capture an installed app** with **Also capture AppData (settings)** enabled
+stores the application's folders from `%APPDATA%`, `%LOCALAPPDATA%` and
+`AppData\LocalLow` inside the setup payload. Discovery matches the folder name
+against the display name, registry name, install folder and main executable, so
+applications whose data folder differs from their display name (for example
+`ElectronMail 5.3.11` and `%APPDATA%\electron-mail`) are captured too. The
+installer restores those files into the user profile of the PC where the setup
+runs — not into the program folder — and keeps them when the app is uninstalled.
+When UAC elevates the setup, the profile paths of the account that launched it
+are passed to the elevated process, so the data still lands in that user's
+profile even if a different administrator account is entered.
+
 Both the setup and the uninstaller refuse to touch protected locations: drive
 roots, `%USERPROFILE%`, Desktop, Documents, Downloads, `%ProgramData%`,
 `Program Files`, `%WINDIR%` and `%TEMP%`. Choosing one shows an error and the
@@ -451,6 +463,9 @@ cargo test
   that the embedded `.tap` is recovered without external tools.
 - `legacy_tap_parser_roundtrip` writes a synthetic `.tap` record and verifies
   extraction.
+- `restores_captured_appdata_into_the_user_profile` builds a setup with
+  `_pusa/appdata` payload entries and verifies they land in Roaming, Local and
+  LocalLow, stay out of the install folder and survive uninstall.
 - `backup_roundtrip_restores_an_application_offline` captures a throwaway app
   into a `.psbu`, deletes the source, restores it from the backup alone
   and uninstalls it again.

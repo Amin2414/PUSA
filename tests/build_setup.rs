@@ -126,6 +126,107 @@ fn silent_install_and_uninstall_roundtrip() {
 }
 
 #[test]
+fn restores_captured_appdata_into_the_user_profile() {
+    let root =
+        std::env::temp_dir().join(format!("pusa_appdata_install_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let payload = root.join("payload");
+    fs::create_dir_all(payload.join("_pusa/appdata/Roaming/TestMail")).unwrap();
+    fs::create_dir_all(payload.join("_pusa/appdata/Local/TestMail")).unwrap();
+    fs::create_dir_all(payload.join("_pusa/appdata/LocalLow/TestMail")).unwrap();
+    fs::write(
+        payload.join("_pusa/appdata/Roaming/TestMail/config.json"),
+        "{\"account\":\"saved\"}",
+    )
+    .unwrap();
+    fs::write(
+        payload.join("_pusa/appdata/Local/TestMail/cache.bin"),
+        "local",
+    )
+    .unwrap();
+    fs::write(
+        payload.join("_pusa/appdata/LocalLow/TestMail/low.txt"),
+        "low",
+    )
+    .unwrap();
+    fs::write(payload.join("TestMail.exe"), b"MZ").unwrap();
+
+    let fake_profile = root.join("profile");
+    let fake_roaming = fake_profile.join("AppData").join("Roaming");
+    let fake_local = fake_profile.join("AppData").join("Local");
+    let fake_locallow = fake_profile.join("AppData").join("LocalLow");
+    for dir in [&fake_roaming, &fake_local, &fake_locallow] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    let out = root.join("TestMail_Setup.exe");
+    let install_dir = root.join("installed");
+    let opts = SetupOptions {
+        app_name: "Pusa AppData Test".to_string(),
+        publisher: "Pusa".to_string(),
+        version: "1.0.0.0".to_string(),
+        scope: "user".to_string(),
+        payload_dir: Some(payload),
+        main_exe_rel: Some("TestMail.exe".to_string()),
+        out_exe: out.clone(),
+        ..Default::default()
+    };
+    let log: core::Log = Arc::new(|_| {});
+    setup::build_setup(opts, &log).expect("build_setup failed");
+
+    let status = std::process::Command::new(&out)
+        .env("APPDATA", &fake_roaming)
+        .env("LOCALAPPDATA", &fake_local)
+        .env("USERPROFILE", &fake_profile)
+        .arg("/S")
+        .arg(format!("/D={}", install_dir.display()))
+        .status()
+        .expect("cannot run the generated setup");
+    assert!(status.success(), "silent install failed");
+
+    assert_eq!(
+        fs::read_to_string(fake_roaming.join("TestMail").join("config.json")).unwrap(),
+        "{\"account\":\"saved\"}"
+    );
+    assert_eq!(
+        fs::read_to_string(fake_local.join("TestMail").join("cache.bin")).unwrap(),
+        "local"
+    );
+    assert_eq!(
+        fs::read_to_string(fake_locallow.join("TestMail").join("low.txt")).unwrap(),
+        "low"
+    );
+    assert!(
+        !install_dir.join("_pusa").join("appdata").exists(),
+        "AppData must not be extracted into the program folder"
+    );
+
+    let status = std::process::Command::new(install_dir.join("Uninstall.exe"))
+        .env("APPDATA", &fake_roaming)
+        .env("LOCALAPPDATA", &fake_local)
+        .env("USERPROFILE", &fake_profile)
+        .arg("/S")
+        .status()
+        .expect("cannot run the uninstaller");
+    assert!(status.success(), "silent uninstall failed");
+    let mut removed = false;
+    for _ in 0..120 {
+        if !install_dir.exists() {
+            removed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(removed, "the uninstaller did not remove the install folder");
+    assert!(
+        fake_roaming.join("TestMail").join("config.json").is_file(),
+        "uninstall must keep the user's AppData"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn refuses_protected_install_folder() {
     let root = std::env::temp_dir().join(format!("pusa_guard_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);

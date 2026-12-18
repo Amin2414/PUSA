@@ -1717,6 +1717,181 @@ fn copy_tree(src: &Path, dst: &Path, log: &Log) -> bool {
     ok
 }
 
+// ------------------------------------------------------------- AppData files
+
+fn normalize_appdata_name(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Application identity without trailing version numbers or installer-style
+/// suffixes, so `ElectronMail 5.3.11 (x64 edition)` becomes `electronmail`.
+fn appdata_identity(text: &str) -> String {
+    let mut tokens: Vec<String> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .map(normalize_appdata_name)
+        .filter(|token| !token.is_empty())
+        .collect();
+    while let Some(last) = tokens.last() {
+        let is_version = last.chars().all(|c| c.is_ascii_digit())
+            || matches!(
+                last.as_str(),
+                "x64"
+                    | "x86"
+                    | "x32"
+                    | "win64"
+                    | "win32"
+                    | "edition"
+                    | "version"
+                    | "setup"
+                    | "installer"
+            );
+        if is_version {
+            tokens.pop();
+        } else {
+            break;
+        }
+    }
+    tokens.concat()
+}
+
+fn appdata_candidates(app: &str, info: &AppInfo, main_exe: Option<&str>) -> Vec<String> {
+    let mut sources = vec![app.to_string(), info.name.clone()];
+    let install = info.install_location.trim().trim_matches('"');
+    if !install.is_empty() {
+        if let Some(leaf) = Path::new(install)
+            .file_name()
+            .and_then(|name| name.to_str())
+        {
+            sources.push(leaf.to_string());
+        }
+    }
+    if let Some(exe) = main_exe {
+        if let Some(stem) = Path::new(exe).file_stem().and_then(|name| name.to_str()) {
+            sources.push(stem.to_string());
+        }
+    }
+    let mut candidates: Vec<String> = sources
+        .iter()
+        .flat_map(|source| {
+            let normalized = normalize_appdata_name(source);
+            let identity = appdata_identity(source);
+            [identity, normalized]
+        })
+        .filter(|candidate| candidate.len() >= 3)
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    candidates
+}
+
+fn appdata_folder_matches(folder: &str, candidates: &[String]) -> bool {
+    let norm = normalize_appdata_name(folder);
+    if norm.len() < 3 {
+        return false;
+    }
+    for candidate in candidates {
+        if norm == *candidate {
+            return true;
+        }
+        let (short, long) = if norm.len() <= candidate.len() {
+            (&norm, candidate)
+        } else {
+            (candidate, &norm)
+        };
+        // Accept `electron-mail` for `ElectronMail 5.3.11` (or the reverse)
+        // but reject short vendor prefixes such as `Google` for `Google Drive`.
+        if short.len() >= 6
+            && long.starts_with(short.as_str())
+            && short.len() * 100 >= long.len() * 75
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Top-level AppData folders that belong to the captured application. Matching
+/// is name-based because installers commonly pick a folder name that differs
+/// from the display name (`ElectronMail 5.3.11` -> `electron-mail`).
+fn discover_appdata_folders(
+    app: &str,
+    info: &AppInfo,
+    main_exe: Option<&str>,
+    roots: &[(&str, PathBuf)],
+) -> Vec<(String, PathBuf)> {
+    let candidates = appdata_candidates(app, info, main_exe);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for (kind, root) in roots {
+        let Ok(entries) = fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if crate::leftovers::is_protected_appdata_name(name) {
+                continue;
+            }
+            if appdata_folder_matches(name, &candidates) {
+                found.push(((*kind).to_string(), path));
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        a.1.to_string_lossy()
+            .to_lowercase()
+            .cmp(&b.1.to_string_lossy().to_lowercase())
+    });
+    found.dedup_by(|a, b| {
+        a.0.eq_ignore_ascii_case(&b.0)
+            && a.1
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.1.to_string_lossy())
+    });
+    found
+}
+
+fn appdata_roots() -> Vec<(&'static str, PathBuf)> {
+    let mut roots = Vec::new();
+    if let Ok(base) = env::var("APPDATA") {
+        if !base.trim().is_empty() {
+            roots.push(("Roaming", PathBuf::from(base)));
+        }
+    }
+    if let Ok(base) = env::var("LOCALAPPDATA") {
+        if !base.trim().is_empty() {
+            roots.push(("Local", PathBuf::from(base)));
+        }
+    }
+    if let Ok(profile) = env::var("USERPROFILE") {
+        if !profile.trim().is_empty() {
+            roots.push((
+                "LocalLow",
+                PathBuf::from(profile).join("AppData").join("LocalLow"),
+            ));
+        }
+    }
+    roots
+}
+
+fn appdata_display(kind: &str, name: &str) -> String {
+    match kind {
+        "Roaming" => format!("%APPDATA%\\{}", name),
+        "Local" => format!("%LOCALAPPDATA%\\{}", name),
+        _ => format!("%USERPROFILE%\\AppData\\LocalLow\\{}", name),
+    }
+}
+
 fn copy_into(src: &str, payload: &Path, rel_name: &str, log: &Log, copied: &mut usize) {
     if src.is_empty() || !Path::new(src).is_dir() {
         return;
@@ -1824,27 +1999,37 @@ pub fn capture_app(
         copy_into(&loc, &payload, ".", log, &mut copied);
     });
 
-    let app_name_safe = clean_reg_text(&app);
+    let main_exe = detect_main_exe(app_info, if loc.is_empty() { None } else { Some(&loc) });
+    let main_rel = main_exe.as_deref().and_then(|exe| {
+        if !loc.is_empty() && Path::new(exe).is_absolute() {
+            core::rel_if_inside(Path::new(&loc), Path::new(exe))
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        } else {
+            None
+        }
+    });
+
     if include_appdata {
+        let roots = appdata_roots();
+        let folders = discover_appdata_folders(&app, app_info, main_exe.as_deref(), &roots);
         progress::scope("Collecting AppData", 0.40, 0.12, || {
-            for (var, rel) in [
-                ("APPDATA", "AppData\\Roaming"),
-                ("LOCALAPPDATA", "AppData\\Local"),
-            ] {
-                if let Ok(base) = env::var(var) {
-                    if base.is_empty() {
-                        continue;
-                    }
-                    let cand = Path::new(&base).join(&app_name_safe);
-                    if cand.is_dir() {
-                        copy_into(
-                            &cand.to_string_lossy(),
-                            &payload,
-                            &format!("{}\\{}", rel, app_name_safe),
-                            log,
-                            &mut copied,
-                        );
-                    }
+            if folders.is_empty() {
+                log("No matching AppData folder was found for this application.");
+            }
+            for (kind, path) in &folders {
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let rel = format!("_pusa\\appdata\\{}\\{}", kind, name);
+                let display = appdata_display(kind, name);
+                log(&format!(
+                    "Copying AppData {} -> {}",
+                    path.display(),
+                    display
+                ));
+                let dst = payload.join(&rel);
+                if copy_tree(path, &dst, log) {
+                    copied += 1;
                 }
             }
         });
@@ -1904,16 +2089,6 @@ pub fn capture_app(
                 .to_string(),
         );
     }
-
-    let main_exe = detect_main_exe(app_info, if loc.is_empty() { None } else { Some(&loc) });
-    let main_rel = main_exe.as_deref().and_then(|exe| {
-        if !loc.is_empty() && Path::new(exe).is_absolute() {
-            core::rel_if_inside(Path::new(&loc), Path::new(exe))
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        } else {
-            None
-        }
-    });
 
     let services = if loc.is_empty() {
         Vec::new()
@@ -2047,6 +2222,66 @@ mod tests {
         let (exe, args) = split_image_path(r#""C:\Program Files\X\svc.exe" -k run"#);
         assert_eq!(exe, r"C:\Program Files\X\svc.exe");
         assert_eq!(args, "-k run");
+    }
+
+    #[test]
+    fn appdata_identity_ignores_versions_and_installer_words() {
+        assert_eq!(appdata_identity("ElectronMail 5.3.11"), "electronmail");
+        assert_eq!(appdata_identity("7-Zip 26.03 (x64 edition)"), "7zip");
+        assert_eq!(appdata_identity("My Tool Setup"), "mytool");
+    }
+
+    #[test]
+    fn matches_appdata_folder_names_but_not_vendor_prefixes() {
+        let info = AppInfo::default();
+        let electron = appdata_candidates("ElectronMail 5.3.11", &info, None);
+        assert!(appdata_folder_matches("electron-mail", &electron));
+        assert!(appdata_folder_matches("ElectronMail", &electron));
+        assert!(!appdata_folder_matches("electron", &electron));
+
+        let drive = appdata_candidates("Google Drive", &info, None);
+        assert!(!appdata_folder_matches("Google", &drive));
+
+        let telegram = appdata_candidates("Telegram Desktop", &info, None);
+        assert!(appdata_folder_matches("TelegramDesktop", &telegram));
+        assert!(appdata_folder_matches("Telegram Desktop", &telegram));
+    }
+
+    #[test]
+    fn discovers_appdata_folders_across_roaming_local_and_locallow() {
+        let root = std::env::temp_dir().join(format!("pusa_appdata_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let roaming = root.join("Roaming");
+        let local = root.join("Local");
+        let locallow = root.join("LocalLow");
+        fs::create_dir_all(roaming.join("electron-mail")).unwrap();
+        fs::create_dir_all(roaming.join("Microsoft")).unwrap();
+        fs::create_dir_all(local.join("electron-mail")).unwrap();
+        fs::create_dir_all(locallow.join("electron-mail")).unwrap();
+
+        let info = AppInfo {
+            name: "ElectronMail 5.3.11".to_string(),
+            install_location: r"C:\Program Files\ElectronMail 5.3.11".to_string(),
+            ..Default::default()
+        };
+        let roots = vec![
+            ("Roaming", roaming),
+            ("Local", local),
+            ("LocalLow", locallow),
+        ];
+        let found = discover_appdata_folders(
+            "ElectronMail 5.3.11",
+            &info,
+            Some(r"C:\Program Files\ElectronMail 5.3.11\electron-mail.exe"),
+            &roots,
+        );
+        let mut kinds: Vec<&str> = found.iter().map(|(kind, _)| kind.as_str()).collect();
+        kinds.sort();
+        assert_eq!(kinds, vec!["Local", "LocalLow", "Roaming"]);
+        assert!(found
+            .iter()
+            .all(|(_, path)| path.ends_with("electron-mail")));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

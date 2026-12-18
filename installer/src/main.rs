@@ -38,6 +38,7 @@ fn main() {
 fn run() -> i32 {
     trace::start();
     let args: Vec<String> = std::env::args().collect();
+    let _ = PROFILE_DIRS.set(ProfileDirs::from_args(&args));
 
     // `--purge <dir>` runs from a temporary copy so the install directory can
     // be removed even while the original uninstaller is still shutting down.
@@ -490,6 +491,7 @@ fn extract_zip(zip_bytes: &[u8], dir: &Path, progress: &ui::Progress) -> Result<
         .map_err(|e| format!("Cannot read embedded payload: {}", e))?;
     let total = archive.len() as u64;
     progress.set_total(total);
+    let mut appdata_files = 0u64;
 
     for i in 0..archive.len() {
         let mut entry = archive
@@ -498,7 +500,29 @@ fn extract_zip(zip_bytes: &[u8], dir: &Path, progress: &ui::Progress) -> Result<
         let rel = entry
             .enclosed_name()
             .ok_or_else(|| format!("Illegal payload path: {}", entry.name()))?;
-        let out = dir.join(&rel);
+        let appdata = appdata_parts(&rel);
+        if appdata.is_none() && is_appdata_path(&rel) {
+            // Folder entry for `_pusa/appdata` or one of its roots. Files
+            // below it create the matching folders in the user profile, so
+            // never recreate `_pusa` itself inside the install folder.
+            progress.set_done(i as u64 + 1, total);
+            continue;
+        }
+        let out = if let Some((kind, rest)) = &appdata {
+            match appdata_target(kind, rest) {
+                Some(target) => target,
+                None => {
+                    trace::log(&format!(
+                        "skipping AppData entry {} (profile folder not available)",
+                        rel.display()
+                    ));
+                    progress.set_done(i as u64 + 1, total);
+                    continue;
+                }
+            }
+        } else {
+            dir.join(&rel)
+        };
         if entry.is_dir() {
             util::create_dir_all(&out)?;
         } else {
@@ -510,10 +534,106 @@ fn extract_zip(zip_bytes: &[u8], dir: &Path, progress: &ui::Progress) -> Result<
             std::io::copy(&mut entry, &mut file)
                 .map_err(|e| format!("Cannot write {}: {}", out.display(), e))?;
             let _ = file.flush();
+            if appdata.is_some() {
+                appdata_files += 1;
+            }
         }
         progress.set_done(i as u64 + 1, total);
     }
+    if appdata_files > 0 {
+        trace::log(&format!(
+            "restored {} AppData file(s) into the user profile",
+            appdata_files
+        ));
+    }
     Ok(())
+}
+
+fn is_appdata_path(rel: &Path) -> bool {
+    let mut parts = rel.components();
+    matches!(
+        (
+            parts.next().and_then(|c| c.as_os_str().to_str()),
+            parts.next().and_then(|c| c.as_os_str().to_str()),
+        ),
+        (Some(first), Some(second))
+            if first.eq_ignore_ascii_case("_pusa") && second.eq_ignore_ascii_case("appdata")
+    )
+}
+
+/// Captured user data is stored under `_pusa/appdata/<Roaming|Local|LocalLow>`
+/// and belongs in the installing user's profile, not in the install folder.
+fn appdata_parts(rel: &Path) -> Option<(String, PathBuf)> {
+    if !is_appdata_path(rel) {
+        return None;
+    }
+    let mut parts = rel.components().skip(2);
+    let kind = parts.next()?.as_os_str().to_str()?.to_lowercase();
+    let rest: PathBuf = parts.collect();
+    if rest.as_os_str().is_empty() {
+        return None;
+    }
+    Some((kind, rest))
+}
+
+/// Profile folders captured AppData is restored into. Usually taken from the
+/// process environment, but an elevated setup keeps the paths of the account
+/// that launched it through hidden `--pusa-*` arguments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProfileDirs {
+    appdata: Option<PathBuf>,
+    localappdata: Option<PathBuf>,
+    locallow: Option<PathBuf>,
+}
+
+static PROFILE_DIRS: std::sync::OnceLock<ProfileDirs> = std::sync::OnceLock::new();
+
+impl ProfileDirs {
+    fn from_args(args: &[String]) -> Self {
+        let value = |flag: &str| {
+            args.iter()
+                .find_map(|a| a.strip_prefix(flag))
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        let override_appdata = value("--pusa-appdata=");
+        let override_local = value("--pusa-localappdata=");
+        let override_profile = value("--pusa-userprofile=");
+        let env_dir = |var: &str| {
+            std::env::var(var)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            appdata: override_appdata.or_else(|| env_dir("APPDATA")),
+            localappdata: override_local.or_else(|| env_dir("LOCALAPPDATA")),
+            locallow: override_profile
+                .or_else(|| env_dir("USERPROFILE"))
+                .map(|profile| profile.join("AppData").join("LocalLow")),
+        }
+    }
+
+    fn current() -> Self {
+        Self::from_args(&[])
+    }
+
+    fn target(&self, kind: &str, rest: &Path) -> Option<PathBuf> {
+        let base = match kind {
+            "roaming" => self.appdata.as_ref()?,
+            "local" => self.localappdata.as_ref()?,
+            "locallow" => self.locallow.as_ref()?,
+            _ => return None,
+        };
+        Some(base.join(rest))
+    }
+}
+
+fn appdata_target(kind: &str, rest: &Path) -> Option<PathBuf> {
+    PROFILE_DIRS
+        .get_or_init(ProfileDirs::current)
+        .target(kind, rest)
 }
 
 fn write_uninstaller(manifest: &Manifest, dir: &Path) -> Result<(), String> {
@@ -548,7 +668,8 @@ fn app_subfolder(app_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::app_subfolder;
+    use super::{app_subfolder, appdata_parts, is_appdata_path, ProfileDirs};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn app_folder_is_sanitized() {
@@ -556,5 +677,59 @@ mod tests {
         assert_eq!(app_subfolder(r"My/App: X"), "MyApp X");
         assert_eq!(app_subfolder("..."), "Application");
         assert_eq!(app_subfolder("  .hidden. "), "hidden");
+    }
+
+    #[test]
+    fn recognises_captured_appdata_entries() {
+        let (kind, rest) =
+            appdata_parts(Path::new("_pusa/appdata/Roaming/electron-mail/config.json")).unwrap();
+        assert_eq!(kind, "roaming");
+        assert_eq!(rest, Path::new("electron-mail/config.json"));
+
+        let (kind, rest) = appdata_parts(Path::new("_pusa/appdata/LocalLow/App/data.bin")).unwrap();
+        assert_eq!(kind, "locallow");
+        assert_eq!(rest, Path::new("App/data.bin"));
+
+        assert!(appdata_parts(Path::new("AppData/Roaming/App/config.json")).is_none());
+        assert!(appdata_parts(Path::new("_pusa/appdata/Roaming")).is_none());
+        assert!(appdata_parts(Path::new("_pusa/tasks/task.xml")).is_none());
+        assert!(is_appdata_path(Path::new("_pusa/appdata")));
+        assert!(is_appdata_path(Path::new("_pusa/appdata/Roaming")));
+        assert!(!is_appdata_path(Path::new("_pusa/tasks")));
+    }
+
+    #[test]
+    fn elevated_setup_uses_the_launching_users_profile_folders() {
+        let args: Vec<String> = [
+            "setup.exe",
+            "/S",
+            "--pusa-appdata=C:\\Users\\Amin\\AppData\\Roaming",
+            "--pusa-localappdata=C:\\Users\\Amin\\AppData\\Local",
+            "--pusa-userprofile=C:\\Users\\Amin",
+            "--elevated",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let dirs = ProfileDirs::from_args(&args);
+        assert_eq!(
+            dirs.target("roaming", Path::new("electron-mail/config.json")),
+            Some(PathBuf::from(
+                r"C:\Users\Amin\AppData\Roaming\electron-mail\config.json"
+            ))
+        );
+        assert_eq!(
+            dirs.target("local", Path::new("electron-mail/Cache/data_0")),
+            Some(PathBuf::from(
+                r"C:\Users\Amin\AppData\Local\electron-mail\Cache\data_0"
+            ))
+        );
+        assert_eq!(
+            dirs.target("locallow", Path::new("App/data.bin")),
+            Some(PathBuf::from(
+                r"C:\Users\Amin\AppData\LocalLow\App\data.bin"
+            ))
+        );
+        assert!(dirs.target("unknown", Path::new("App/data.bin")).is_none());
     }
 }

@@ -19,6 +19,18 @@ use crate::settings;
 use crate::shell_open;
 use crate::theme::{self, ThemeKind};
 use crate::unpack;
+use crate::update;
+
+/// Background state for the GitHub update check.
+enum UpdateState {
+    Checking,
+    Idle,
+    Available(update::Release),
+    Downloading(update::Release),
+    /// The setup has been downloaded and is being launched.
+    Installing,
+    Failed(String),
+}
 
 enum Msg {
     Log {
@@ -54,6 +66,11 @@ enum Msg {
     },
     Autoruns {
         result: Result<Vec<AutorunEntry>, String>,
+    },
+    UpdateChecked(Result<Option<update::Release>, String>),
+    UpdateDownloaded {
+        release: update::Release,
+        result: Result<PathBuf, String>,
     },
 }
 
@@ -157,6 +174,11 @@ pub struct PusaApp {
     /// Number of times each feature's main action button was pressed,
     /// persisted in settings.
     tab_usage: [u64; 5],
+    /// Latest release check and download progress.
+    update_state: UpdateState,
+    /// Set when the user presses "Later" on the update banner; a manual check
+    /// in Settings brings the banner back.
+    update_banner_hidden: bool,
     tab_anim_start: Option<f64>,
     tab_anim_dir: f32,
     opened_at: Option<f64>,
@@ -350,6 +372,7 @@ impl PusaApp {
             desktop_dir()
         };
         let backup_out = default_backup_path_in(&start_dir);
+        update::cleanup_downloads();
         let mut app = Self {
             current,
             tab_order,
@@ -357,6 +380,8 @@ impl PusaApp {
             tab_display,
             sort_tabs_by_usage,
             tab_usage,
+            update_state: UpdateState::Checking,
+            update_banner_hidden: false,
             tab_anim_start: None,
             tab_anim_dir: 1.0,
             opened_at: None,
@@ -378,7 +403,7 @@ impl PusaApp {
             t2_folder: String::new(),
             t2_app: String::new(),
             t2_scope: "user".to_string(),
-            t2_out: start_dir.clone(),
+            t2_out: desktop_dir(),
             cap_appdata: true,
             cap_reg: true,
             cap_shortcuts: true,
@@ -450,6 +475,17 @@ impl PusaApp {
         // Sweep the registry on a worker thread so the window paints
         // immediately even on a slow machine.
         app.start_app_scan(false);
+        // The first visible tab may already be Registry & AppData or Autoruns
+        // (for example after adaptive ordering). No tab switch happens in that
+        // case, so start its scan here as well.
+        match app.current {
+            Feature::Leftovers => app.start_leftover_scan(),
+            Feature::Autoruns => app.start_autorun_scan(),
+            _ => {}
+        }
+        // Check GitHub in the background; a slow or offline network must not
+        // delay the window or the first scan.
+        app.start_update_check();
         // Point `.psbu` at the running executable and install the backup icon,
         // so double-clicking a backup always opens this build. Successful
         // registration stays silent; only problems are worth reporting.
@@ -759,6 +795,7 @@ impl PusaApp {
                                     changed = true;
                                     tabs_changed = true;
                                 }
+                                self.update_settings_section(ui);
                             },
                         );
                     });
@@ -855,17 +892,6 @@ impl PusaApp {
         }
     }
 
-    /// Folder the output fields start from: the remembered folder while it
-    /// still exists, otherwise the Desktop.
-    fn output_dir(&self) -> String {
-        let saved = self.last_dir.trim();
-        if !saved.is_empty() && Path::new(saved).is_dir() {
-            saved.to_string()
-        } else {
-            desktop_dir()
-        }
-    }
-
     /// Remember the parent of an output file typed by hand.
     fn remember_output_dir(&mut self, output: &str) {
         let text = output.trim();
@@ -926,10 +952,14 @@ impl PusaApp {
             let now = ui.input(|i| i.time);
             match self.current {
                 Feature::Leftovers => {
+                    self.clear_log_panel();
                     self.start_app_scan(true);
                     self.start_leftover_scan();
                 }
-                Feature::Autoruns => self.start_autorun_scan(),
+                Feature::Autoruns => {
+                    self.clear_log_panel();
+                    self.start_autorun_scan();
+                }
                 _ => self.refresh_apps(now),
             }
         }
@@ -1274,6 +1304,250 @@ impl PusaApp {
         self.log_error_for(self.current, title, text);
     }
 
+    /// Empty the visible log panel for the current tab. The log file on disk
+    /// keeps its history; only the panel is refreshed/cleared.
+    fn clear_log_panel(&mut self) {
+        self.tab_logs[self.current.index()].clear();
+        self.log_text.clear();
+        self.log_display.clear();
+        self.log_galley = None;
+        self.log_wipe = false;
+    }
+
+    /// Ask GitHub for the newest release on a worker thread. Called at
+    /// startup and from the Settings "Check for updates" button.
+    fn start_update_check(&mut self) {
+        self.update_state = UpdateState::Checking;
+        self.update_banner_hidden = false;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::UpdateChecked(update::check_latest()));
+        });
+    }
+
+    /// Download the setup of the available release to a temp folder and
+    /// install it in place over the folder that holds the running PUSA.
+    fn start_update_download(&mut self) {
+        let UpdateState::Available(release) = &self.update_state else {
+            return;
+        };
+        let release = release.clone();
+        let Some(url) = release.setup_url.clone() else {
+            let _ = shell_open::open_url(&release.html_url);
+            return;
+        };
+        self.update_state = UpdateState::Downloading(release.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let dest = update::download_dir().join(format!(
+                "PUSA_Setup_{}.exe",
+                core::sanitize_name(&release.version)
+            ));
+            let result = update::download(&url, &dest).map(|_| dest);
+            let _ = tx.send(Msg::UpdateDownloaded { release, result });
+        });
+    }
+
+    /// Banner shown under the tab strip when a newer release is available or
+    /// its download is in progress.
+    fn update_banner(&mut self, ui: &mut egui::Ui) {
+        let visible = !self.update_banner_hidden
+            && matches!(
+                self.update_state,
+                UpdateState::Available(_) | UpdateState::Downloading(_) | UpdateState::Installing
+            );
+        if !visible {
+            return;
+        }
+        let mut download = false;
+        let mut notes = false;
+        let mut hide = false;
+        let (fill, stroke) = theme::tab_strip_colors(self.theme);
+        egui::Frame::new()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0, stroke))
+            .corner_radius(8)
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| match &self.update_state {
+                UpdateState::Available(release) => {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "PUSA {} is available (installed: v{}).",
+                                release.version,
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .strong(),
+                        );
+                        if release.setup_url.is_some() {
+                            if animated_button(
+                                ui,
+                                true,
+                                Some(true),
+                                egui::Button::new("Download & install"),
+                            )
+                            .on_hover_text(
+                                "Download the new setup and install it over this copy. \
+                                 Your settings and captured backups are kept.",
+                            )
+                            .clicked()
+                            {
+                                download = true;
+                            }
+                        } else if animated_button(
+                            ui,
+                            true,
+                            Some(true),
+                            egui::Button::new("Open release page"),
+                        )
+                        .clicked()
+                        {
+                            notes = true;
+                        }
+                        if animated_button(ui, true, None, egui::Button::new("Release notes"))
+                            .clicked()
+                        {
+                            notes = true;
+                        }
+                        if animated_button(ui, true, None, egui::Button::new("Later")).clicked() {
+                            hide = true;
+                        }
+                    });
+                }
+                UpdateState::Downloading(release) => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Downloading PUSA {}...", release.version));
+                    });
+                }
+                UpdateState::Installing => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Starting the updater...");
+                    });
+                }
+                _ => {}
+            });
+        if download {
+            self.start_update_download();
+        }
+        if notes {
+            let url = match &self.update_state {
+                UpdateState::Available(release) if release.setup_url.is_some() => {
+                    release.html_url.clone()
+                }
+                UpdateState::Available(release) => release.html_url.clone(),
+                _ => update::releases_url(),
+            };
+            if let Err(e) = shell_open::open_url(&url) {
+                error_dialog("Cannot open the release page", &e);
+            }
+        }
+        if hide {
+            self.update_banner_hidden = true;
+        }
+        ui.add_space(6.0);
+    }
+
+    /// "Updates" block inside the Settings panel: current version, status and
+    /// buttons to check again or install the available release.
+    fn update_settings_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("Updates").strong());
+        ui.label(
+            egui::RichText::new(format!("Installed version: v{}", env!("CARGO_PKG_VERSION")))
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+        let mut check = false;
+        let mut download = false;
+        let mut notes = false;
+        match &self.update_state {
+            UpdateState::Checking => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Checking GitHub for updates...");
+                });
+            }
+            UpdateState::Idle => {
+                ui.label("PUSA is up to date.");
+                if animated_button(ui, true, None, egui::Button::new("Check for updates")).clicked()
+                {
+                    check = true;
+                }
+            }
+            UpdateState::Failed(e) => {
+                ui.label(format!("Could not check for updates: {}", e));
+                if animated_button(ui, true, None, egui::Button::new("Check again")).clicked() {
+                    check = true;
+                }
+            }
+            UpdateState::Available(release) => {
+                ui.label(
+                    egui::RichText::new(format!("PUSA {} is available.", release.version)).strong(),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Download & install updates this copy in place; no need to uninstall \
+                         the old version first. Settings and backups are kept.",
+                    )
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+                );
+                ui.horizontal(|ui| {
+                    if release.setup_url.is_some() {
+                        if animated_button(
+                            ui,
+                            true,
+                            Some(true),
+                            egui::Button::new("Download & install"),
+                        )
+                        .clicked()
+                        {
+                            download = true;
+                        }
+                    }
+                    if animated_button(ui, true, None, egui::Button::new("Release notes")).clicked()
+                    {
+                        notes = true;
+                    }
+                    if animated_button(ui, true, None, egui::Button::new("Check again")).clicked() {
+                        check = true;
+                    }
+                });
+            }
+            UpdateState::Downloading(release) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Downloading PUSA {}...", release.version));
+                });
+            }
+            UpdateState::Installing => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Starting the updater...");
+                });
+            }
+        }
+        if check {
+            self.start_update_check();
+        }
+        if download {
+            self.start_update_download();
+        }
+        if notes {
+            let url = match &self.update_state {
+                UpdateState::Available(release) => release.html_url.clone(),
+                _ => update::releases_url(),
+            };
+            if let Err(e) = shell_open::open_url(&url) {
+                error_dialog("Cannot open the release page", &e);
+            }
+        }
+    }
+
     /// Drop the current selection, rewind the log and start the app-list
     /// collapse/grow animation; the actual rescan runs on a worker thread.
     /// With animations disabled the rescan also happens in the background, so
@@ -1446,7 +1720,9 @@ impl PusaApp {
         self.selected = Some(idx);
         let a = self.apps[idx].clone();
         self.t2_app = a.name.clone();
-        self.t2_out = self.output_dir();
+        // Captured setups go to the Desktop by default. Browse... can still
+        // choose another folder for the current capture.
+        self.t2_out = desktop_dir();
         let folder = capture::guess_install_folder(&a);
         self.t2_folder = folder.clone();
         let low = folder.to_lowercase();
@@ -3453,6 +3729,31 @@ impl PusaApp {
                         }
                     }
                 }
+                Msg::UpdateChecked(result) => match result {
+                    Ok(Some(release)) => {
+                        self.update_state = UpdateState::Available(release);
+                    }
+                    Ok(None) => self.update_state = UpdateState::Idle,
+                    Err(e) => self.update_state = UpdateState::Failed(e),
+                },
+                Msg::UpdateDownloaded { release, result } => match result {
+                    Ok(path) => {
+                        self.update_state = UpdateState::Installing;
+                        match launch_update(&path) {
+                            Ok(()) => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(e) => {
+                                self.update_state = UpdateState::Available(release);
+                                error_dialog("Update could not be started", &e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.update_state = UpdateState::Available(release);
+                        error_dialog("Update download failed", &e);
+                    }
+                },
             }
         }
     }
@@ -3473,6 +3774,12 @@ impl eframe::App for PusaApp {
         // Icon decoding runs on a worker; poll until the visible ones arrive.
         if !self.icon_pending.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
+        }
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Installing
+        ) {
+            ui.ctx().request_repaint_after(Duration::from_millis(150));
         }
 
         self.animate_list(now);
@@ -3711,6 +4018,7 @@ impl eframe::App for PusaApp {
                 });
             ui.add_space(6.0);
             ui.separator();
+            self.update_banner(ui);
 
             let tab_t = self
                 .tab_anim_start
@@ -4113,6 +4421,26 @@ fn open_autorun_location(entry: &AutorunEntry) -> Result<(), String> {
         }
     }
     Err(format!("no file location found for {}", entry.name))
+}
+
+/// Launch the downloaded update setup silently with `/S` and install it over
+/// the folder that holds the running PUSA executable. The setup closes the
+/// running application before replacing its files.
+fn launch_update(setup: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate the running PUSA executable: {}", e))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "cannot determine the PUSA install folder".to_string())?;
+    std::process::Command::new(setup)
+        .arg("/S")
+        .arg(format!("/D={}", dir.display()))
+        .creation_flags(DETACHED_PROCESS)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot start {}: {}", setup.display(), e))
 }
 
 fn desktop_dir() -> String {

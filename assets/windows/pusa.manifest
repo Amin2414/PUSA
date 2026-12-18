@@ -2,11 +2,12 @@
 <!--
   Application manifest for the PickUsSomeApp GUI.
 
-  `asInvoker` is deliberate: the GUI itself never needs administrator rights,
-  and the manifest stops Windows' installer-detection heuristic from treating
-  a downloaded executable as an installer and raising a surprise UAC prompt.
-  Declaring Windows 10/11 compatibility and per-monitor DPI keeps the window
-  crisp and prevents the legacy compatibility shims from being applied.
+  `requireAdministrator` is deliberate: PUSA reads machine-wide registry
+  hives, restores captured registry data, writes Program Files installs and
+  updates its own installation. Asking for elevation once at launch avoids
+  surprising half-finished operations later. Declaring Windows 10/11
+  compatibility and per-monitor DPI keeps the window crisp and prevents the
+  legacy compatibility shims from being applied.
 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
@@ -18,7 +19,7 @@
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
     <security>
       <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+        <requestedExecutionLevel level="requireAdministrator" uiAccess="false"/>
       </requestedPrivileges>
     </security>
   </trustInfo>

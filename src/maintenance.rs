@@ -217,9 +217,9 @@ pub fn refresh_setup_file(setup_path: &Path, work: &Path) -> Result<bool, String
         return Ok(false);
     }
 
-    // The old setup already carries the application icon, so it can be copied
-    // onto the refreshed stub without touching the payload ZIP.
-    let new_stub = icon_embed::with_application_icon(setup::stub_bytes(), setup_path, work)
+    // Replace the old setup's icon with the grayscale PUSA icon used by every
+    // captured setup, without touching the payload ZIP.
+    let new_stub = icon_embed::with_pusa_icon(setup::stub_bytes(), work)
         .unwrap_or_else(|_| setup::stub_bytes().to_vec());
 
     let stamp = std::time::SystemTime::now()
@@ -279,21 +279,11 @@ fn stub_is_current(data: &[u8], stub_len: usize) -> bool {
             .any(|window| window == STUB_CLEANUP_MARKER)
 }
 
-/// Build the current stub with the application icon when it is available, so
-/// Apps & features keeps showing the captured app's icon.
-fn current_stub(dir: &Path, manifest: &Manifest) -> Vec<u8> {
-    let source = [manifest.icon_rel.as_str(), manifest.exe_rel.as_str()]
-        .into_iter()
-        .filter(|rel| !rel.trim().is_empty())
-        .map(|rel| dir.join(rel))
-        .find(|candidate| candidate.is_file());
-    if let Some(source) = source {
-        let work = core::workflow_dir("uninstallers");
-        if let Ok(stub) = icon_embed::with_application_icon(setup::stub_bytes(), &source, &work) {
-            return stub;
-        }
-    }
-    setup::stub_bytes().to_vec()
+/// Build the current stub with the grayscale PUSA icon.
+fn current_stub(_dir: &Path, _manifest: &Manifest) -> Vec<u8> {
+    let work = core::workflow_dir("uninstallers");
+    icon_embed::with_pusa_icon(setup::stub_bytes(), &work)
+        .unwrap_or_else(|_| setup::stub_bytes().to_vec())
 }
 
 fn same_dir(left: &Path, right: &Path) -> bool {

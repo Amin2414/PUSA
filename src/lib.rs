@@ -17,6 +17,7 @@ pub mod capture;
 pub mod core;
 pub mod extract;
 pub mod file_assoc;
+pub mod gpu;
 pub mod icon;
 pub mod icon_embed;
 pub mod leftovers;
@@ -28,5 +29,6 @@ pub mod shell_open;
 pub mod tap;
 pub mod theme;
 pub mod unpack;
+pub mod update;
 
 pub use pusa_shared;

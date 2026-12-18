@@ -4,11 +4,19 @@ resolver = "2"
 
 [package]
 name = "pusa"
-version = "0.3.17"
+version = "0.3.18"
 edition = "2021"
 description = "PickUsSomeApp (PUSA) - setup unpacker & installed-app capturer, Rust port"
 license = "MIT"
 build = "build.rs"
+
+[[bin]]
+name = "pusa"
+path = "src/main.rs"
+# The GUI manifest requires administrator elevation at launch, so the test
+# harness for this binary cannot start from a normal prompt. Unit tests live in
+# the library (`src/gpu.rs` etc.) instead.
+test = false
 
 [dependencies]
 eframe = "0.38"
@@ -25,6 +33,7 @@ winapi = { version = "0.3", features = [
     "libloaderapi",
     "wincon",
     "winbase",
+    "winhttp",
 ] }
 windows = { version = "0.58", features = [
     "Win32_Foundation",

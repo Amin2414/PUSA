@@ -1,5 +1,4 @@
 use std::fs;
-use std::path::Path;
 
 /// A one-image 16x16 32-bit ICO. Its resources are much smaller than the
 /// default PUSA icon in the installer stub, which used to make the patched
@@ -28,29 +27,22 @@ fn tiny_ico() -> Vec<u8> {
 }
 
 #[test]
-fn embeds_a_smaller_icon_into_the_installer_stub() {
+fn embeds_the_grayscale_pusa_icon_into_the_installer_stub() {
     let root = std::env::temp_dir().join(format!("pusa_icon_small_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
-    let ico = root.join("tiny.ico");
-    fs::write(&ico, tiny_ico()).unwrap();
 
     let stub = pusa::setup::stub_bytes();
-    let patched = pusa::icon_embed::with_application_icon(stub, Path::new(&ico), &root)
-        .expect("a smaller replacement icon must still be accepted");
+    let patched = pusa::icon_embed::with_pusa_icon(stub, &root)
+        .expect("the grayscale PUSA icon must embed into the stub");
     assert_eq!(&patched[..2], b"MZ");
-    assert!(
-        patched.len() < stub.len(),
-        "the test icon should shrink the resource section (stub {}, patched {})",
-        stub.len(),
-        patched.len()
-    );
+    assert_ne!(patched, stub, "the embedded icon should change the stub");
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn installer_with_a_smaller_icon_installs_and_uninstalls() {
+fn installer_with_the_grayscale_pusa_icon_installs_and_uninstalls() {
     let root = std::env::temp_dir().join(format!("pusa_icon_install_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let payload = root.join("payload");
@@ -86,7 +78,7 @@ fn installer_with_a_smaller_icon_installs_and_uninstalls() {
     assert!(
         messages
             .iter()
-            .any(|line| line.starts_with("Embedded the application icon")),
+            .any(|line| line.starts_with("Embedded the grayscale PUSA icon")),
         "setup icon was not embedded: {messages:?}"
     );
     assert!(

@@ -75,17 +75,21 @@ Menu shortcuts that use the old Python PUSA icon. Running it interactively still
 offers `C:\Program Files\PUSA` and requests elevation only when that location is
 chosen. Pass an explicit directory with `/D=<dir>` for unattended installs.
 
-The setup and its uninstaller show the same icon. The uninstaller removes the
-files, shortcuts and registry entry; use it from Apps & features or run
-`Uninstall.exe` in the install folder.
+Every generated setup, including `PUSA_Setup.exe`, shows the grayscale PUSA icon
+instead of the captured application's icon; the uninstaller is built from the
+same stub and shows it too. The uninstaller removes the files, shortcuts and
+registry entry; use it from Apps & features or run `Uninstall.exe` in the
+install folder.
 
 ## Security metadata and code signing
 
 Both executables are described Windows programs rather than anonymous blobs:
 
-- an embedded application manifest declares `asInvoker` (so Windows' installer
-  detection no longer raises surprise UAC prompts), Windows 7-11 compatibility,
-  per-monitor DPI awareness and long-path support;
+- an embedded application manifest declares `requireAdministrator` for the PUSA
+  GUI (so every launch starts elevated and can read or write machine-wide
+  registry keys and install/update its own folder), while the setup stub keeps
+  `asInvoker` and asks for elevation only when needed; both declare Windows
+  7-11 compatibility, per-monitor DPI awareness and long-path support;
 - a `VERSIONINFO` resource gives Explorer the publisher `Amen`, the product
   name, a file description and the real version, on `pusa.exe`, on the setup
   stub and therefore on every captured setup and uninstaller;
@@ -183,7 +187,8 @@ pusa-rs/
     extract.rs             native NSIS / Windows-tar extraction for packed setups
     tap.rs                 .tap payload parsers (legacy + new format)
     icon.rs                Win32 icon extraction to PNG cache
-    icon_embed.rs          copies the app icon onto the setup/uninstaller stub
+    icon_embed.rs          embeds the grayscale PUSA icon on the setup/uninstaller stub
+    update.rs              GitHub release check + setup download via WinHTTP
     file_assoc.rs          .psbu file association + backup file icon
     maintenance.rs         refreshes uninstallers written by older PUSA builds
     progress.rs            per-job progress reporting for the log panel bars
@@ -234,12 +239,12 @@ Right-click the downloaded `PUSA_Setup.exe`, choose **Properties**, tick
 **Unblock** and confirm the size matches the release page; the portable ZIP is
 the fallback on locked-down machines, since it needs no installer at all.
 
-The generated `setup.exe` carries the captured application's icon: the setup
-builder copies the `RT_GROUP_ICON`/`RT_ICON` resources from the payload's main
-executable (or from a supplied `.ico` file) onto the installer stub. The
+The generated `setup.exe` carries the grayscale PUSA icon: the setup builder
+replaces the stub's icon resources with PNG images in seven sizes (16 to 256
+px) rendered from the GUI's `assets/PUSA.png` and converted to grayscale. The
 uninstaller is built from the same patched stub, so it shows the same icon.
-An optional `icon_rel` points at an icon inside the payload; the installer uses
-it for the Desktop/Start Menu shortcuts and the Apps & features entry.
+An optional `icon_rel` still points at an icon inside the payload; the installer
+uses it for the Desktop/Start Menu shortcuts and the Apps & features entry.
 
 The GUI opens with the **Light** palette by default and also offers **Midnight**
 (indigo/violet) and **Ocean** (deep green-teal with aqua accents). Light uses
@@ -251,10 +256,12 @@ labels, and related controls are grouped in bordered section panels. The bottom
 panel is split into a log on the left (with a **Clear log** button) and a narrow
 action strip on the right holding the current workflow's primary button and a
 **Refresh** button, so actions stay clickable even when the window is short; the
-capture details pane scrolls on its own. **Refresh** rescans the installed
-applications, drops the current selection and clears the log: the old list rows
-squeeze upward one by one before the fresh rows grow back from the top, while
-the log erases like a held Backspace key and then types the new content in.
+capture details pane scrolls on its own. **Refresh** rescans the current tab
+(installed applications, Registry & AppData leftovers or Autoruns), drops the
+current selection and clears that tab's log before the fresh results arrive:
+the old list rows squeeze upward one by one before the fresh rows grow back
+from the top, while the log erases like a held Backspace key and then types the
+new content in.
 **Clear log** uses the same backspace animation. Content fades and slides in
 when the app opens, and switching tabs slides the new panel into place. The
 installed-app list keeps a fixed width while scrolling and can be widened or
@@ -270,8 +277,12 @@ which keeps it focused on scans and jobs. The theme, the animation preference
 and the last folder used in a picker or output field are stored in
 `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch, so the
 output fields and **Browse** dialogs start where the last file was saved or
-opened instead of always at the Desktop. **Refresh** rescans the data on the
-current tab.
+opened instead of always at the Desktop. Capture output fields still default to
+the Desktop for each newly selected application; **Browse...** can point that
+capture at another folder. When PUSA starts on Registry & AppData or Autoruns
+(for example after adaptive tab ordering), that tab's scan starts immediately
+so its list is populated without switching tabs. **Refresh** rescans the data
+and clears the log on every tab.
 
 ### Registry & AppData leftovers
 
@@ -339,6 +350,16 @@ keeps only its newest 800 lines shaped, which keeps scrolling smooth on weak
 hardware. The log panel is per-tab: each workflow keeps its own buffer and
 progress bars, so a Leftovers scan never displays installed-application counts
 and an Autoruns scan never displays capture output.
+
+The **Updates** section shows the installed version, checks GitHub for the
+latest release and can download and install it in place with **Download &
+install**. PUSA checks once in the background at startup; when a newer release
+exists a banner under the tab strip offers **Download & install**, **Release
+notes** and **Later**. The downloaded `PUSA_Setup.exe` runs silently with
+`/S /D=<current install folder>` after closing the running copy, replaces the
+files without an uninstall step and keeps saved settings and backups. Updates
+need an internet connection and the same installer permissions as a manual
+upgrade; offline or failed checks are reported only in Settings.
 
 ## Backup file (`.psbu`)
 

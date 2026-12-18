@@ -1,30 +1,32 @@
-//! Copy an application's icon resources onto the installer stub.
+//! Embed the grayscale PUSA icon into the installer stub.
 //!
 //! A generated `setup.exe` is the embedded Rust stub followed by a manifest
-//! and the payload ZIP. To make the setup show the same icon as the
-//! application it installs, the stub is copied to a scratch file, its icon
-//! resources are replaced with the ones from the captured main executable and
-//! the patched bytes are used as the prefix of the final package. The
-//! uninstaller is built from that same prefix, so it inherits the icon too.
+//! and the payload ZIP. The stub is copied to a scratch file, its icon
+//! resources are replaced with a grayscale PUSA icon drawn from the GUI's
+//! `assets/PUSA.png`, and the patched bytes are used as the prefix of the
+//! final package. Every captured setup and uninstaller therefore shows the
+//! PUSA mark instead of the captured application's icon.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Cursor;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::slice;
 
 use winapi::shared::basetsd::LONG_PTR;
 use winapi::shared::minwindef::{BOOL, DWORD, FALSE, HMODULE, LPVOID, TRUE, WORD};
 use winapi::shared::ntdef::{LPCWSTR, LPWSTR};
 use winapi::um::libloaderapi::{
-    EnumResourceNamesW, FindResourceW, FreeLibrary, LoadLibraryExW, LoadResource, LockResource,
-    SizeofResource, LOAD_LIBRARY_AS_DATAFILE,
+    EnumResourceNamesW, FreeLibrary, LoadLibraryExW, LOAD_LIBRARY_AS_DATAFILE,
 };
 use winapi::um::winbase::{
     BeginUpdateResourceW, EndUpdateResourceW, EnumResourceLanguagesW, UpdateResourceW,
 };
 use winapi::um::winuser::{MAKEINTRESOURCEW, RT_GROUP_ICON, RT_ICON};
+
+#[cfg(test)]
+use winapi::um::libloaderapi::{FindResourceW, LoadResource, LockResource, SizeofResource};
 
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain(Some(0)).collect()
@@ -118,6 +120,7 @@ unsafe fn copy_resource_name(name: usize) -> ResourceName {
     ResourceName::Text(out)
 }
 
+#[cfg(test)]
 unsafe fn resource_bytes(module: HMODULE, name: usize, kind: LPCWSTR) -> Option<Vec<u8>> {
     let info = FindResourceW(module, name as LPCWSTR, kind);
     if info.is_null() {
@@ -135,7 +138,7 @@ unsafe fn resource_bytes(module: HMODULE, name: usize, kind: LPCWSTR) -> Option<
     if data.is_null() {
         return None;
     }
-    Some(slice::from_raw_parts(data, size).to_vec())
+    Some(std::slice::from_raw_parts(data, size).to_vec())
 }
 
 struct GroupEntry {
@@ -173,10 +176,11 @@ impl IconGroup {
     }
 }
 
+#[cfg(test)]
 unsafe fn read_icon_group(module: HMODULE) -> Result<IconGroup, String> {
     let mut groups = resource_names(module, RT_GROUP_ICON);
     if groups.is_empty() {
-        return Err("the application has no icon resources".to_string());
+        return Err("the executable has no icon resources".to_string());
     }
     // Prefer the lowest numeric group: that is the icon Explorer and the shell
     // pick for the executable.
@@ -223,83 +227,6 @@ unsafe fn read_icon_group(module: HMODULE) -> Result<IconGroup, String> {
     }
     let header = [data[0], data[1], data[2], data[3]];
     Ok(IconGroup { header, entries })
-}
-
-fn read_icon_group_from(path: &Path) -> Result<IconGroup, String> {
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("ico"))
-    {
-        return read_icon_group_from_ico(path);
-    }
-    let path_w = wide(path.as_os_str());
-    unsafe {
-        let module = LoadLibraryExW(path_w.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE);
-        if module.is_null() {
-            return Err(format!(
-                "cannot open {} for icon extraction: {}",
-                path.display(),
-                last_error()
-            ));
-        }
-        let result = read_icon_group(module);
-        FreeLibrary(module);
-        result
-    }
-}
-
-fn read_icon_group_from_ico(path: &Path) -> Result<IconGroup, String> {
-    let data = fs::read(path).map_err(|e| format!("cannot read {}: {}", path.display(), e))?;
-    parse_ico_group(&data)
-}
-
-/// Parse a standalone `.ico` file into the same group representation used for
-/// executable icon resources. The legacy PUSA icon is distributed as `.ico`,
-/// not as an executable resource.
-fn parse_ico_group(data: &[u8]) -> Result<IconGroup, String> {
-    if data.len() < 6 {
-        return Err("the icon file is truncated".to_string());
-    }
-    let reserved = u16::from_le_bytes([data[0], data[1]]);
-    let kind = u16::from_le_bytes([data[2], data[3]]);
-    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    if reserved != 0 || kind != 1 {
-        return Err("the file is not a Windows icon".to_string());
-    }
-    if count == 0 || count > 64 || data.len() < 6 + count * 16 {
-        return Err("the icon file has an invalid directory".to_string());
-    }
-    let mut entries = Vec::with_capacity(count);
-    for index in 0..count {
-        let offset = 6 + index * 16;
-        let entry = &data[offset..offset + 16];
-        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
-        let image_offset =
-            u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-        let Some(end) = image_offset.checked_add(size) else {
-            continue;
-        };
-        if size == 0 || end > data.len() {
-            continue;
-        }
-        entries.push(GroupEntry {
-            width: entry[0],
-            height: entry[1],
-            colors: entry[2],
-            reserved: entry[3],
-            planes: u16::from_le_bytes([entry[4], entry[5]]),
-            bit_count: u16::from_le_bytes([entry[6], entry[7]]),
-            image: data[image_offset..end].to_vec(),
-        });
-    }
-    if entries.is_empty() {
-        return Err("the icon file has no usable images".to_string());
-    }
-    Ok(IconGroup {
-        header: [0, 0, 1, 0],
-        entries,
-    })
 }
 
 /// Replace every icon group in `target` with `group`.
@@ -386,17 +313,13 @@ fn looks_like_pe(bytes: &[u8]) -> bool {
     }
 }
 
-/// Return the stub bytes with the icon of `source_exe` embedded.
-///
-/// The caller passes the pristine stub; a temporary copy is patched and read
-/// back so the manifest/payload appended later are never touched.
-pub fn with_application_icon(
+/// Write an icon group into a scratch copy of the installer stub and return
+/// the patched bytes.
+fn write_group_to_stub(
     stub: &[u8],
-    source_exe: &Path,
+    group: &IconGroup,
     scratch_dir: &Path,
 ) -> Result<Vec<u8>, String> {
-    let group = read_icon_group_from(source_exe)?;
-
     let mut name = OsString::from(format!("pusa-stub-icon-{}", std::process::id()));
     let n = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -406,7 +329,7 @@ pub fn with_application_icon(
     let temp: PathBuf = scratch_dir.join(name);
 
     fs::write(&temp, stub).map_err(|e| format!("cannot stage installer stub: {}", e))?;
-    let result = unsafe { write_icon_group(&temp, &group) };
+    let result = unsafe { write_icon_group(&temp, group) };
     let patched = fs::read(&temp).map_err(|e| format!("cannot read patched stub: {}", e));
     let _ = fs::remove_file(&temp);
 
@@ -418,59 +341,56 @@ pub fn with_application_icon(
     Ok(patched)
 }
 
-/// Used by the unit test below to make sure a malformed group is rejected
-/// instead of panicking.
-#[cfg(test)]
-pub(crate) fn parse_group_for_test(data: &[u8]) -> Option<usize> {
-    if data.len() < 6 {
-        return None;
+/// The colour PUSA icon shipped with the GUI.
+const PUSA_ICON_PNG: &[u8] = include_bytes!("../assets/PUSA.png");
+
+/// Build the grayscale PUSA icon used on every captured setup. Sizes match
+/// the usual Explorer/Alt-Tab range, and the 256 px entry is stored as PNG so
+/// the setup stays reasonably small.
+fn monochrome_pusa_group() -> Result<IconGroup, String> {
+    let source = image::load_from_memory(PUSA_ICON_PNG)
+        .map_err(|e| format!("cannot decode the PUSA icon: {}", e))?
+        .to_rgba8();
+    let mut entries = Vec::new();
+    for &size in &[16u32, 24, 32, 48, 64, 128, 256] {
+        let resized =
+            image::imageops::resize(&source, size, size, image::imageops::FilterType::Lanczos3);
+        let mut gray = image::RgbaImage::new(size, size);
+        for (x, y, pixel) in resized.enumerate_pixels() {
+            let [r, g, b, a] = pixel.0;
+            let luma = ((299u32 * r as u32 + 587u32 * g as u32 + 114u32 * b as u32) / 1000) as u8;
+            gray.put_pixel(x, y, image::Rgba([luma, luma, luma, a]));
+        }
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(gray)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("cannot encode the PUSA icon: {}", e))?;
+        entries.push(GroupEntry {
+            width: if size == 256 { 0 } else { size as u8 },
+            height: if size == 256 { 0 } else { size as u8 },
+            colors: 0,
+            reserved: 0,
+            planes: 1,
+            bit_count: 32,
+            image: png,
+        });
     }
-    let count = u16::from_le_bytes([data[4], data[5]]) as usize;
-    if count == 0 || count > 64 || data.len() < 6 + count * 14 {
-        return None;
-    }
-    Some(count)
+    Ok(IconGroup {
+        header: [0, 0, 1, 0],
+        entries,
+    })
+}
+
+/// Return the stub bytes with the grayscale PUSA icon embedded. Every
+/// generated setup uses this icon instead of the captured application's icon.
+pub fn with_pusa_icon(stub: &[u8], scratch_dir: &Path) -> Result<Vec<u8>, String> {
+    let group = monochrome_pusa_group()?;
+    write_group_to_stub(stub, &group, scratch_dir)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn rejects_malformed_icon_groups() {
-        assert_eq!(parse_group_for_test(&[]), None);
-        assert_eq!(parse_group_for_test(&[0, 0, 1, 0, 0, 0]), None);
-        let mut good = vec![0u8, 0, 1, 0];
-        good.extend_from_slice(&1u16.to_le_bytes());
-        good.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0, 0, 0, 0, 0, 1, 0]);
-        assert_eq!(parse_group_for_test(&good), Some(1));
-    }
-
-    #[test]
-    fn parses_a_standalone_ico_file() {
-        let mut data = vec![0u8, 0, 1, 0, 1, 0];
-        data.extend_from_slice(&[16, 16, 0, 0, 1, 0, 32, 0]);
-        data.extend_from_slice(&4u32.to_le_bytes());
-        data.extend_from_slice(&22u32.to_le_bytes());
-        data.extend_from_slice(&[1, 2, 3, 4]);
-
-        let group = parse_ico_group(&data).unwrap();
-        assert_eq!(group.entries.len(), 1);
-        assert_eq!(group.entries[0].width, 16);
-        assert_eq!(group.entries[0].image, vec![1, 2, 3, 4]);
-        assert_eq!(&group.serialise()[..6], &[0, 0, 1, 0, 1, 0]);
-    }
-
-    #[test]
-    fn parses_the_legacy_pusa_icon() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/PUSA.ico");
-        if !path.is_file() {
-            return;
-        }
-        let group = read_icon_group_from_ico(&path).unwrap();
-        assert!(!group.entries.is_empty());
-        assert_eq!(group.header, [0, 0, 1, 0]);
-    }
 
     #[test]
     fn accepts_a_pe_image_with_only_headers() {
@@ -484,5 +404,54 @@ mod tests {
         assert!(looks_like_pe(&bytes));
         bytes[0x3c..0x40].copy_from_slice(&0x1000u32.to_le_bytes());
         assert!(!looks_like_pe(&bytes));
+    }
+
+    #[test]
+    fn builds_a_grayscale_pusa_icon_group() {
+        let group = monochrome_pusa_group().unwrap();
+        assert_eq!(group.entries.len(), 7);
+        assert_eq!(group.header, [0, 0, 1, 0]);
+        let png = &group.entries[2].image;
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let image = image::load_from_memory(png).unwrap().to_rgba8();
+        assert!(image
+            .pixels()
+            .all(|pixel| pixel.0[0] == pixel.0[1] && pixel.0[1] == pixel.0[2]));
+    }
+
+    #[test]
+    fn embedded_stub_resources_hold_the_grayscale_pusa_icon() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_icon_resource_check_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let patched = with_pusa_icon(crate::setup::stub_bytes(), &root).unwrap();
+        let check = root.join("check.exe");
+        fs::write(&check, patched).unwrap();
+        let path_w = wide(check.as_os_str());
+        unsafe {
+            let module = LoadLibraryExW(path_w.as_ptr(), ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE);
+            assert!(!module.is_null(), "cannot load the patched stub");
+            let group = read_icon_group(module).unwrap();
+            FreeLibrary(module);
+            assert_eq!(group.header, [0, 0, 1, 0]);
+            assert_eq!(group.entries.len(), 7);
+            for entry in &group.entries {
+                assert!(!entry.image.is_empty(), "embedded icon entry is empty");
+                let image = image::load_from_memory(&entry.image).unwrap().to_rgba8();
+                assert!(
+                    image
+                        .pixels()
+                        .all(|pixel| pixel.0[0] == pixel.0[1] && pixel.0[1] == pixel.0[2]),
+                    "embedded setup icon is not grayscale"
+                );
+            }
+            // The 256 px entry is stored as PNG; the smaller sizes are PNG too
+            // so every resource decodes with a single codec.
+            assert!(group.entries[6]
+                .image
+                .starts_with(&[0x89, b'P', b'N', b'G']));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

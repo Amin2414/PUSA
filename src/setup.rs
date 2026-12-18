@@ -378,85 +378,18 @@ fn needs_admin(opts: &SetupOptions) -> bool {
     opts.reg_keys.iter().any(|k| k.root == RegRoot::Hklm)
 }
 
-/// Locate the executable whose icon should appear on the generated setup.
-fn icon_source_path(opts: &SetupOptions) -> Option<PathBuf> {
-    if let Some(source) = opts.icon_source.as_ref().filter(|p| p.is_file()) {
-        return Some(source.clone());
-    }
-
-    let payload = opts.payload_dir.as_ref().filter(|p| p.is_dir())?;
-
-    if let Some(rel) = opts
-        .main_exe_rel
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let candidate = payload.join(rel.replace('/', "\\"));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-
-    // Fallback for payloads without a recorded main executable: prefer an
-    // executable whose name resembles the application, then the largest one.
-    let app = display_name(opts).to_lowercase();
-    let mut best: Option<(bool, u64, PathBuf)> = None;
-    for entry in walkdir::WalkDir::new(payload)
-        .max_depth(4)
-        .into_iter()
-        .flatten()
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("exe"))
-            .unwrap_or(false)
-        {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
-        if name.starts_with("unins") || name.starts_with("uninstall") {
-            continue;
-        }
-        let matches = !app.is_empty() && name.contains(&app);
-        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-        let replace = match &best {
-            None => true,
-            Some((best_matches, best_size, _)) => {
-                (matches && !best_matches) || (matches == *best_matches && size > *best_size)
-            }
-        };
-        if replace {
-            best = Some((matches, size, path.to_path_buf()));
-        }
-    }
-    best.map(|(_, _, path)| path)
-}
-
-fn stub_with_icon(opts: &SetupOptions, work: &Path, log: &Log) -> Vec<u8> {
-    let Some(source) = icon_source_path(opts) else {
-        return STUB.to_vec();
-    };
-    match icon_embed::with_application_icon(STUB, &source, work) {
+/// Replace the stub's default icon with the grayscale PUSA icon. Every
+/// captured setup uses the same monochrome PUSA mark, regardless of which
+/// application it installs.
+fn stub_with_icon(work: &Path, log: &Log) -> Vec<u8> {
+    match icon_embed::with_pusa_icon(STUB, work) {
         Ok(patched) => {
-            log(&format!(
-                "Embedded the application icon from {}.",
-                source.display()
-            ));
+            log("Embedded the grayscale PUSA icon.");
             patched
         }
         Err(e) => {
             log(&format!(
-                "WARNING: the setup icon could not be embedded from {}: {}",
-                source.display(),
+                "WARNING: the grayscale PUSA icon could not be embedded: {}",
                 e
             ));
             STUB.to_vec()
@@ -476,7 +409,7 @@ pub fn build_setup(opts: SetupOptions, log: &Log) -> Result<String, String> {
     }
 
     let work = core::workflow_dir("capture");
-    let stub = stub_with_icon(&opts, &work, log);
+    let stub = stub_with_icon(&work, log);
     let zip_path = work.join(format!("{}.zip", scratch_name("_payload")));
     let zip_len = if let Some(msi) = &opts.msi {
         let stage = stage_msi(msi, log)?;

@@ -32,6 +32,9 @@ pub struct WinIdentity<'a> {
     pub company: &'a str,
     /// Optional icon, relative to the package root.
     pub icon: Option<&'a str>,
+    /// When set, manifest/UAC linker flags apply only to this binary target,
+    /// so library unit tests and helper examples never inherit elevation.
+    pub bin: Option<&'a str>,
 }
 
 pub fn embed_windows_identity(identity: WinIdentity<'_>) {
@@ -46,7 +49,7 @@ pub fn embed_windows_identity(identity: WinIdentity<'_>) {
 
     let manifest = root.join(identity.manifest);
     println!("cargo:rerun-if-changed={}", manifest.display());
-    embed_manifest(&manifest);
+    embed_manifest(&manifest, identity.bin);
 
     let icon = identity.icon.map(|rel| root.join(rel));
     if let Some(icon) = &icon {
@@ -71,7 +74,7 @@ pub fn embed_windows_identity(identity: WinIdentity<'_>) {
     println!("cargo:rustc-link-arg=/guard:cf");
 }
 
-fn embed_manifest(manifest: &Path) {
+fn embed_manifest(manifest: &Path, bin: Option<&str>) {
     if !manifest.is_file() {
         println!(
             "cargo:warning=application manifest not found at {}",
@@ -79,11 +82,19 @@ fn embed_manifest(manifest: &Path) {
         );
         return;
     }
-    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-    println!(
-        "cargo:rustc-link-arg=/MANIFESTINPUT:{}",
-        manifest.display()
-    );
+    let arg = |flag: String| match bin {
+        Some(name) => println!("cargo:rustc-link-arg-bin={}={}", name, flag),
+        None => println!("cargo:rustc-link-arg={}", flag),
+    };
+    arg("/MANIFEST:EMBED".to_string());
+    arg(format!("/MANIFESTINPUT:{}", manifest.display()));
+    // link.exe merges its own default UAC snippet (`asInvoker`) with the
+    // manifest input. Tell it to use the same level the manifest declares so
+    // the two snippets do not conflict; asInvoker is already the default.
+    let text = fs::read_to_string(manifest).unwrap_or_default();
+    if text.contains("requireAdministrator") {
+        arg("/MANIFESTUAC:level='requireAdministrator' uiAccess='false'".to_string());
+    }
 }
 
 fn compile_resources(

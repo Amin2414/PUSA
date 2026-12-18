@@ -21,6 +21,7 @@ fn main() {
         product: "PickUsSomeApp",
         company: "Amen",
         icon: Some("assets/PUSA.ico"),
+        bin: Some("pusa"),
     });
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());

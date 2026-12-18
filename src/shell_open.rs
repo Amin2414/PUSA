@@ -116,9 +116,48 @@ pub fn open_registry_key(location: &str) -> Result<(), String> {
     shell_execute_runas("regedit.exe")
 }
 
+pub fn open_url(url: &str) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use winapi::um::shellapi::ShellExecuteW;
+    use winapi::um::winuser::SW_SHOWNORMAL;
+
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!("unsupported link: {}", url));
+    }
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let target: Vec<u16> = std::ffi::OsStr::new(url)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if result as isize > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "could not open {} (ShellExecute error {})",
+            url, result as isize
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_non_http_links() {
+        assert!(open_url("file:///C:/Windows/System32/calc.exe").is_err());
+        assert!(open_url("javascript:alert(1)").is_err());
+    }
 
     #[test]
     fn converts_registry_locations_for_regedit() {

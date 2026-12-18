@@ -18,5 +18,6 @@ fn main() {
         product: "PickUsSomeApp",
         company: "Amen",
         icon: Some("../assets/PUSA.ico"),
+        bin: Some("pusa-installer"),
     });
 }

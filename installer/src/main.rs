@@ -325,6 +325,17 @@ fn install(
     trace::log(&format!("installing to {}", dir.display()));
     util::create_dir_all(&dir)?;
 
+    // Updating over an existing installation: close the running application
+    // (and its helpers) so the new files can replace the old ones. PUSA's own
+    // updater launches this setup and then exits, but a user can also run the
+    // new setup manually while the old version is still open.
+    if dir.join("Uninstall.exe").is_file() {
+        trace::log("existing installation found; closing running processes");
+        progress.set_line("Closing the running application...");
+        util::terminate_processes_in(&dir);
+        std::thread::sleep(std::time::Duration::from_millis(350));
+    }
+
     // Captured registry data, task XML and env values contain absolute paths
     // from the capture machine; retarget them when installing into a folder
     // the user picked instead of the recorded default.

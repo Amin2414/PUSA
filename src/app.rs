@@ -147,9 +147,15 @@ pub struct PusaApp {
     /// puts them back where the user arranged them.
     tab_order: Vec<Feature>,
     hidden: [bool; 5],
-    /// When true, visible tabs are sorted by `tab_usage` (most used first).
+    /// Visible tabs in the order painted right now. Computed at startup and
+    /// when the user changes tab settings, never on a main-action click, so
+    /// tabs do not jump around while the app is in use.
+    tab_display: Vec<Feature>,
+    /// When true, visible tabs are sorted by `tab_usage` (most used first)
+    /// when the order is computed.
     sort_tabs_by_usage: bool,
-    /// Number of times each feature was opened, persisted in settings.
+    /// Number of times each feature's main action button was pressed,
+    /// persisted in settings.
     tab_usage: [u64; 5],
     tab_anim_start: Option<f64>,
     tab_anim_dir: f32,
@@ -314,6 +320,8 @@ impl PusaApp {
             }
         }
         let sort_tabs_by_usage = preferences.sort_tabs_by_usage;
+        let tab_display =
+            Self::order_visible_tabs(&tab_order, &hidden, sort_tabs_by_usage, &tab_usage);
         let current = Feature::ALL
             .iter()
             .copied()
@@ -346,6 +354,7 @@ impl PusaApp {
             current,
             tab_order,
             hidden,
+            tab_display,
             sort_tabs_by_usage,
             tab_usage,
             tab_anim_start: None,
@@ -479,18 +488,29 @@ impl PusaApp {
 
     /// Visible tabs in the order they should be painted and numbered.
     fn visible_features(&self) -> Vec<Feature> {
-        let mut visible: Vec<Feature> = self
-            .tab_order
+        self.tab_display.clone()
+    }
+
+    /// Build the visible tab list from the manual order, hidden flags and
+    /// main-action use counters. Only called at startup and when the user
+    /// edits tab settings, so usage counts never move tabs mid-session.
+    fn order_visible_tabs(
+        tab_order: &[Feature],
+        hidden: &[bool; 5],
+        sort_by_usage: bool,
+        usage: &[u64; 5],
+    ) -> Vec<Feature> {
+        let mut visible: Vec<Feature> = tab_order
             .iter()
             .copied()
-            .filter(|feature| !self.hidden[feature.index()])
+            .filter(|feature| !hidden[feature.index()])
             .collect();
         if visible.is_empty() {
             visible.push(Feature::UnpackPma);
         }
-        if self.sort_tabs_by_usage {
+        if sort_by_usage {
             // Stable sort: equal usage keeps the user's manual order.
-            visible.sort_by(|a, b| self.tab_usage[b.index()].cmp(&self.tab_usage[a.index()]));
+            visible.sort_by(|a, b| usage[b.index()].cmp(&usage[a.index()]));
         }
         visible
     }
@@ -540,6 +560,7 @@ impl PusaApp {
 
         let mut close = false;
         let mut changed = false;
+        let mut tabs_changed = false;
         let area = egui::Area::new(egui::Id::unique("settings_area"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 64.0))
@@ -641,17 +662,20 @@ impl PusaApp {
                                     )
                                     .on_hover_text(
                                         "The most used tab moves to position 1, the second most \
-                                         used to position 2, and so on. Ties keep your manual order.",
+                                         used to position 2, and so on. Only presses of a tab's \
+                                         main action button count, and the order applies from the \
+                                         next launch so tabs never move while you work.",
                                     )
                                     .changed()
                                 {
                                     changed = true;
+                                    tabs_changed = true;
                                 }
                                 ui.label(
                                     egui::RichText::new(
-                                        "Reorder with ↑/↓, uncheck Show to hide a tab. When \
-                                         automatic ordering is on, use counts decide the order and \
-                                         the arrows only break ties.",
+                                        "Reorder with ↑/↓, uncheck Show to hide a tab. Usage \
+                                         counts presses of each tab's main action button (not \
+                                         visits), and ties keep your manual order.",
                                     )
                                     .small()
                                     .color(ui.visuals().weak_text_color()),
@@ -680,6 +704,7 @@ impl PusaApp {
                                         {
                                             self.tab_order.swap(index, index - 1);
                                             changed = true;
+                                            tabs_changed = true;
                                         }
                                         if animated_button(
                                             ui,
@@ -692,6 +717,7 @@ impl PusaApp {
                                         {
                                             self.tab_order.swap(index, index + 1);
                                             changed = true;
+                                            tabs_changed = true;
                                         }
                                         let mut shown = !self.hidden[feature.index()];
                                         let can_toggle = shown || visible_count > 1;
@@ -709,6 +735,7 @@ impl PusaApp {
                                         {
                                             self.hidden[feature.index()] = !shown;
                                             changed = true;
+                                            tabs_changed = true;
                                         }
                                     });
                                 }
@@ -730,6 +757,7 @@ impl PusaApp {
                                     self.tab_usage = [0; 5];
                                     self.sort_tabs_by_usage = true;
                                     changed = true;
+                                    tabs_changed = true;
                                 }
                             },
                         );
@@ -754,6 +782,14 @@ impl PusaApp {
         if changed {
             self.save_settings();
             ctx.request_repaint();
+            if tabs_changed {
+                self.tab_display = Self::order_visible_tabs(
+                    &self.tab_order,
+                    &self.hidden,
+                    self.sort_tabs_by_usage,
+                    &self.tab_usage,
+                );
+            }
             if self.hidden[self.current.index()] {
                 let next = self
                     .visible_features()
@@ -907,6 +943,7 @@ impl PusaApp {
                 if primary_button(ui, !self.t1_busy, "Unpack & repack as standalone setup")
                     .clicked()
                 {
+                    self.record_tab_use(Feature::UnpackPma);
                     self.run_repack();
                 }
                 self.action_status(ui, self.t1_status.clone());
@@ -923,12 +960,14 @@ impl PusaApp {
                     format!("Create backup ({} selected)", count)
                 };
                 if primary_button(ui, !self.b3_busy, label).clicked() {
+                    self.record_tab_use(Feature::CaptureBackup);
                     self.run_backup();
                 }
                 self.action_status(ui, self.b3_status.clone());
             }
             Feature::CaptureBackup => {
                 if primary_button(ui, !self.t2_busy, "Capture & build setup").clicked() {
+                    self.record_tab_use(Feature::CaptureBackup);
                     self.run_capture();
                 }
             }
@@ -936,6 +975,7 @@ impl PusaApp {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
                 let label = format!("Install selected apps ({})", self.imp_selected.len());
                 if primary_button(ui, enabled, label).clicked() {
+                    self.record_tab_use(Feature::Restore);
                     self.run_import();
                 }
                 self.action_status(ui, self.imp_status.clone());
@@ -958,6 +998,7 @@ impl PusaApp {
                     )
                 };
                 if primary_button(ui, enabled, label).clicked() {
+                    self.record_tab_use(Feature::Leftovers);
                     if count == 0 {
                         self.leftovers_selected = self
                             .leftovers
@@ -972,6 +1013,7 @@ impl PusaApp {
             }
             Feature::Autoruns => {
                 if primary_button(ui, !self.autoruns_loading, "Rescan autoruns").clicked() {
+                    self.record_tab_use(Feature::Autoruns);
                     self.start_autorun_scan();
                 }
                 self.action_status(ui, self.autoruns_status.clone());
@@ -1170,18 +1212,23 @@ impl PusaApp {
         }
         self.tab_anim_start = if self.animations { Some(now) } else { None };
 
-        // Count every visit to a tab; the Settings switch decides whether
-        // this count reorders the tab strip. Persist immediately so a crash
-        // or a quick close does not lose the learned order.
-        self.tab_usage[feature.index()] = self.tab_usage[feature.index()].saturating_add(1);
-        self.save_settings();
-
+        // Usage counts main-action presses only; switching into a tab does
+        // not count. The displayed tab order stays frozen for this session,
+        // so tabs never move while the user works.
         if feature == Feature::Leftovers && !self.leftovers_loaded && !self.leftovers_loading {
             self.start_leftover_scan();
         }
         if feature == Feature::Autoruns && !self.autoruns_loaded && !self.autoruns_loading {
             self.start_autorun_scan();
         }
+    }
+
+    /// Count one press of a tab's main action button. The count is saved for
+    /// the next launch's adaptive ordering, but the tab strip on screen stays
+    /// exactly where it is.
+    fn record_tab_use(&mut self, feature: Feature) {
+        self.tab_usage[feature.index()] = self.tab_usage[feature.index()].saturating_add(1);
+        self.save_settings();
     }
 
     /// Write one line to a specific feature's log buffer, and to the visible
@@ -4245,6 +4292,47 @@ mod tests {
     fn short_tokens_use_word_boundaries() {
         assert!(!is_system_dependency(&app("Thrustmaster Control Panel")));
         assert!(!is_system_dependency(&app("JavaScript IDE")));
+    }
+
+    #[test]
+    fn adaptive_order_sorts_by_main_action_usage_and_breaks_ties_manually() {
+        let order = Feature::ALL.to_vec();
+        let hidden = [false; 5];
+        let mut usage = [0u64; 5];
+        usage[Feature::Leftovers.index()] = 7;
+        usage[Feature::Autoruns.index()] = 3;
+        usage[Feature::Restore.index()] = 3;
+
+        let visible = PusaApp::order_visible_tabs(&order, &hidden, true, &usage);
+        assert_eq!(
+            visible,
+            vec![
+                Feature::Leftovers,
+                Feature::Restore,
+                Feature::Autoruns,
+                Feature::UnpackPma,
+                Feature::CaptureBackup,
+            ]
+        );
+
+        // Turning adaptive ordering off restores the manual order.
+        let manual = PusaApp::order_visible_tabs(&order, &hidden, false, &usage);
+        assert_eq!(manual, order);
+    }
+
+    #[test]
+    fn adaptive_order_skips_hidden_tabs_and_keeps_one_tab_visible() {
+        let order = Feature::ALL.to_vec();
+        let mut hidden = [false; 5];
+        hidden[Feature::Leftovers.index()] = true;
+        let mut usage = [0u64; 5];
+        usage[Feature::Leftovers.index()] = 99;
+        let visible = PusaApp::order_visible_tabs(&order, &hidden, true, &usage);
+        assert!(!visible.contains(&Feature::Leftovers));
+
+        let all_hidden = [true; 5];
+        let fallback = PusaApp::order_visible_tabs(&order, &all_hidden, true, &usage);
+        assert_eq!(fallback, vec![Feature::UnpackPma]);
     }
 }
 

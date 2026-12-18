@@ -326,10 +326,13 @@ picker and an **Enable animations** switch. Turning animations off removes every
 fade, slide and typing effect, so screens switch instantly — the recommended
 setting for older PCs. The **Tabs** section lets you reorder tabs with ↑/↓,
 hide unwanted tabs with the **Show** checkboxes (at least one tab always stays
-visible), and turn on **Order tabs by most used**: PUSA counts visits to each
-tab, persists the counters in `ui-state.json` and puts the most-used tab first
-(ties keep the manual order). **Reset tab order & usage** restores the default
-order, shows every tab and clears the counters. The window also opens with only
+visible), and turn on **Order tabs by most used**: PUSA counts presses of each
+tab's main action button (Unpack & repack, Capture/Create backup, Install,
+Clean or Rescan — not tab visits), persists the counters in `ui-state.json` and
+puts the most-used tab first from the next launch. The tab strip stays frozen
+while the app is open, so tabs never move under the pointer; ties keep the
+manual order. **Reset tab order & usage** restores the default order, shows
+every tab and clears the counters, immediately. The window also opens with only
 the visible rows built: the installed-app list is virtualised, icons are
 downscaled to 32 px, the registry scan runs on a worker thread and the log
 keeps only its newest 800 lines shaped, which keeps scrolling smooth on weak

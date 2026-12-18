@@ -41,8 +41,8 @@ pub struct Settings {
     /// Tabs the user chose not to show. The active tab can never be the only
     /// hidden tab; the GUI always keeps at least one tab visible.
     pub hidden_tabs: Vec<String>,
-    /// Number of times each tab was opened. Used only when
-    /// `sort_tabs_by_usage` is enabled.
+    /// Number of times each tab's main action button was pressed. Used only
+    /// when `sort_tabs_by_usage` is enabled; switching tabs does not count.
     pub tab_usage: BTreeMap<String, u64>,
 }
 

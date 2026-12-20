@@ -18,10 +18,22 @@ use serde::{Deserialize, Serialize};
 use crate::core;
 use crate::theme::ThemeKind;
 
-/// Stable identifiers for the five workflow tabs. The GUI maps them to labels;
+/// Stable identifiers for the workflow tabs. The GUI maps them to labels;
 /// keeping the keys in this module lets an old `ui-state.json` survive a label
-/// change or a removed tab.
-pub const DEFAULT_TAB_ORDER: &[&str] = &["unpack", "capture", "restore", "leftovers", "autoruns"];
+/// change or a removed tab. Capture & Back up comes first on a fresh install
+/// and UnpackPMA comes last.
+pub const DEFAULT_TAB_ORDER: &[&str] = &[
+    "capture",
+    "protection",
+    "restore",
+    "leftovers",
+    "autoruns",
+    "unpack",
+];
+
+/// Bumped when the default tab layout changes so an older `ui-state.json`
+/// adopts the new order once (Capture & Back up first, UnpackPMA last).
+pub const CURRENT_LAYOUT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -44,6 +56,19 @@ pub struct Settings {
     /// Number of times each tab's main action button was pressed. Used only
     /// when `sort_tabs_by_usage` is enabled; switching tabs does not count.
     pub tab_usage: BTreeMap<String, u64>,
+    /// Check GitHub for a newer release automatically when PUSA starts.
+    pub auto_check_updates: bool,
+    /// Guided bubble hints are allowed to run.
+    pub hints_enabled: bool,
+    /// True after the first-run guided tour has been finished or skipped.
+    pub hints_completed: bool,
+    /// Start the real-time behavioural monitor when PUSA launches.
+    pub realtime_protection: bool,
+    /// Let the monitor block, quarantine and remove sources of High/Medium
+    /// findings automatically.
+    pub auto_block_threats: bool,
+    /// Internal schema marker for one-time tab-layout migrations.
+    pub layout_version: u32,
 }
 
 impl Default for Settings {
@@ -59,6 +84,12 @@ impl Default for Settings {
                 .collect(),
             hidden_tabs: Vec::new(),
             tab_usage: BTreeMap::new(),
+            auto_check_updates: true,
+            hints_enabled: true,
+            hints_completed: false,
+            realtime_protection: true,
+            auto_block_threats: true,
+            layout_version: CURRENT_LAYOUT_VERSION,
         }
     }
 }
@@ -81,6 +112,18 @@ struct Stored {
     hidden_tabs: Option<Vec<String>>,
     #[serde(default)]
     tab_usage: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
+    auto_check_updates: Option<bool>,
+    #[serde(default)]
+    hints_enabled: Option<bool>,
+    #[serde(default)]
+    hints_completed: Option<bool>,
+    #[serde(default)]
+    realtime_protection: Option<bool>,
+    #[serde(default)]
+    auto_block_threats: Option<bool>,
+    #[serde(default)]
+    layout_version: Option<u32>,
 }
 
 fn config_path() -> PathBuf {
@@ -142,6 +185,33 @@ fn parse(text: &str) -> Settings {
             })
             .collect();
     }
+    if let Some(auto) = stored.auto_check_updates {
+        settings.auto_check_updates = auto;
+    }
+    if let Some(enabled) = stored.hints_enabled {
+        settings.hints_enabled = enabled;
+    }
+    if let Some(completed) = stored.hints_completed {
+        settings.hints_completed = completed;
+    }
+    if let Some(realtime) = stored.realtime_protection {
+        settings.realtime_protection = realtime;
+    }
+    if let Some(auto_block) = stored.auto_block_threats {
+        settings.auto_block_threats = auto_block;
+    }
+    // Older files have no layout_version (or 1): apply the new default order
+    // once so Capture & Back up is first and UnpackPMA is last.
+    let version = stored.layout_version.unwrap_or(1);
+    if version < CURRENT_LAYOUT_VERSION {
+        settings.tab_order = DEFAULT_TAB_ORDER
+            .iter()
+            .map(|key| key.to_string())
+            .collect();
+        settings.layout_version = CURRENT_LAYOUT_VERSION;
+    } else {
+        settings.layout_version = version;
+    }
     settings
 }
 
@@ -163,6 +233,12 @@ pub fn save(settings: &Settings) {
         tab_order: &'a [String],
         hidden_tabs: &'a [String],
         tab_usage: &'a BTreeMap<String, u64>,
+        auto_check_updates: bool,
+        hints_enabled: bool,
+        hints_completed: bool,
+        realtime_protection: bool,
+        auto_block_threats: bool,
+        layout_version: u32,
     }
 
     let path = config_path();
@@ -177,6 +253,12 @@ pub fn save(settings: &Settings) {
         tab_order: &settings.tab_order,
         hidden_tabs: &settings.hidden_tabs,
         tab_usage: &settings.tab_usage,
+        auto_check_updates: settings.auto_check_updates,
+        hints_enabled: settings.hints_enabled,
+        hints_completed: settings.hints_completed,
+        realtime_protection: settings.realtime_protection,
+        auto_block_threats: settings.auto_block_threats,
+        layout_version: settings.layout_version,
     };
     if let Ok(text) = serde_json::to_string_pretty(&out) {
         let _ = fs::write(path, text);
@@ -194,7 +276,42 @@ mod tests {
         assert!(defaults.animations);
         assert!(defaults.sort_tabs_by_usage);
         assert_eq!(defaults.tab_order.len(), DEFAULT_TAB_ORDER.len());
+        assert_eq!(
+            defaults.tab_order.first().map(String::as_str),
+            Some("capture")
+        );
+        assert_eq!(
+            defaults.tab_order.last().map(String::as_str),
+            Some("unpack")
+        );
         assert!(defaults.hidden_tabs.is_empty());
+        assert!(defaults.auto_check_updates);
+        assert!(defaults.hints_enabled);
+        assert!(!defaults.hints_completed);
+        assert!(defaults.realtime_protection);
+        assert!(defaults.auto_block_threats);
+    }
+
+    #[test]
+    fn old_layout_migrates_once_to_capture_first_unpack_last() {
+        let parsed = parse(
+            r#"{"tab_order":["unpack","capture","restore","leftovers"],"hints_enabled":false}"#,
+        );
+        assert_eq!(
+            parsed.tab_order,
+            DEFAULT_TAB_ORDER
+                .iter()
+                .map(|k| k.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(parsed.layout_version, CURRENT_LAYOUT_VERSION);
+        assert!(!parsed.hints_enabled);
+
+        // A file already at the current layout keeps the user's custom order.
+        let parsed = parse(
+            r#"{"layout_version":2,"tab_order":["autoruns","capture","protection","restore","leftovers","unpack"]}"#,
+        );
+        assert_eq!(parsed.tab_order[0], "autoruns");
     }
 
     #[test]
@@ -226,10 +343,16 @@ mod tests {
     fn tab_preferences_round_trip() {
         let parsed = parse(
             r#"{
+                "layout_version": 2,
                 "sort_tabs_by_usage": true,
-                "tab_order": ["autoruns", "unpack", "capture", "restore", "leftovers"],
+                "tab_order": ["autoruns", "unpack", "capture", "protection", "restore", "leftovers"],
                 "hidden_tabs": ["restore", "leftovers"],
-                "tab_usage": {"autoruns": 9, "unpack": 2}
+                "tab_usage": {"autoruns": 9, "unpack": 2},
+                "auto_check_updates": false,
+                "hints_enabled": false,
+                "hints_completed": true,
+                "realtime_protection": false,
+                "auto_block_threats": false
             }"#,
         );
         assert!(parsed.sort_tabs_by_usage);
@@ -237,6 +360,11 @@ mod tests {
         assert_eq!(parsed.hidden_tabs, vec!["restore", "leftovers"]);
         assert_eq!(parsed.tab_usage.get("autoruns"), Some(&9));
         assert_eq!(parsed.tab_usage.get("unpack"), Some(&2));
+        assert!(!parsed.auto_check_updates);
+        assert!(!parsed.hints_enabled);
+        assert!(parsed.hints_completed);
+        assert!(!parsed.realtime_protection);
+        assert!(!parsed.auto_block_threats);
     }
 
     #[test]
@@ -256,6 +384,9 @@ mod tests {
         chosen.tab_order.swap(0, 1);
         chosen.hidden_tabs.push("leftovers".to_string());
         chosen.tab_usage.insert("capture".to_string(), 12);
+        chosen.auto_check_updates = false;
+        chosen.hints_completed = true;
+        chosen.auto_block_threats = false;
         save(&chosen);
         assert_eq!(load(), chosen);
 

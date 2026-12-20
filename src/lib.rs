@@ -23,6 +23,7 @@ pub mod icon_embed;
 pub mod leftovers;
 pub mod maintenance;
 pub mod progress;
+pub mod protection;
 pub mod settings;
 pub mod setup;
 pub mod shell_open;

@@ -1,12 +1,14 @@
 # PickUsSomeApp (PUSA)
 
-It offers five workflows:
+It offers six workflows, with **Capture & Back up** first and **UnpackPMA** last
+in the default tab order:
 
-1. **UnpackPMA** — unpack a PickMeApp-packed `*_packed_*.exe`,
-   reverse its `.tap` payload and rebuild the contents as a standalone setup.
-2. **Capture & Back up** — capture one installed application as a
+1. **Capture & Back up** — capture one installed application as a
    standalone setup, or package all installed applications (or a selection)
    into one `.psbu` file with optional AppData and registry data.
+2. **Protection** — offline malware protection: a heuristic file scanner, a
+   real-time behavioural monitor, quarantine and step-by-step remediation
+   guidance (see [Protection](#protection)).
 3. **Restore from a backup** — open a `.psbu` file, choose the applications it
    contains and install them on another PC, offline.
 4. **Registry & AppData** — audit registry keys and AppData folders for
@@ -19,6 +21,8 @@ It offers five workflows:
    heuristics mark entries as **Windows component**, **Likely safe**,
    **Possibly malicious** or **Malicious indicators** (these labels are
    explainable indicators, not an antivirus verdict).
+6. **UnpackPMA** — unpack a PickMeApp-packed `*_packed_*.exe`,
+   reverse its `.tap` payload and rebuild the contents as a standalone setup.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -197,6 +201,7 @@ pusa-rs/
     capture.rs             skill_capture.py — app/registry/OS-integration capture
     leftovers.rs           registry/AppData audit and leftover cleanup
     autoruns.rs            read-only autostart scan (Run keys, Startup, tasks, services)
+    protection.rs          offline heuristic scanner, quarantine and behavioural monitor
     shell_open.rs          open folders/files in File Explorer and keys in Registry Editor
     backup.rs              one-file .psbu bundles: create, inspect, restore
     setup.rs               build_nsi.py — Rust setup builder (replaces NSIS)
@@ -273,16 +278,82 @@ and it hides system dependencies by default. The log reports the total number of
 applications, how many are ordinary installed apps, and how many system
 components are hidden; error and warning lines are tinted so they stand out.
 Startup, theme changes and successful `.psbu` registration stay out of the log,
-which keeps it focused on scans and jobs. The theme, the animation preference
-and the last folder used in a picker or output field are stored in
+which keeps it focused on scans and jobs. The theme, the animation preference,
+the last folder used in a picker or output field, the tab order, protection,
+update-check and guided-hint settings are stored in
 `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch, so the
 output fields and **Browse** dialogs start where the last file was saved or
 opened instead of always at the Desktop. Capture output fields still default to
 the Desktop for each newly selected application; **Browse...** can point that
-capture at another folder. When PUSA starts on Registry & AppData or Autoruns
-(for example after adaptive tab ordering), that tab's scan starts immediately
-so its list is populated without switching tabs. **Refresh** rescans the data
-and clears the log on every tab.
+capture at another folder. When PUSA starts on Protection, Registry & AppData
+or Autoruns (for example after adaptive tab ordering), that tab's scan starts
+immediately so its list is populated without switching tabs. **Refresh**
+rescans the data and clears the log on every tab.
+
+### Guided hints
+
+The first time PUSA opens on a PC, a short guided tour of speech bubbles
+explains the workspace: the tab strip and every tab, the workspace, **Clear
+log**, **Refresh**, the tab's main action button and the per-tab log panel, the
+**Settings** button and each Settings section (Appearance, Performance, Tabs,
+Protection, Updates and Guided hints), and the Protection widgets (real-time
+monitor, Quick scan, Scan folder, scan results, real-time alerts, quarantine
+and remediation guidance). Each bubble highlights the control it describes and
+the window switches to the matching tab or scrolls the Settings panel to the
+matching section. Use **Next** / **Back** (or the Right / Left arrow keys) to
+move through the tour, **Skip tour** (Esc) to end it, or **Finish** on the last
+step. The tour is recorded as completed in `ui-state.json` and does not appear
+on later launches. To see it again, tick **Show guided hints** in Settings or
+press **Replay guided hints**; both restart the tour from the first step.
+
+### Protection
+
+The **Protection** tab is a local, offline malware-protection panel styled after
+a modern security suite. It never uploads files, never contacts a cloud service
+and needs no signature updates; every score and alert is explained by the local
+indicator behind it.
+
+- **Quick scan** examines the usual malware hangouts for the current user:
+  Downloads, Desktop, Documents, Temp, the per-user Programs folder and the
+  Startup folders. **Scan folder...** runs the same analysis on any folder or
+  drive you choose. A scan can be stopped at any time.
+- **Heuristics** score each candidate from explainable indicators: PE structure
+  (high entropy or packed/encrypted sections, writable and executable sections,
+  unusual entry points, suspicious imports such as process injection, keylogging
+  or anti-analysis APIs), script content (encoded PowerShell, download
+  cradles, Defender tampering, shadow-copy deletion, keylogger APIs) and
+  location/name traits (double extensions such as `invoice.pdf.exe`, hidden
+  executables, Temp/Downloads/Startup folders, lure words). Findings are rated
+  **Low risk**, **Suspicious** or **High risk**; expand or hover a row to read
+  every reason.
+- **Quarantine** stores a suspicious file under
+  `<data dir>\quarantine` with a `.quarantine` extension (never executed) and
+  keeps its original path, timestamp, fingerprint and indicators in a sidecar
+  `.json` file. Quarantined items can be **Restore**d to their original path or
+  **Delete permanently**. **Delete** on a finding removes it immediately after a
+  confirmation; files in use are scheduled for deletion at the next Windows
+  restart.
+- **Real-time protection** starts with PUSA when enabled and polls running
+  processes, loaded modules and autostart state. It raises an alert when a core
+  Windows process (`lsass.exe`, `svchost.exe`, ...) spawns a command or script
+  host, when a user-writable module is loaded into a core Windows process such
+  as `explorer.exe` (code injection or keylogger hooks), when a process or
+  module shows keylogger-style names or APIs, or when a new Run/RunOnce entry or
+  Startup-folder file appears. With **Block & quarantine threats automatically**
+  on (the default), Medium and High findings outside Windows and Program Files
+  are stopped, their files are quarantined and offending startup entries are
+  removed; locked files fall back to deletion at the next restart. Windows and
+  Program Files are never modified.
+- **Remediation guidance** lists the recommended steps after an infection:
+  disconnect from the internet, quarantine or delete High-risk findings,
+  restart and rescan, review Autoruns, run a full Microsoft Defender scan, use
+  Safe Mode when a file cannot be deleted, change important passwords from
+  another trusted device, and scan removable drives.
+
+The monitor is heuristic polling rather than a kernel driver or Event Tracing
+for Windows, so it is defence in depth that complements Microsoft Defender; it
+does not replace a full antivirus engine, and the severity labels are
+explainable indicators rather than a malware verdict.
 
 ### Registry & AppData leftovers
 
@@ -332,34 +403,46 @@ the registry key or task file when no file is found).
 
 ### Settings
 
-The **Settings** button in the top bar opens a small window with the theme
-picker and an **Enable animations** switch. Turning animations off removes every
+The **Settings** button in the top bar opens a small scrollable window with the
+theme picker and an **Enable animations** switch. Turning animations off removes every
 fade, slide and typing effect, so screens switch instantly — the recommended
 setting for older PCs. The **Tabs** section lets you reorder tabs with ↑/↓,
 hide unwanted tabs with the **Show** checkboxes (at least one tab always stays
 visible), and turn on **Order tabs by most used**: PUSA counts presses of each
 tab's main action button (Unpack & repack, Capture/Create backup, Install,
-Clean or Rescan — not tab visits), persists the counters in `ui-state.json` and
-puts the most-used tab first from the next launch. The tab strip stays frozen
-while the app is open, so tabs never move under the pointer; ties keep the
-manual order. **Reset tab order & usage** restores the default order, shows
-every tab and clears the counters, immediately. The window also opens with only
-the visible rows built: the installed-app list is virtualised, icons are
-downscaled to 32 px, the registry scan runs on a worker thread and the log
-keeps only its newest 800 lines shaped, which keeps scrolling smooth on weak
-hardware. The log panel is per-tab: each workflow keeps its own buffer and
-progress bars, so a Leftovers scan never displays installed-application counts
-and an Autoruns scan never displays capture output.
+Clean, Rescan or Quick scan — not tab visits), persists the counters in
+`ui-state.json` and puts the most-used tab first from the next launch. The tab
+strip stays frozen while the app is open, so tabs never move under the pointer;
+ties keep the manual order. **Reset tab order & usage** restores the default
+order — **Capture & Back up** first, **Protection** second and **UnpackPMA**
+last — shows every tab and clears the counters, immediately. A
+`ui-state.json` written by an older version (before Protection existed) adopts
+the new default order once; the hidden tabs and usage counters are kept. The
+window also opens with only the visible rows built: the installed-app list is
+virtualised, icons are downscaled to 32 px, the registry scan runs on a worker
+thread and the log keeps only its newest 800 lines shaped, which keeps
+scrolling smooth on weak hardware. The log panel is per-tab: each workflow keeps
+its own buffer and progress bars, so a Leftovers scan never displays
+installed-application counts and an Autoruns scan never displays capture output.
 
-The **Updates** section shows the installed version, checks GitHub for the
-latest release and can download and install it in place with **Download &
-install**. PUSA checks once in the background at startup; when a newer release
-exists a banner under the tab strip offers **Download & install**, **Release
-notes** and **Later**. The downloaded `PUSA_Setup.exe` runs silently with
+The **Protection** section of Settings switches **Real-time protection** (start
+or stop the behavioural monitor while PUSA is open) and **Block & quarantine
+threats automatically** on or off; both are saved in `ui-state.json` and the
+real-time monitor starts with the app when enabled. The **Updates** section
+shows the installed version, has a **Check for updates automatically at startup**
+checkbox (on by default) and checks GitHub for the latest release; **Check for
+updates** works manually at any time and **Download & install** updates this
+copy in place. When an automatic check at startup finds a newer release, PUSA
+opens a prompt asking whether to update now (**Update now**, **Later**, or
+**Release notes**); nothing is installed without confirmation, and the prompt
+waits until the first-run guided tour is finished. A banner under the tab strip
+also offers **Download & install**, **Release notes** and **Later** while an
+update is available. The downloaded `PUSA_Setup.exe` runs silently with
 `/S /D=<current install folder>` after closing the running copy, replaces the
 files without an uninstall step and keeps saved settings and backups. Updates
 need an internet connection and the same installer permissions as a manual
-upgrade; offline or failed checks are reported only in Settings.
+upgrade; offline or failed checks are reported only in Settings. The **Guided
+hints** section holds **Show guided hints** and **Replay guided hints**.
 
 ## Backup file (`.psbu`)
 
@@ -471,6 +554,13 @@ cargo test
   and uninstalls it again.
 - Unit tests cover GUID packing, service `ImagePath` parsing, name sanitising
   and UTF-16 decoding.
+- Protection tests cover entropy scoring, encoded PowerShell, Defender
+  tampering and shadow-copy deletion heuristics, benign scripts scoring low,
+  double extensions, suspicious PE import strings, scripts in Downloads, hash
+  stability and a quarantine/restore/delete round-trip.
+- Settings tests cover the one-time migration to the new default tab order
+  (**Capture & Back up** first, **UnpackPMA** last), custom order persistence
+  and round-tripping the new protection, update-check and hint preferences.
 
 ## Notes / differences from the Python original
 

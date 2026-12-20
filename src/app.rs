@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,6 +16,7 @@ use crate::core::{self, Log};
 use crate::icon;
 use crate::leftovers::{self, AppTrace, TraceKind, TraceStatus};
 use crate::progress;
+use crate::protection::{self, Alert, Finding, QuarantineEntry, Severity};
 use crate::settings;
 use crate::shell_open;
 use crate::theme::{self, ThemeKind};
@@ -67,7 +69,14 @@ enum Msg {
     Autoruns {
         result: Result<Vec<AutorunEntry>, String>,
     },
-    UpdateChecked(Result<Option<update::Release>, String>),
+    ProtectionScanDone {
+        report: protection::ScanReport,
+    },
+    ProtectionAlert(protection::Alert),
+    UpdateChecked {
+        result: Result<Option<update::Release>, String>,
+        auto: bool,
+    },
     UpdateDownloaded {
         release: update::Release,
         result: Result<PathBuf, String>,
@@ -82,7 +91,7 @@ enum TraceFilter {
     Installed,
 }
 
-/// One of the five workflow features. Tabs can be reordered, hidden and sorted
+/// One of the six workflow features. Tabs can be reordered, hidden and sorted
 /// by use, so the UI works with feature identities rather than fixed indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Feature {
@@ -91,15 +100,19 @@ enum Feature {
     Restore,
     Leftovers,
     Autoruns,
+    Protection,
 }
 
+const FEATURE_COUNT: usize = 6;
+
 impl Feature {
-    const ALL: [Feature; 5] = [
+    const ALL: [Feature; FEATURE_COUNT] = [
         Feature::UnpackPma,
         Feature::CaptureBackup,
         Feature::Restore,
         Feature::Leftovers,
         Feature::Autoruns,
+        Feature::Protection,
     ];
 
     fn index(self) -> usize {
@@ -109,6 +122,7 @@ impl Feature {
             Feature::Restore => 2,
             Feature::Leftovers => 3,
             Feature::Autoruns => 4,
+            Feature::Protection => 5,
         }
     }
 
@@ -119,6 +133,7 @@ impl Feature {
             Feature::Restore => "restore",
             Feature::Leftovers => "leftovers",
             Feature::Autoruns => "autoruns",
+            Feature::Protection => "protection",
         }
     }
 
@@ -129,6 +144,7 @@ impl Feature {
             "restore" => Some(Feature::Restore),
             "leftovers" => Some(Feature::Leftovers),
             "autoruns" => Some(Feature::Autoruns),
+            "protection" => Some(Feature::Protection),
             _ => None,
         }
     }
@@ -140,6 +156,7 @@ impl Feature {
             Feature::Restore => "Restore from a backup",
             Feature::Leftovers => "Registry & AppData",
             Feature::Autoruns => "Autoruns",
+            Feature::Protection => "Protection",
         }
     }
 
@@ -150,8 +167,70 @@ impl Feature {
             Feature::Restore => "Restore",
             Feature::Leftovers => "Leftovers",
             Feature::Autoruns => "Autoruns",
+            Feature::Protection => "Protection",
         }
     }
+}
+
+/// Target of a guided hint bubble. Rects are recorded while the UI paints and
+/// the bubble is drawn afterwards over the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum HintKey {
+    TabStrip,
+    Tab(Feature),
+    Content,
+    ClearLog,
+    Refresh,
+    PrimaryAction,
+    LogPanel,
+    SettingsButton,
+    SettingsAppearance,
+    SettingsPerformance,
+    SettingsTabs,
+    SettingsProtection,
+    SettingsUpdates,
+    SettingsHints,
+    ProtectionMonitor,
+    ProtectionQuickScan,
+    ProtectionScanFolder,
+    ProtectionFindings,
+    ProtectionQuarantine,
+    ProtectionAlerts,
+    ProtectionGuidance,
+}
+
+impl HintKey {
+    fn is_settings(self) -> bool {
+        matches!(
+            self,
+            HintKey::SettingsAppearance
+                | HintKey::SettingsPerformance
+                | HintKey::SettingsTabs
+                | HintKey::SettingsProtection
+                | HintKey::SettingsUpdates
+                | HintKey::SettingsHints
+        )
+    }
+
+    fn is_protection(self) -> bool {
+        matches!(
+            self,
+            HintKey::ProtectionMonitor
+                | HintKey::ProtectionQuickScan
+                | HintKey::ProtectionScanFolder
+                | HintKey::ProtectionFindings
+                | HintKey::ProtectionQuarantine
+                | HintKey::ProtectionAlerts
+                | HintKey::ProtectionGuidance
+        )
+    }
+}
+
+/// One step of the first-run guided tour.
+struct HintStep {
+    key: HintKey,
+    title: &'static str,
+    body: String,
 }
 
 /// Cache key and shaped galley for the log panel: text length, theme, pixels
@@ -163,7 +242,7 @@ pub struct PusaApp {
     /// Manual tab order. Hidden tabs stay in this list so showing them again
     /// puts them back where the user arranged them.
     tab_order: Vec<Feature>,
-    hidden: [bool; 5],
+    hidden: [bool; FEATURE_COUNT],
     /// Visible tabs in the order painted right now. Computed at startup and
     /// when the user changes tab settings, never on a main-action click, so
     /// tabs do not jump around while the app is in use.
@@ -173,12 +252,41 @@ pub struct PusaApp {
     sort_tabs_by_usage: bool,
     /// Number of times each feature's main action button was pressed,
     /// persisted in settings.
-    tab_usage: [u64; 5],
+    tab_usage: [u64; FEATURE_COUNT],
     /// Latest release check and download progress.
     update_state: UpdateState,
     /// Set when the user presses "Later" on the update banner; a manual check
     /// in Settings brings the banner back.
     update_banner_hidden: bool,
+    /// Ask at startup whether to install a newly found update.
+    auto_check_updates: bool,
+    update_prompt_open: bool,
+    update_prompt_shown: bool,
+    /// Automatic check found an update while the first-run tour is still on
+    /// screen; the prompt opens as soon as the tour ends.
+    update_prompt_pending: bool,
+    // First-run guided hints
+    hints_enabled: bool,
+    hints_completed: bool,
+    hint_step: usize,
+    hint_forced_settings: bool,
+    hint_rects: HashMap<HintKey, egui::Rect>,
+    // Protection tab
+    prot_findings: Vec<Finding>,
+    prot_selected: HashSet<PathBuf>,
+    prot_scanning: bool,
+    prot_scan_counter: Arc<AtomicUsize>,
+    prot_cancel: Arc<AtomicBool>,
+    prot_status: String,
+    prot_alerts: Vec<Alert>,
+    prot_quarantine: Vec<QuarantineEntry>,
+    prot_monitor_on: bool,
+    prot_auto_block: bool,
+    prot_auto_block_flag: Arc<AtomicBool>,
+    prot_monitor_stop: Arc<AtomicBool>,
+    prot_delete_pending: Vec<PathBuf>,
+    prot_delete_confirm: bool,
+    prot_quarantine_delete: Option<String>,
     tab_anim_start: Option<f64>,
     tab_anim_dir: f32,
     opened_at: Option<f64>,
@@ -273,7 +381,7 @@ pub struct PusaApp {
     /// Per-feature log buffers. The visible log panel only shows the buffer of
     /// the active tab, so an autoruns scan never displays application counts
     /// and a leftovers scan never displays capture output.
-    tab_logs: [String; 5],
+    tab_logs: [String; FEATURE_COUNT],
     log_text: String,
     /// Text currently painted by the log panel; catches up with `log_text`
     /// one character at a time.
@@ -324,18 +432,18 @@ impl PusaApp {
                 tab_order.push(feature);
             }
         }
-        let mut hidden = [false; 5];
+        let mut hidden = [false; FEATURE_COUNT];
         for key in &preferences.hidden_tabs {
             if let Some(feature) = Feature::from_key(key) {
                 hidden[feature.index()] = true;
             }
         }
         // Never start with every tab hidden, even if an old preferences file
-        // somehow contains all five keys.
+        // somehow contains every key.
         if hidden.iter().all(|is_hidden| *is_hidden) {
-            hidden = [false; 5];
+            hidden = [false; FEATURE_COUNT];
         }
-        let mut tab_usage = [0u64; 5];
+        let mut tab_usage = [0u64; FEATURE_COUNT];
         for (key, count) in &preferences.tab_usage {
             if let Some(feature) = Feature::from_key(key) {
                 tab_usage[feature.index()] = *count;
@@ -348,7 +456,7 @@ impl PusaApp {
             .iter()
             .copied()
             .find(|feature| !hidden[feature.index()])
-            .unwrap_or(Feature::UnpackPma);
+            .unwrap_or(Feature::CaptureBackup);
 
         // Icon extraction reads files, runs shell APIs and decodes PNGs. Doing
         // that on the UI thread made the first visit to the app list and every
@@ -373,6 +481,7 @@ impl PusaApp {
         };
         let backup_out = default_backup_path_in(&start_dir);
         update::cleanup_downloads();
+        let auto_block_flag = Arc::new(AtomicBool::new(preferences.auto_block_threats));
         let mut app = Self {
             current,
             tab_order,
@@ -380,8 +489,32 @@ impl PusaApp {
             tab_display,
             sort_tabs_by_usage,
             tab_usage,
-            update_state: UpdateState::Checking,
+            update_state: UpdateState::Idle,
             update_banner_hidden: false,
+            auto_check_updates: preferences.auto_check_updates,
+            update_prompt_open: false,
+            update_prompt_shown: false,
+            update_prompt_pending: false,
+            hints_enabled: preferences.hints_enabled,
+            hints_completed: preferences.hints_completed,
+            hint_step: 0,
+            hint_forced_settings: false,
+            hint_rects: HashMap::new(),
+            prot_findings: Vec::new(),
+            prot_selected: HashSet::new(),
+            prot_scanning: false,
+            prot_scan_counter: Arc::new(AtomicUsize::new(0)),
+            prot_cancel: Arc::new(AtomicBool::new(false)),
+            prot_status: String::new(),
+            prot_alerts: Vec::new(),
+            prot_quarantine: protection::list_quarantine(),
+            prot_monitor_on: false,
+            prot_auto_block: preferences.auto_block_threats,
+            prot_auto_block_flag: auto_block_flag,
+            prot_monitor_stop: Arc::new(AtomicBool::new(false)),
+            prot_delete_pending: Vec::new(),
+            prot_delete_confirm: false,
+            prot_quarantine_delete: None,
             tab_anim_start: None,
             tab_anim_dir: 1.0,
             opened_at: None,
@@ -471,21 +604,28 @@ impl PusaApp {
             .visible_features()
             .first()
             .copied()
-            .unwrap_or(Feature::UnpackPma);
+            .unwrap_or(Feature::CaptureBackup);
         // Sweep the registry on a worker thread so the window paints
         // immediately even on a slow machine.
         app.start_app_scan(false);
-        // The first visible tab may already be Registry & AppData or Autoruns
-        // (for example after adaptive ordering). No tab switch happens in that
-        // case, so start its scan here as well.
+        // The first visible tab may already be Registry & AppData, Autoruns or
+        // Protection; no tab switch happens in that case, so start its work
+        // here as well.
         match app.current {
             Feature::Leftovers => app.start_leftover_scan(),
             Feature::Autoruns => app.start_autorun_scan(),
             _ => {}
         }
+        // Start the live behavioural monitor when the user has it enabled.
+        if preferences.realtime_protection {
+            app.start_monitor();
+        }
         // Check GitHub in the background; a slow or offline network must not
-        // delay the window or the first scan.
-        app.start_update_check();
+        // delay the window or the first scan. When automatic checks are off
+        // the user can still check manually from Settings.
+        if app.auto_check_updates {
+            app.start_update_check(true);
+        }
         // Point `.psbu` at the running executable and install the backup icon,
         // so double-clicking a backup always opens this build. Successful
         // registration stays silent; only problems are worth reporting.
@@ -532,9 +672,9 @@ impl PusaApp {
     /// edits tab settings, so usage counts never move tabs mid-session.
     fn order_visible_tabs(
         tab_order: &[Feature],
-        hidden: &[bool; 5],
+        hidden: &[bool; FEATURE_COUNT],
         sort_by_usage: bool,
-        usage: &[u64; 5],
+        usage: &[u64; FEATURE_COUNT],
     ) -> Vec<Feature> {
         let mut visible: Vec<Feature> = tab_order
             .iter()
@@ -542,7 +682,7 @@ impl PusaApp {
             .filter(|feature| !hidden[feature.index()])
             .collect();
         if visible.is_empty() {
-            visible.push(Feature::UnpackPma);
+            visible.push(Feature::CaptureBackup);
         }
         if sort_by_usage {
             // Stable sort: equal usage keeps the user's manual order.
@@ -574,6 +714,8 @@ impl PusaApp {
             egui::Button::selectable(self.settings_open, egui::RichText::new("Settings").strong()),
         );
         self.settings_button_rect = Some(response.rect);
+        self.hint_rects
+            .insert(HintKey::SettingsButton, response.rect);
         if response.clicked() {
             self.settings_open = !self.settings_open;
         }
@@ -646,163 +788,315 @@ impl PusaApp {
                                 ui.separator();
                                 ui.add_space(6.0);
 
-                                ui.label(egui::RichText::new("Appearance").strong());
-                                ui.horizontal(|ui| {
-                                    ui.label("Theme:");
-                                    for option in ThemeKind::ALL {
-                                        let selected = self.theme == option;
-                                        let response = animated_button(
-                                            ui,
-                                            true,
-                                            Some(selected),
-                                            egui::Button::selectable(selected, option.label()),
-                                        );
-                                        if response.clicked() && !selected {
-                                            self.theme = option;
-                                            theme::apply(ctx, option);
-                                            changed = true;
-                                        }
-                                    }
-                                });
+                                // The panel can grow past the window height on
+                                // small screens; the header stays fixed and the
+                                // sections scroll underneath it.
+                                let hint_key = self.current_hint_key();
+                                let scroll_h = (ctx.content_rect().height() - 150.0).max(180.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("settings_scroll")
+                                    .max_height(scroll_h)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                let appearance = ui
+                                    .scope(|ui| {
+                                        ui.label(egui::RichText::new("Appearance").strong());
+                                        ui.horizontal(|ui| {
+                                            ui.label("Theme:");
+                                            for option in ThemeKind::ALL {
+                                                let selected = self.theme == option;
+                                                let response = animated_button(
+                                                    ui,
+                                                    true,
+                                                    Some(selected),
+                                                    egui::Button::selectable(selected, option.label()),
+                                                );
+                                                if response.clicked() && !selected {
+                                                    self.theme = option;
+                                                    theme::apply(ctx, option);
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
+                                    })
+                                    .response;
+                                self.hint_rects
+                                    .insert(HintKey::SettingsAppearance, appearance.rect);
 
                                 ui.add_space(10.0);
                                 ui.separator();
                                 ui.add_space(6.0);
-                                ui.label(egui::RichText::new("Performance").strong());
-                                if ui
-                                    .checkbox(&mut self.animations, "Enable animations")
-                                    .changed()
-                                {
-                                    changed = true;
-                                    if !self.animations {
-                                        self.finish_animations();
-                                    }
-                                }
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Turn animations off on older PCs: screens open instantly \
-                                         and the log updates without the typing effect.",
-                                    )
-                                    .small()
-                                    .color(ui.visuals().weak_text_color()),
-                                );
-
-                                ui.add_space(10.0);
-                                ui.separator();
-                                ui.add_space(6.0);
-                                ui.label(egui::RichText::new("Tabs").strong());
-                                if ui
-                                    .checkbox(
-                                        &mut self.sort_tabs_by_usage,
-                                        "Order tabs by most used",
-                                    )
-                                    .on_hover_text(
-                                        "The most used tab moves to position 1, the second most \
-                                         used to position 2, and so on. Only presses of a tab's \
-                                         main action button count, and the order applies from the \
-                                         next launch so tabs never move while you work.",
-                                    )
-                                    .changed()
-                                {
-                                    changed = true;
-                                    tabs_changed = true;
-                                }
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Reorder with ↑/↓, uncheck Show to hide a tab. Usage \
-                                         counts presses of each tab's main action button (not \
-                                         visits), and ties keep your manual order.",
-                                    )
-                                    .small()
-                                    .color(ui.visuals().weak_text_color()),
-                                );
-                                ui.add_space(4.0);
-                                let visible_count = Feature::ALL
-                                    .iter()
-                                    .filter(|feature| !self.hidden[feature.index()])
-                                    .count();
-                                for index in 0..self.tab_order.len() {
-                                    let feature = self.tab_order[index];
-                                    ui.horizontal(|ui| {
-                                        ui.label(format!("{}.", index + 1));
-                                        ui.add_sized(
-                                            [175.0, 20.0],
-                                            egui::Label::new(feature.label()).truncate(),
-                                        );
-                                        if animated_button(
-                                            ui,
-                                            index > 0,
-                                            None,
-                                            egui::Button::new("↑").small(),
-                                        )
-                                        .on_hover_text("Move this tab up")
-                                        .clicked()
-                                        {
-                                            self.tab_order.swap(index, index - 1);
-                                            changed = true;
-                                            tabs_changed = true;
-                                        }
-                                        if animated_button(
-                                            ui,
-                                            index + 1 < self.tab_order.len(),
-                                            None,
-                                            egui::Button::new("↓").small(),
-                                        )
-                                        .on_hover_text("Move this tab down")
-                                        .clicked()
-                                        {
-                                            self.tab_order.swap(index, index + 1);
-                                            changed = true;
-                                            tabs_changed = true;
-                                        }
-                                        let mut shown = !self.hidden[feature.index()];
-                                        let can_toggle = shown || visible_count > 1;
+                                let performance = ui
+                                    .scope(|ui| {
+                                        ui.label(egui::RichText::new("Performance").strong());
                                         if ui
-                                            .add_enabled(
-                                                can_toggle,
-                                                egui::Checkbox::new(&mut shown, "Show"),
-                                            )
-                                            .on_hover_text(if visible_count == 1 && shown {
-                                                "At least one tab must stay visible."
-                                            } else {
-                                                "Show or hide this tab in the tab strip."
-                                            })
+                                            .checkbox(&mut self.animations, "Enable animations")
                                             .changed()
                                         {
-                                            self.hidden[feature.index()] = !shown;
+                                            changed = true;
+                                            if !self.animations {
+                                                self.finish_animations();
+                                            }
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Turn animations off on older PCs: screens open instantly \
+                                                 and the log updates without the typing effect.",
+                                            )
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    })
+                                    .response;
+                                self.hint_rects
+                                    .insert(HintKey::SettingsPerformance, performance.rect);
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                let tabs = ui
+                                    .scope(|ui| {
+                                        ui.label(egui::RichText::new("Tabs").strong());
+                                        if ui
+                                            .checkbox(
+                                                &mut self.sort_tabs_by_usage,
+                                                "Order tabs by most used",
+                                            )
+                                            .on_hover_text(
+                                                "The most used tab moves to position 1, the second most \
+                                                 used to position 2, and so on. Only presses of a tab's \
+                                                 main action button count, and the order applies from the \
+                                                 next launch so tabs never move while you work.",
+                                            )
+                                            .changed()
+                                        {
                                             changed = true;
                                             tabs_changed = true;
                                         }
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Reorder with ↑/↓, uncheck Show to hide a tab. Usage \
+                                                 counts presses of each tab's main action button (not \
+                                                 visits), and ties keep your manual order.",
+                                            )
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                        ui.add_space(4.0);
+                                        let visible_count = Feature::ALL
+                                            .iter()
+                                            .filter(|feature| !self.hidden[feature.index()])
+                                            .count();
+                                        for index in 0..self.tab_order.len() {
+                                            let feature = self.tab_order[index];
+                                            ui.horizontal(|ui| {
+                                                ui.label(format!("{}.", index + 1));
+                                                ui.add_sized(
+                                                    [175.0, 20.0],
+                                                    egui::Label::new(feature.label()).truncate(),
+                                                );
+                                                if animated_button(
+                                                    ui,
+                                                    index > 0,
+                                                    None,
+                                                    egui::Button::new("↑").small(),
+                                                )
+                                                .on_hover_text("Move this tab up")
+                                                .clicked()
+                                                {
+                                                    self.tab_order.swap(index, index - 1);
+                                                    changed = true;
+                                                    tabs_changed = true;
+                                                }
+                                                if animated_button(
+                                                    ui,
+                                                    index + 1 < self.tab_order.len(),
+                                                    None,
+                                                    egui::Button::new("↓").small(),
+                                                )
+                                                .on_hover_text("Move this tab down")
+                                                .clicked()
+                                                {
+                                                    self.tab_order.swap(index, index + 1);
+                                                    changed = true;
+                                                    tabs_changed = true;
+                                                }
+                                                let mut shown = !self.hidden[feature.index()];
+                                                let can_toggle = shown || visible_count > 1;
+                                                if ui
+                                                    .add_enabled(
+                                                        can_toggle,
+                                                        egui::Checkbox::new(&mut shown, "Show"),
+                                                    )
+                                                    .on_hover_text(if visible_count == 1 && shown {
+                                                        "At least one tab must stay visible."
+                                                    } else {
+                                                        "Show or hide this tab in the tab strip."
+                                                    })
+                                                    .changed()
+                                                {
+                                                    self.hidden[feature.index()] = !shown;
+                                                    changed = true;
+                                                    tabs_changed = true;
+                                                }
+                                            });
+                                        }
+                                        ui.add_space(4.0);
+                                        if animated_button(
+                                            ui,
+                                            true,
+                                            None,
+                                            egui::Button::new("Reset tab order & usage"),
+                                        )
+                                        .on_hover_text(
+                                            "Restore the default tab order, show every tab and clear the \
+                                             use counters.",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.tab_order = Feature::ALL.to_vec();
+                                            self.hidden = [false; FEATURE_COUNT];
+                                            self.tab_usage = [0; FEATURE_COUNT];
+                                            self.sort_tabs_by_usage = true;
+                                            changed = true;
+                                            tabs_changed = true;
+                                        }
+                                    })
+                                    .response;
+                                self.hint_rects.insert(HintKey::SettingsTabs, tabs.rect);
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                let protection = ui
+                                    .scope(|ui| {
+                                        ui.label(egui::RichText::new("Protection").strong());
+                                        let mut realtime = self.prot_monitor_on;
+                                        if ui
+                                            .checkbox(&mut realtime, "Real-time protection")
+                                            .on_hover_text(
+                                                "Monitor running processes, core Windows modules and \
+                                                 startup entries while PUSA is open.",
+                                            )
+                                            .changed()
+                                        {
+                                            if realtime {
+                                                self.start_monitor();
+                                            } else {
+                                                self.stop_monitor();
+                                            }
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.prot_auto_block,
+                                                "Block & quarantine threats automatically",
+                                            )
+                                            .on_hover_text(
+                                                "Terminate suspicious processes, quarantine their \
+                                                 files and remove malicious startup entries outside \
+                                                 Windows and Program Files.",
+                                            )
+                                            .changed()
+                                        {
+                                            self.prot_auto_block_flag
+                                                .store(self.prot_auto_block, Ordering::Relaxed);
+                                            changed = true;
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Real-time protection starts with PUSA when enabled. \
+                                                 Windows and Program Files are never modified; locked \
+                                                 files are scheduled for deletion at the next restart.",
+                                            )
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                        );
+                                    })
+                                    .response;
+                                self.hint_rects
+                                    .insert(HintKey::SettingsProtection, protection.rect);
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                self.update_settings_section(ui, &mut changed);
+
+                                ui.add_space(10.0);
+                                ui.separator();
+                                ui.add_space(6.0);
+                                let hints = ui
+                                    .scope(|ui| {
+                                        ui.label(egui::RichText::new("Guided hints").strong());
+                                        let mut enabled = self.hints_enabled;
+                                        if ui
+                                            .checkbox(&mut enabled, "Show guided hints")
+                                            .on_hover_text(
+                                                "Bubble hints explain every tab, button and Settings \
+                                                 feature. They run once on first launch; re-enable \
+                                                 them here to see the tour again.",
+                                            )
+                                            .changed()
+                                        {
+                                            self.hints_enabled = enabled;
+                                            if enabled {
+                                                // Re-enabling starts the tour from the beginning.
+                                                self.hints_completed = false;
+                                                self.hint_step = 0;
+                                                self.hint_forced_settings = self.settings_open;
+                                            } else {
+                                                self.hints_completed = true;
+                                                self.hint_step = 0;
+                                                self.hint_forced_settings = false;
+                                            }
+                                            changed = true;
+                                        }
+                                        if animated_button(
+                                            ui,
+                                            true,
+                                            None,
+                                            egui::Button::new("Replay guided hints"),
+                                        )
+                                        .on_hover_text(
+                                            "Show the guided tour again from the first step.",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.hints_enabled = true;
+                                            self.hints_completed = false;
+                                            self.hint_step = 0;
+                                            self.hint_forced_settings = self.settings_open;
+                                            changed = true;
+                                        }
+                                    })
+                                    .response;
+                                self.hint_rects.insert(HintKey::SettingsHints, hints.rect);
+
+                                // If the active hint points at a Settings section
+                                // that scrolled out of view, bring it back so the
+                                // highlight and bubble are always visible.
+                                if let Some(key) = hint_key {
+                                    if key.is_settings() {
+                                        if let Some(rect) = self.hint_rects.get(&key).copied() {
+                                            if !ui.clip_rect().contains(rect.center()) {
+                                                ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                                ctx.request_repaint();
+                                            }
+                                        }
+                                    }
+                                }
                                     });
-                                }
-                                ui.add_space(4.0);
-                                if animated_button(
-                                    ui,
-                                    true,
-                                    None,
-                                    egui::Button::new("Reset tab order & usage"),
-                                )
-                                .on_hover_text(
-                                    "Restore the default tab order, show every tab and clear the \
-                                     use counters.",
-                                )
-                                .clicked()
-                                {
-                                    self.tab_order = Feature::ALL.to_vec();
-                                    self.hidden = [false; 5];
-                                    self.tab_usage = [0; 5];
-                                    self.sort_tabs_by_usage = true;
-                                    changed = true;
-                                    tabs_changed = true;
-                                }
-                                self.update_settings_section(ui);
                             },
                         );
                     });
             });
         self.settings_rect = Some(area.response.rect);
 
-        if self.settings_open && !close && ctx.input(|i| i.pointer.any_click()) {
+        if self.settings_open
+            && !close
+            && !self.hint_forced_settings
+            && ctx.input(|i| i.pointer.any_click())
+        {
             let inside = ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| {
                 self.settings_rect.is_some_and(|rect| rect.contains(pos))
                     || self
@@ -832,7 +1126,7 @@ impl PusaApp {
                     .visible_features()
                     .first()
                     .copied()
-                    .unwrap_or(Feature::UnpackPma);
+                    .unwrap_or(Feature::CaptureBackup);
                 if next != self.current {
                     let now = ctx.input(|i| i.time);
                     self.switch_feature(next, now);
@@ -865,6 +1159,12 @@ impl PusaApp {
                 .map(|feature| feature.key().to_string())
                 .collect(),
             tab_usage,
+            auto_check_updates: self.auto_check_updates,
+            hints_enabled: self.hints_enabled,
+            hints_completed: self.hints_completed,
+            realtime_protection: self.prot_monitor_on,
+            auto_block_threats: self.prot_auto_block,
+            layout_version: settings::CURRENT_LAYOUT_VERSION,
         });
     }
 
@@ -929,10 +1229,11 @@ impl PusaApp {
 
         // Utility buttons come first: Clear log on top, Refresh under it.
         // Clearing only empties the panel; the log file keeps its history.
-        if animated_button(ui, true, None, egui::Button::new("Clear log"))
-            .on_hover_text("Empty the log panel. The log file on disk keeps its history.")
-            .clicked()
-        {
+        let clear_response = animated_button(ui, true, None, egui::Button::new("Clear log"))
+            .on_hover_text("Empty the log panel. The log file on disk keeps its history.");
+        self.hint_rects
+            .insert(HintKey::ClearLog, clear_response.rect);
+        if clear_response.clicked() {
             self.tab_logs[self.current.index()].clear();
             self.log_text.clear();
             self.log_wipe = true;
@@ -943,12 +1244,13 @@ impl PusaApp {
         // for the audit, so the audit tabs also refresh that list.
         let busy = self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy;
         ui.add_space(6.0);
-        if animated_button(ui, !busy, None, egui::Button::new("Refresh"))
+        let refresh_response = animated_button(ui, !busy, None, egui::Button::new("Refresh"))
             .on_hover_text(
                 "Rescan the data shown on this tab, clear the log and drop the current selection.",
-            )
-            .clicked()
-        {
+            );
+        self.hint_rects
+            .insert(HintKey::Refresh, refresh_response.rect);
+        if refresh_response.clicked() {
             let now = ui.input(|i| i.time);
             match self.current {
                 Feature::Leftovers => {
@@ -960,6 +1262,11 @@ impl PusaApp {
                     self.clear_log_panel();
                     self.start_autorun_scan();
                 }
+                Feature::Protection => {
+                    self.clear_log_panel();
+                    self.prot_quarantine = protection::list_quarantine();
+                    self.prot_status = "Quarantine list refreshed.".to_string();
+                }
                 _ => self.refresh_apps(now),
             }
         }
@@ -970,9 +1277,11 @@ impl PusaApp {
         ui.add_space(10.0);
         match self.current {
             Feature::UnpackPma => {
-                if primary_button(ui, !self.t1_busy, "Unpack & repack as standalone setup")
-                    .clicked()
-                {
+                let response =
+                    primary_button(ui, !self.t1_busy, "Unpack & repack as standalone setup");
+                self.hint_rects
+                    .insert(HintKey::PrimaryAction, response.rect);
+                if response.clicked() {
                     self.record_tab_use(Feature::UnpackPma);
                     self.run_repack();
                 }
@@ -989,14 +1298,20 @@ impl PusaApp {
                 } else {
                     format!("Create backup ({} selected)", count)
                 };
-                if primary_button(ui, !self.b3_busy, label).clicked() {
+                let response = primary_button(ui, !self.b3_busy, label);
+                self.hint_rects
+                    .insert(HintKey::PrimaryAction, response.rect);
+                if response.clicked() {
                     self.record_tab_use(Feature::CaptureBackup);
                     self.run_backup();
                 }
                 self.action_status(ui, self.b3_status.clone());
             }
             Feature::CaptureBackup => {
-                if primary_button(ui, !self.t2_busy, "Capture & build setup").clicked() {
+                let response = primary_button(ui, !self.t2_busy, "Capture & build setup");
+                self.hint_rects
+                    .insert(HintKey::PrimaryAction, response.rect);
+                if response.clicked() {
                     self.record_tab_use(Feature::CaptureBackup);
                     self.run_capture();
                 }
@@ -1004,7 +1319,10 @@ impl PusaApp {
             Feature::Restore => {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
                 let label = format!("Install selected apps ({})", self.imp_selected.len());
-                if primary_button(ui, enabled, label).clicked() {
+                let response = primary_button(ui, enabled, label);
+                self.hint_rects
+                    .insert(HintKey::PrimaryAction, response.rect);
+                if response.clicked() {
                     self.record_tab_use(Feature::Restore);
                     self.run_import();
                 }
@@ -1027,7 +1345,10 @@ impl PusaApp {
                         !self.leftover_busy && !self.leftovers_loading && total > 0,
                     )
                 };
-                if primary_button(ui, enabled, label).clicked() {
+                let response = primary_button(ui, enabled, label);
+                self.hint_rects
+                    .insert(HintKey::PrimaryAction, response.rect);
+                if response.clicked() {
                     self.record_tab_use(Feature::Leftovers);
                     if count == 0 {
                         self.leftovers_selected = self
@@ -1042,11 +1363,41 @@ impl PusaApp {
                 self.action_status(ui, self.leftover_status.clone());
             }
             Feature::Autoruns => {
-                if primary_button(ui, !self.autoruns_loading, "Rescan autoruns").clicked() {
+                let response = primary_button(ui, !self.autoruns_loading, "Rescan autoruns");
+                self.hint_rects
+                    .insert(HintKey::PrimaryAction, response.rect);
+                if response.clicked() {
                     self.record_tab_use(Feature::Autoruns);
                     self.start_autorun_scan();
                 }
                 self.action_status(ui, self.autoruns_status.clone());
+            }
+            Feature::Protection => {
+                let count = self.prot_selected.len();
+                let label = if count > 0 {
+                    format!("Quarantine selected ({})", count)
+                } else {
+                    "Quick scan".to_string()
+                };
+                let response = primary_button(ui, !self.prot_scanning, label);
+                self.hint_rects
+                    .insert(HintKey::PrimaryAction, response.rect);
+                if response.clicked() {
+                    self.record_tab_use(Feature::Protection);
+                    if count > 0 {
+                        let paths: Vec<PathBuf> = self
+                            .prot_findings
+                            .iter()
+                            .filter(|finding| self.prot_selected.contains(&finding.path))
+                            .map(|finding| finding.path.clone())
+                            .collect();
+                        self.quarantine_paths(paths);
+                    } else {
+                        let roots = protection::quick_scan_roots();
+                        self.start_protection_scan(roots);
+                    }
+                }
+                self.action_status(ui, self.prot_status.clone());
             }
         }
     }
@@ -1316,12 +1667,15 @@ impl PusaApp {
 
     /// Ask GitHub for the newest release on a worker thread. Called at
     /// startup and from the Settings "Check for updates" button.
-    fn start_update_check(&mut self) {
+    fn start_update_check(&mut self, auto: bool) {
         self.update_state = UpdateState::Checking;
         self.update_banner_hidden = false;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::UpdateChecked(update::check_latest()));
+            let _ = tx.send(Msg::UpdateChecked {
+                result: update::check_latest(),
+                auto,
+            });
         });
     }
 
@@ -1451,44 +1805,74 @@ impl PusaApp {
 
     /// "Updates" block inside the Settings panel: current version, status and
     /// buttons to check again or install the available release.
-    fn update_settings_section(&mut self, ui: &mut egui::Ui) {
+    fn update_settings_section(&mut self, ui: &mut egui::Ui, changed: &mut bool) {
         ui.add_space(10.0);
         ui.separator();
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("Updates").strong());
-        ui.label(
-            egui::RichText::new(format!("Installed version: v{}", env!("CARGO_PKG_VERSION")))
-                .small()
-                .color(ui.visuals().weak_text_color()),
-        );
-        let mut check = false;
-        let mut download = false;
-        let mut notes = false;
-        match &self.update_state {
-            UpdateState::Checking => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Checking GitHub for updates...");
-                });
-            }
-            UpdateState::Idle => {
-                ui.label("PUSA is up to date.");
-                if animated_button(ui, true, None, egui::Button::new("Check for updates")).clicked()
-                {
-                    check = true;
-                }
-            }
-            UpdateState::Failed(e) => {
-                ui.label(format!("Could not check for updates: {}", e));
-                if animated_button(ui, true, None, egui::Button::new("Check again")).clicked() {
-                    check = true;
-                }
-            }
-            UpdateState::Available(release) => {
+        let section = ui
+            .scope(|ui| {
+                ui.label(egui::RichText::new("Updates").strong());
                 ui.label(
-                    egui::RichText::new(format!("PUSA {} is available.", release.version)).strong(),
+                    egui::RichText::new(format!(
+                        "Installed version: v{}",
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
                 );
+                if ui
+            .checkbox(
+                &mut self.auto_check_updates,
+                "Check for updates automatically at startup",
+            )
+            .on_hover_text(
+                "When a newer release is found at startup, PUSA asks whether to download and \
+                 install it now. Nothing is installed without your confirmation.",
+            )
+            .changed()
+        {
+            *changed = true;
+        }
                 ui.label(
+                    egui::RichText::new(
+                        "When automatic checks are off you can still check manually below.",
+                    )
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+                );
+                ui.add_space(4.0);
+                let mut check = false;
+                let mut download = false;
+                let mut notes = false;
+                match &self.update_state {
+                    UpdateState::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking GitHub for updates...");
+                        });
+                    }
+                    UpdateState::Idle => {
+                        ui.label("PUSA is up to date.");
+                        if animated_button(ui, true, None, egui::Button::new("Check for updates"))
+                            .clicked()
+                        {
+                            check = true;
+                        }
+                    }
+                    UpdateState::Failed(e) => {
+                        ui.label(format!("Could not check for updates: {}", e));
+                        if animated_button(ui, true, None, egui::Button::new("Check again"))
+                            .clicked()
+                        {
+                            check = true;
+                        }
+                    }
+                    UpdateState::Available(release) => {
+                        ui.label(
+                            egui::RichText::new(format!("PUSA {} is available.", release.version))
+                                .strong(),
+                        );
+                        ui.label(
                     egui::RichText::new(
                         "Download & install updates this copy in place; no need to uninstall \
                          the old version first. Settings and backups are kept.",
@@ -1496,56 +1880,63 @@ impl PusaApp {
                     .small()
                     .color(ui.visuals().weak_text_color()),
                 );
-                ui.horizontal(|ui| {
-                    if release.setup_url.is_some() {
-                        if animated_button(
-                            ui,
-                            true,
-                            Some(true),
-                            egui::Button::new("Download & install"),
-                        )
-                        .clicked()
-                        {
-                            download = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if release.setup_url.is_some() {
+                                if animated_button(
+                                    ui,
+                                    true,
+                                    Some(true),
+                                    egui::Button::new("Download & install"),
+                                )
+                                .clicked()
+                                {
+                                    download = true;
+                                }
+                            }
+                            if animated_button(ui, true, None, egui::Button::new("Release notes"))
+                                .clicked()
+                            {
+                                notes = true;
+                            }
+                            if animated_button(ui, true, None, egui::Button::new("Check again"))
+                                .clicked()
+                            {
+                                check = true;
+                            }
+                        });
                     }
-                    if animated_button(ui, true, None, egui::Button::new("Release notes")).clicked()
-                    {
-                        notes = true;
+                    UpdateState::Downloading(release) => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(format!("Downloading PUSA {}...", release.version));
+                        });
                     }
-                    if animated_button(ui, true, None, egui::Button::new("Check again")).clicked() {
-                        check = true;
+                    UpdateState::Installing => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Starting the updater...");
+                        });
                     }
-                });
-            }
-            UpdateState::Downloading(release) => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(format!("Downloading PUSA {}...", release.version));
-                });
-            }
-            UpdateState::Installing => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Starting the updater...");
-                });
-            }
-        }
-        if check {
-            self.start_update_check();
-        }
-        if download {
-            self.start_update_download();
-        }
-        if notes {
-            let url = match &self.update_state {
-                UpdateState::Available(release) => release.html_url.clone(),
-                _ => update::releases_url(),
-            };
-            if let Err(e) = shell_open::open_url(&url) {
-                error_dialog("Cannot open the release page", &e);
-            }
-        }
+                }
+                if check {
+                    self.start_update_check(false);
+                }
+                if download {
+                    self.start_update_download();
+                }
+                if notes {
+                    let url = match &self.update_state {
+                        UpdateState::Available(release) => release.html_url.clone(),
+                        _ => update::releases_url(),
+                    };
+                    if let Err(e) = shell_open::open_url(&url) {
+                        error_dialog("Cannot open the release page", &e);
+                    }
+                }
+            })
+            .response;
+        self.hint_rects
+            .insert(HintKey::SettingsUpdates, section.rect);
     }
 
     /// Drop the current selection, rewind the log and start the app-list
@@ -1645,7 +2036,633 @@ impl PusaApp {
         });
     }
 
-    /// Delete the checked leftovers on a worker thread, then rescan both the
+    // -----------------------------------------------------------------
+    // Protection tab: offline scan, quarantine and live monitor
+    // -----------------------------------------------------------------
+
+    /// Start the behavioural monitor on a background thread. Calling it while
+    /// the monitor is already running is a no-op.
+    fn start_monitor(&mut self) {
+        if self.prot_monitor_on {
+            return;
+        }
+        // A fresh flag is used for each run, so stopping and starting again
+        // never leaves a stale "stop" value behind.
+        self.prot_monitor_stop = Arc::new(AtomicBool::new(false));
+        self.prot_monitor_on = true;
+        let tx = self.tx.clone();
+        let log = self.log_sink_for(Feature::Protection);
+        let auto_block = self.prot_auto_block_flag.clone();
+        let stop = self.prot_monitor_stop.clone();
+        protection::spawn_monitor(
+            move |alert| {
+                let _ = tx.send(Msg::ProtectionAlert(alert));
+            },
+            log,
+            auto_block,
+            stop,
+        );
+        self.write_log_for(
+            Feature::Protection,
+            "Real-time protection enabled: monitoring processes, core Windows modules and startup entries.",
+        );
+    }
+
+    fn stop_monitor(&mut self) {
+        if !self.prot_monitor_on {
+            return;
+        }
+        self.prot_monitor_stop.store(true, Ordering::Relaxed);
+        self.prot_monitor_on = false;
+        self.write_log_for(Feature::Protection, "Real-time protection turned off.");
+    }
+
+    fn toggle_monitor(&mut self) {
+        if self.prot_monitor_on {
+            self.stop_monitor();
+        } else {
+            self.start_monitor();
+        }
+        self.save_settings();
+    }
+
+    fn start_protection_scan(&mut self, roots: Vec<PathBuf>) {
+        if self.prot_scanning {
+            return;
+        }
+        if roots.is_empty() {
+            self.log_error_for(
+                Feature::Protection,
+                "Nothing to scan",
+                "No scannable folders were found. Use Scan folder to pick a location.",
+            );
+            return;
+        }
+        self.prot_scanning = true;
+        self.prot_cancel.store(false, Ordering::Relaxed);
+        self.prot_scan_counter.store(0, Ordering::Relaxed);
+        self.prot_findings.clear();
+        self.prot_selected.clear();
+        self.prot_status = format!("Scanning {} location(s)...", roots.len());
+        self.write_log_for(
+            Feature::Protection,
+            &format!(
+                "==== Protection scan started: {} location(s) ====",
+                roots.len()
+            ),
+        );
+        for root in &roots {
+            self.write_log_for(
+                Feature::Protection,
+                &format!("Scanning: {}", root.display()),
+            );
+        }
+        let tx = self.tx.clone();
+        let log = self.log_sink_for(Feature::Protection);
+        let cancel = self.prot_cancel.clone();
+        let counter = self.prot_scan_counter.clone();
+        std::thread::spawn(move || {
+            let report = protection::scan(&roots, &log, &cancel, &counter);
+            let _ = tx.send(Msg::ProtectionScanDone { report });
+        });
+    }
+
+    /// Quarantine one or more files. Files on the findings list use their
+    /// stored score/reasons; anything else is analysed first.
+    fn quarantine_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut failed: Vec<String> = Vec::new();
+        for path in paths {
+            let (severity, score, reasons) = self
+                .prot_findings
+                .iter()
+                .find(|finding| finding.path == path)
+                .map(|finding| (finding.severity, finding.score, finding.reasons.clone()))
+                .or_else(|| {
+                    protection::analyze_file(&path)
+                        .map(|finding| (finding.severity, finding.score, finding.reasons))
+                })
+                .unwrap_or((
+                    Severity::Medium,
+                    30,
+                    vec!["Manually selected for quarantine by the user.".to_string()],
+                ));
+            match protection::quarantine_file(&path, severity, score, &reasons) {
+                Ok(entry) => {
+                    self.write_log_for(
+                        Feature::Protection,
+                        &format!(
+                            "QUARANTINED: {} (id {}, score {})",
+                            path.display(),
+                            entry.id,
+                            score
+                        ),
+                    );
+                    self.prot_findings.retain(|finding| finding.path != path);
+                    self.prot_selected.remove(&path);
+                    self.prot_status = format!(
+                        "Quarantined {}",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string())
+                    );
+                }
+                Err(e) => {
+                    self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                    failed.push(e);
+                }
+            }
+        }
+        self.prot_quarantine = protection::list_quarantine();
+        if let Some(first) = failed.into_iter().next() {
+            error_dialog("Quarantine failed", &first);
+        }
+    }
+
+    /// Permanently delete files, scheduling locked ones for deletion at the
+    /// next restart.
+    fn delete_paths(&mut self, paths: Vec<PathBuf>) {
+        let mut failed: Vec<String> = Vec::new();
+        for path in paths {
+            match protection::remove_file_permanently(&path) {
+                Ok(outcome) => {
+                    self.write_log_for(
+                        Feature::Protection,
+                        &format!(
+                            "PERMANENTLY REMOVED: {} ({})",
+                            path.display(),
+                            outcome.message()
+                        ),
+                    );
+                    self.prot_findings.retain(|finding| finding.path != path);
+                    self.prot_selected.remove(&path);
+                    self.prot_status = format!(
+                        "{} {}",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string()),
+                        outcome.message()
+                    );
+                }
+                Err(e) => {
+                    self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                    failed.push(e);
+                }
+            }
+        }
+        if let Some(first) = failed.into_iter().next() {
+            error_dialog("Delete failed", &first);
+        }
+    }
+
+    fn restore_quarantine_entry(&mut self, id: &str) {
+        let Some(entry) = self
+            .prot_quarantine
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        match protection::restore_quarantine(&entry) {
+            Ok(()) => {
+                self.write_log_for(
+                    Feature::Protection,
+                    &format!(
+                        "RESTORED FROM QUARANTINE: {} -> {}",
+                        entry.name, entry.original
+                    ),
+                );
+                self.prot_status = format!("Restored {}", entry.name);
+            }
+            Err(e) => {
+                self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                error_dialog("Restore failed", &e);
+            }
+        }
+        self.prot_quarantine = protection::list_quarantine();
+    }
+
+    fn delete_quarantine_entry(&mut self, id: &str) {
+        let Some(entry) = self
+            .prot_quarantine
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        match protection::delete_quarantine(&entry) {
+            Ok(outcome) => {
+                self.write_log_for(
+                    Feature::Protection,
+                    &format!(
+                        "DELETED QUARANTINED COPY: {} ({})",
+                        entry.name,
+                        outcome.message()
+                    ),
+                );
+                self.prot_status = format!("Deleted quarantined copy of {}", entry.name);
+            }
+            Err(e) => {
+                self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                error_dialog("Delete failed", &e);
+            }
+        }
+        self.prot_quarantine = protection::list_quarantine();
+    }
+
+    // -----------------------------------------------------------------
+    // First-run guided hints
+    // -----------------------------------------------------------------
+
+    fn hint_steps(&self) -> Vec<HintStep> {
+        let mut steps: Vec<HintStep> = Vec::new();
+        steps.push(HintStep {
+            key: HintKey::TabStrip,
+            title: "Welcome to PUSA",
+            body:
+                "This strip holds every workspace tab. Click a numbered tab to switch tools; \
+                   your current tab, its own log and its selections are kept while you move around."
+                    .to_string(),
+        });
+        for feature in self.visible_features() {
+            let (title, body) = match feature {
+                Feature::CaptureBackup => (
+                    "Capture & Back up",
+                    "This is the first tab on a fresh install. Pick an installed application and \
+                     press Capture & build setup to package its files, registry keys and AppData. \
+                     Switch to Backup to create a .psbu backup of one or more applications.",
+                ),
+                Feature::Protection => (
+                    "Protection",
+                    "Offline malware protection. Quick scan uses heuristics on files (packing, \
+                     entropy, suspicious imports, scripts, keylogger APIs). Real-time protection \
+                     monitors processes, core Windows modules and startup entries, and can block \
+                     and quarantine threats automatically. Findings can be quarantined or deleted, \
+                     with step-by-step remediation guidance below.",
+                ),
+                Feature::Restore => (
+                    "Restore from a backup",
+                    "Open a .psbu backup made on this or another PC (or drop it on the window) and \
+                     install the selected applications, AppData folders and registry keys.",
+                ),
+                Feature::Leftovers => (
+                    "Registry & AppData",
+                    "Audit registry keys and AppData folders that belong to installed applications \
+                     and to programs you already uninstalled. Windows and driver entries are \
+                     protected and cannot be cleaned.",
+                ),
+                Feature::Autoruns => (
+                    "Autoruns",
+                    "Lists Run/RunOnce keys, Startup folders, scheduled tasks, services and drivers, \
+                     and marks entries with suspicious indicators. Click a row for details and \
+                     removal guidance.",
+                ),
+                Feature::UnpackPma => (
+                    "UnpackPMA",
+                    "This tab now sits at the end of the strip. Use it to unpack a setup/installer \
+                     and repack it as a standalone setup.",
+                ),
+            };
+            steps.push(HintStep {
+                key: HintKey::Tab(feature),
+                title,
+                body: body.to_string(),
+            });
+        }
+        steps.push(HintStep {
+            key: HintKey::Content,
+            title: "Tab workspace",
+            body: "The workspace changes with the selected tab. Headings stay at the top, lists \
+                   fill the middle, and the Action column lives in the bottom panel."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::ClearLog,
+            title: "Clear log",
+            body: "Empties only the log panel for the current tab. The log file on disk keeps its \
+                   full history."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::Refresh,
+            title: "Refresh",
+            body: "Rescans the data shown on the current tab and clears its selection. On \
+                   Protection it reloads the quarantine list."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::PrimaryAction,
+            title: "Main action",
+            body:
+                "The highlighted button performs the main action of the current tab, for example \
+                   Capture & build setup, Create backup or Quarantine selected. The green status \
+                   line below it reports the latest result."
+                    .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::LogPanel,
+            title: "Log panel",
+            body: "Every tab keeps its own log. Background progress bars and errors appear here, \
+                   and you can drag the panel's top edge to resize it."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::SettingsButton,
+            title: "Settings",
+            body: "Settings holds appearance, performance, tab order, protection, update and hint \
+                   options. Everything is saved as soon as you change it."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::SettingsAppearance,
+            title: "Settings: Appearance",
+            body: "Choose a theme. The change is applied immediately and remembered for the next \
+                   launch."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::SettingsPerformance,
+            title: "Settings: Performance",
+            body: "Turn animations off on older PCs: screens open instantly and the log updates \
+                   without the typing effect."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::SettingsTabs,
+            title: "Settings: Tabs",
+            body:
+                "Reorder tabs with the arrows, hide tabs with Show, and optionally order tabs by \
+                   how often you press their main action. Usage counts apply from the next launch \
+                   so tabs never move while you work. Reset restores the default order with \
+                   Capture & Back up first and UnpackPMA last."
+                    .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::SettingsProtection,
+            title: "Settings: Protection",
+            body: "Turn real-time protection and automatic blocking on or off. The monitor starts \
+                   with PUSA when enabled, and only touches suspicious sources outside Windows \
+                   and Program Files."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::SettingsUpdates,
+            title: "Settings: Updates",
+            body: "PUSA can check GitHub automatically at startup and ask whether to update. You \
+                   can also check manually here at any time; settings and backups are kept during \
+                   an in-place update."
+                .to_string(),
+        });
+        steps.push(HintStep {
+            key: HintKey::SettingsHints,
+            title: "Settings: Guided hints",
+            body:
+                "This tour runs only on first launch. Clear Show guided hints to turn hints off, \
+                   or press Replay guided hints to see it again."
+                    .to_string(),
+        });
+        if self.visible_features().contains(&Feature::Protection) {
+            steps.push(HintStep {
+                key: HintKey::ProtectionMonitor,
+                title: "Protection: Real-time monitor",
+                body: "Watch running processes for core Windows processes launching command or \
+                       script hosts, suspicious modules loaded into explorer.exe/lsass.exe and \
+                       similar processes (injection or keylogger hooks), and new Run/RunOnce or \
+                       Startup-folder entries. Automatic blocking quarantines the source and \
+                       removes the persistence entry."
+                    .to_string(),
+            });
+            steps.push(HintStep {
+                key: HintKey::ProtectionQuickScan,
+                title: "Protection: Quick scan",
+                body: "Scans Downloads, Desktop, Documents, Temp, per-user programs and Startup \
+                       folders with offline heuristics. Nothing is uploaded."
+                    .to_string(),
+            });
+            steps.push(HintStep {
+                key: HintKey::ProtectionScanFolder,
+                title: "Protection: Scan folder",
+                body: "Run the same heuristic analysis on any folder or drive you choose."
+                    .to_string(),
+            });
+            steps.push(HintStep {
+                key: HintKey::ProtectionFindings,
+                title: "Protection: Scan results",
+                body:
+                    "Suspicious files are listed with a severity, score and reasons. Select rows \
+                       to quarantine (reversible) or delete them (permanent). Hover a file name to \
+                       read every indicator behind its score."
+                        .to_string(),
+            });
+            steps.push(HintStep {
+                key: HintKey::ProtectionAlerts,
+                title: "Protection: Real-time alerts",
+                body:
+                    "Alerts show what the monitor detected while PUSA was running. BLOCKED means \
+                       the source was stopped, quarantined, scheduled for deletion on restart, or \
+                       removed from startup."
+                        .to_string(),
+            });
+            steps.push(HintStep {
+                key: HintKey::ProtectionQuarantine,
+                title: "Protection: Quarantine",
+                body: "Quarantine keeps a suspicious file safely with its original path and \
+                       indicators. Restore puts it back; Delete permanently removes the stored \
+                       copy. Quarantined files are never executed."
+                    .to_string(),
+            });
+            steps.push(HintStep {
+                key: HintKey::ProtectionGuidance,
+                title: "Protection: Remediation guidance",
+                body: "Step-by-step advice if something was found: disconnect from the internet, \
+                       quarantine or delete the file, restart and rescan, check startup entries, \
+                       run a full Microsoft Defender scan, and what to do when a file cannot be \
+                       deleted."
+                    .to_string(),
+            });
+        }
+        steps
+    }
+
+    /// True while the first-run guided tour is on screen.
+    fn hints_active(&self) -> bool {
+        self.hints_enabled && !self.hints_completed
+    }
+
+    /// Hint key targeted by the current tour step, if the tour is active.
+    fn current_hint_key(&self) -> Option<HintKey> {
+        if !self.hints_active() {
+            return None;
+        }
+        let steps = self.hint_steps();
+        steps.get(self.hint_step).map(|step| step.key)
+    }
+
+    /// Make the tab/Settings state match the current hint step before the UI
+    /// is painted, so the target widget's rect exists when the bubble is drawn.
+    fn sync_hints(&mut self, now: f64) {
+        if !self.hints_enabled || self.hints_completed {
+            return;
+        }
+        let steps = self.hint_steps();
+        if steps.is_empty() || self.hint_step >= steps.len() {
+            self.finish_hints();
+            return;
+        }
+        let key = steps[self.hint_step].key;
+        if key.is_settings() {
+            if !self.settings_open {
+                self.settings_open = true;
+                self.hint_forced_settings = true;
+            }
+        } else if self.hint_forced_settings {
+            self.settings_open = false;
+            self.hint_forced_settings = false;
+        }
+        if key.is_protection()
+            && self.current != Feature::Protection
+            && self.visible_features().contains(&Feature::Protection)
+        {
+            self.switch_feature(Feature::Protection, now);
+        }
+    }
+
+    fn finish_hints(&mut self) {
+        self.hints_completed = true;
+        self.hint_step = 0;
+        if self.hint_forced_settings {
+            self.settings_open = false;
+            self.hint_forced_settings = false;
+        }
+        self.save_settings();
+    }
+
+    /// Draw the dim layer, the highlight around the target widget and the
+    /// bubble with Back / Skip / Next buttons.
+    fn hint_overlay(&mut self, ctx: &egui::Context) {
+        if !self.hints_enabled || self.hints_completed {
+            return;
+        }
+        let steps = self.hint_steps();
+        if steps.is_empty() || self.hint_step >= steps.len() {
+            self.finish_hints();
+            return;
+        }
+        let index = self.hint_step;
+        let step = &steps[index];
+        let Some(rect) = self.hint_rects.get(&step.key).copied() else {
+            return;
+        };
+        let total = steps.len();
+        let screen = ctx.content_rect();
+        let accent = ctx.global_style().visuals.hyperlink_color;
+
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("hint_dim"),
+        ))
+        .rect_filled(screen, 0.0, egui::Color32::from_black_alpha(52));
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("hint_highlight"),
+        ))
+        .rect_stroke(
+            rect.expand(3.0),
+            6.0,
+            egui::Stroke::new(2.5, accent),
+            egui::StrokeKind::Outside,
+        );
+
+        let bubble_w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
+        let gap = 12.0;
+        let estimated_h = 250.0_f32;
+        let max_x = (screen.right() - bubble_w - 12.0).max(screen.left() + 12.0);
+        let x = (rect.center().x - bubble_w / 2.0).clamp(screen.left() + 12.0, max_x);
+        let below = rect.bottom() + gap;
+        let above = rect.top() - gap - estimated_h;
+        let y = if below + estimated_h <= screen.bottom() - 8.0 {
+            below
+        } else if above >= screen.top() + 8.0 {
+            above
+        } else {
+            (screen.bottom() - estimated_h - 8.0).max(screen.top() + 8.0)
+        };
+
+        let mut back = ctx.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+        let mut next = ctx.input(|i| {
+            i.key_pressed(egui::Key::ArrowRight)
+                || i.key_pressed(egui::Key::Enter)
+                || i.key_pressed(egui::Key::Space)
+        });
+        let mut skip = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        egui::Area::new(egui::Id::unique("hint_bubble"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::window(ui.style())
+                    .fill(ui.visuals().window_fill)
+                    .stroke(egui::Stroke::new(1.5, accent))
+                    .corner_radius(8)
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(bubble_w - 24.0);
+                        ui.label(
+                            egui::RichText::new(step.title)
+                                .size(16.0)
+                                .strong()
+                                .color(theme::heading_color(self.theme)),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(&step.body);
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("{} / {}", index + 1, total))
+                                    .small()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                            if index > 0
+                                && animated_button(
+                                    ui,
+                                    true,
+                                    None,
+                                    egui::Button::new("Back").small(),
+                                )
+                                .clicked()
+                            {
+                                back = true;
+                            }
+                            if animated_button(
+                                ui,
+                                true,
+                                None,
+                                egui::Button::new("Skip tour").small(),
+                            )
+                            .clicked()
+                            {
+                                skip = true;
+                            }
+                            let next_label = if index + 1 < total { "Next" } else { "Finish" };
+                            if primary_button(ui, true, next_label).clicked() {
+                                next = true;
+                            }
+                        });
+                    });
+            });
+
+        if skip {
+            self.finish_hints();
+        } else if back {
+            self.hint_step = index.saturating_sub(1);
+        } else if next {
+            if index + 1 >= total {
+                self.finish_hints();
+            } else {
+                self.hint_step = index + 1;
+            }
+        }
+    }
     /// installed applications and the audit so stale uninstall entries vanish
     /// from every tab.
     fn clean_selected_leftovers(&mut self) {
@@ -1902,6 +2919,872 @@ impl PusaApp {
                 open,
             });
         });
+    }
+
+    // -----------------------------------------------------------------
+    // Protection tab UI
+    // -----------------------------------------------------------------
+
+    fn protection_tab(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 22,
+                right: 22,
+                top: 0,
+                bottom: 0,
+            })
+            .show(ui, |ui| {
+                self.headline(ui, "Protection");
+                ui.label(
+                    "Offline malware protection: heuristic file scanning, real-time behavioural \
+                     monitoring and quarantine. PUSA does not upload files or rely on cloud \
+                     signatures; every result explains the local indicators behind it.",
+                );
+                ui.add_space(4.0);
+
+                let mut toggle_monitor = false;
+                let mut auto_block_changed = false;
+                let frame = self.section_frame();
+                let monitor_resp = frame.show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (color, text) = if self.prot_monitor_on {
+                            (
+                                egui::Color32::from_rgb(0, 150, 80),
+                                "Real-time protection: ON",
+                            )
+                        } else {
+                            (ui.visuals().weak_text_color(), "Real-time protection: OFF")
+                        };
+                        ui.label(egui::RichText::new(text).strong().color(color));
+                        let label = if self.prot_monitor_on {
+                            "Turn off"
+                        } else {
+                            "Turn on"
+                        };
+                        if animated_button(ui, true, None, egui::Button::new(label)).clicked() {
+                            toggle_monitor = true;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(format!("Alerts this session: {}", self.prot_alerts.len()));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(
+                                &mut self.prot_auto_block,
+                                "Block & quarantine threats automatically",
+                            )
+                            .changed()
+                        {
+                            auto_block_changed = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "Only High/Medium findings outside Windows and Program Files are \
+                                 touched.",
+                            )
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                        );
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Watches for core Windows processes launching command/script hosts, \
+                             suspicious modules loaded into explorer.exe/lsass.exe/etc. (code \
+                             injection, keylogger hooks) and new Run/RunOnce or Startup-folder \
+                             entries.",
+                        )
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
+                    );
+                });
+                self.hint_rects
+                    .insert(HintKey::ProtectionMonitor, monitor_resp.response.rect);
+                if toggle_monitor {
+                    self.toggle_monitor();
+                }
+                if auto_block_changed {
+                    self.prot_auto_block_flag
+                        .store(self.prot_auto_block, Ordering::Relaxed);
+                    self.save_settings();
+                }
+                ui.add_space(6.0);
+
+                let mut quick_scan = false;
+                let mut pick_folder = false;
+                let mut stop_scan = false;
+                ui.horizontal(|ui| {
+                    let quick = animated_button(
+                        ui,
+                        !self.prot_scanning,
+                        None,
+                        egui::Button::new("Quick scan"),
+                    );
+                    self.hint_rects
+                        .insert(HintKey::ProtectionQuickScan, quick.rect);
+                    if quick
+                        .on_hover_text(
+                            "Scan Downloads, Desktop, Documents, Temp, per-user programs and \
+                             Startup folders with offline heuristics.",
+                        )
+                        .clicked()
+                    {
+                        quick_scan = true;
+                    }
+                    let folder = animated_button(
+                        ui,
+                        !self.prot_scanning,
+                        None,
+                        egui::Button::new("Scan folder..."),
+                    );
+                    self.hint_rects
+                        .insert(HintKey::ProtectionScanFolder, folder.rect);
+                    if folder
+                        .on_hover_text(
+                            "Pick any folder or drive to scan with the offline heuristics.",
+                        )
+                        .clicked()
+                    {
+                        pick_folder = true;
+                    }
+                    if self.prot_scanning {
+                        if animated_button(ui, true, None, egui::Button::new("Stop scan")).clicked()
+                        {
+                            stop_scan = true;
+                        }
+                        ui.spinner();
+                        ui.label(format!(
+                            "{} file(s) scanned",
+                            self.prot_scan_counter.load(Ordering::Relaxed)
+                        ));
+                    } else {
+                        let high = self
+                            .prot_findings
+                            .iter()
+                            .filter(|finding| finding.severity == Severity::High)
+                            .count();
+                        ui.label(format!(
+                            "{} finding(s) · {} high risk · {} quarantined",
+                            self.prot_findings.len(),
+                            high,
+                            self.prot_quarantine.len()
+                        ));
+                    }
+                });
+                if quick_scan {
+                    let roots = protection::quick_scan_roots();
+                    self.start_protection_scan(roots);
+                }
+                if pick_folder {
+                    let mut dialog =
+                        rfd::FileDialog::new().set_title("Choose a folder to scan for malware");
+                    if let Some(dir) = self.picker_dir() {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if let Some(dir) = dialog.pick_folder() {
+                        self.remember_dir(&dir);
+                        self.start_protection_scan(vec![dir]);
+                    }
+                }
+                if stop_scan {
+                    self.prot_cancel.store(true, Ordering::Relaxed);
+                    self.prot_status = "Stopping scan...".to_string();
+                }
+                if !self.prot_status.is_empty() {
+                    ui.label(
+                        egui::RichText::new(self.prot_status.clone())
+                            .small()
+                            .color(egui::Color32::from_rgb(0, 150, 80)),
+                    );
+                }
+                ui.add_space(6.0);
+
+                let mut select_all = false;
+                let mut clear_sel = false;
+                let mut clear_alerts = false;
+                let mut quarantine_selected: Vec<PathBuf> = Vec::new();
+                let mut delete_selected: Vec<PathBuf> = Vec::new();
+                let mut row_quarantine: Option<PathBuf> = None;
+                let mut row_delete: Option<PathBuf> = None;
+                let mut row_open: Option<PathBuf> = None;
+                let mut restore_id: Option<String> = None;
+                let mut delete_q_id: Option<String> = None;
+                let hint_key = self.current_hint_key();
+
+                let weak = ui.visuals().weak_text_color();
+                let heading = theme::heading_color(self.theme);
+                let dark = self.theme.is_dark();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("protection_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // ---- Scan results ----
+                        let frame = self.section_frame();
+                        let findings_resp = frame.show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Scan results ({})",
+                                        self.prot_findings.len()
+                                    ))
+                                    .strong()
+                                    .color(heading),
+                                );
+                                if !self.prot_findings.is_empty() {
+                                    if animated_button(
+                                        ui,
+                                        true,
+                                        None,
+                                        egui::Button::new("Select all").small(),
+                                    )
+                                    .clicked()
+                                    {
+                                        select_all = true;
+                                    }
+                                    if animated_button(
+                                        ui,
+                                        !self.prot_selected.is_empty(),
+                                        None,
+                                        egui::Button::new("Clear").small(),
+                                    )
+                                    .clicked()
+                                    {
+                                        clear_sel = true;
+                                    }
+                                    let selected_count = self.prot_selected.len();
+                                    if animated_button(
+                                        ui,
+                                        selected_count > 0 && !self.prot_scanning,
+                                        None,
+                                        egui::Button::new(format!(
+                                            "Quarantine selected ({})",
+                                            selected_count
+                                        ))
+                                        .small(),
+                                    )
+                                    .on_hover_text(
+                                        "Move the selected files into the quarantine folder. \
+                                         Quarantine is reversible.",
+                                    )
+                                    .clicked()
+                                    {
+                                        quarantine_selected =
+                                            self.prot_selected.iter().cloned().collect();
+                                    }
+                                    if animated_button(
+                                        ui,
+                                        selected_count > 0 && !self.prot_scanning,
+                                        None,
+                                        egui::Button::new(format!(
+                                            "Delete selected ({})",
+                                            selected_count
+                                        ))
+                                        .small(),
+                                    )
+                                    .on_hover_text(
+                                        "Permanently delete the selected files. Locked files are \
+                                         scheduled for deletion at the next restart.",
+                                    )
+                                    .clicked()
+                                    {
+                                        delete_selected =
+                                            self.prot_selected.iter().cloned().collect();
+                                    }
+                                }
+                            });
+                            if self.prot_findings.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(if self.prot_scanning {
+                                        "Scanning... suspicious files will appear here as they \
+                                         are found."
+                                    } else {
+                                        "No suspicious files detected yet. Run a Quick scan, or \
+                                         choose a folder to analyse."
+                                    })
+                                    .small()
+                                    .color(weak),
+                                );
+                            } else {
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("protection_findings_list")
+                                    .max_height(180.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for finding in &self.prot_findings {
+                                            ui.horizontal(|ui| {
+                                                let mut checked =
+                                                    self.prot_selected.contains(&finding.path);
+                                                if ui.checkbox(&mut checked, "").changed() {
+                                                    if checked {
+                                                        self.prot_selected
+                                                            .insert(finding.path.clone());
+                                                    } else {
+                                                        self.prot_selected.remove(&finding.path);
+                                                    }
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(finding.severity.short())
+                                                        .strong()
+                                                        .color(severity_color(
+                                                            finding.severity,
+                                                            dark,
+                                                        )),
+                                                );
+                                                ui.add_sized(
+                                                    [46.0, 18.0],
+                                                    egui::Label::new(format!(
+                                                        "{} pts",
+                                                        finding.score
+                                                    )),
+                                                );
+                                                let name = finding
+                                                    .path
+                                                    .file_name()
+                                                    .map(|name| name.to_string_lossy().to_string())
+                                                    .unwrap_or_else(|| {
+                                                        finding.path.display().to_string()
+                                                    });
+                                                ui.add_sized(
+                                                    [220.0, 18.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(name).strong(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "{}\n{} bytes · {}\nFingerprint: {}\n\n\
+                                                     Indicators:\n- {}",
+                                                    finding.path.display(),
+                                                    finding.size,
+                                                    finding.kind,
+                                                    finding.hash,
+                                                    finding.reasons.join("\n- ")
+                                                ));
+                                                if animated_button(
+                                                    ui,
+                                                    true,
+                                                    None,
+                                                    egui::Button::new("Quarantine").small(),
+                                                )
+                                                .on_hover_text("Move this file to quarantine.")
+                                                .clicked()
+                                                {
+                                                    row_quarantine = Some(finding.path.clone());
+                                                }
+                                                if animated_button(
+                                                    ui,
+                                                    true,
+                                                    None,
+                                                    egui::Button::new("Delete").small(),
+                                                )
+                                                .on_hover_text(
+                                                    "Permanently delete this file (asks for \
+                                                     confirmation).",
+                                                )
+                                                .clicked()
+                                                {
+                                                    row_delete = Some(finding.path.clone());
+                                                }
+                                                if animated_button(
+                                                    ui,
+                                                    true,
+                                                    None,
+                                                    egui::Button::new("Folder").small(),
+                                                )
+                                                .on_hover_text("Open the containing folder")
+                                                .clicked()
+                                                {
+                                                    row_open = Some(finding.path.clone());
+                                                }
+                                            });
+                                            if let Some(first) = finding.reasons.first() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!(
+                                                            "     {}",
+                                                            first
+                                                        ))
+                                                        .small()
+                                                        .color(weak),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            }
+                                        }
+                                    });
+                            }
+                        });
+                        self.hint_rects
+                            .insert(HintKey::ProtectionFindings, findings_resp.response.rect);
+                        ui.add_space(6.0);
+
+                        // ---- Real-time alerts ----
+                        let frame = self.section_frame();
+                        let alerts_resp = frame.show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Real-time alerts ({})",
+                                        self.prot_alerts.len()
+                                    ))
+                                    .strong()
+                                    .color(heading),
+                                );
+                                if animated_button(
+                                    ui,
+                                    !self.prot_alerts.is_empty(),
+                                    None,
+                                    egui::Button::new("Clear alerts").small(),
+                                )
+                                .clicked()
+                                {
+                                    clear_alerts = true;
+                                }
+                            });
+                            if self.prot_alerts.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(if self.prot_monitor_on {
+                                        "Monitoring is active. No suspicious behaviour detected in \
+                                         this session."
+                                    } else {
+                                        "Real-time protection is off. Turn it on to monitor \
+                                         processes, injected modules and startup changes."
+                                    })
+                                    .small()
+                                    .color(weak),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("protection_alerts_list")
+                                    .max_height(170.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for alert in self.prot_alerts.iter().rev().take(60) {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(alert.severity.short())
+                                                        .strong()
+                                                        .color(severity_color(
+                                                            alert.severity,
+                                                            dark,
+                                                        )),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(alert.kind.label())
+                                                        .small()
+                                                        .color(weak),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&alert.title).strong(),
+                                                );
+                                                if alert.blocked {
+                                                    ui.label(
+                                                        egui::RichText::new("BLOCKED")
+                                                            .small()
+                                                            .strong()
+                                                            .color(egui::Color32::from_rgb(
+                                                                0, 150, 80,
+                                                            )),
+                                                    );
+                                                }
+                                            });
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} · {}",
+                                                    alert.when, alert.detail
+                                                ))
+                                                .small(),
+                                            );
+                                            if let Some(source) = &alert.source {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Source: {}",
+                                                        source.display()
+                                                    ))
+                                                    .small()
+                                                    .color(weak),
+                                                );
+                                            }
+                                            if alert.blocked && !alert.blocked_note.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Action: {}",
+                                                        alert.blocked_note
+                                                    ))
+                                                    .small()
+                                                    .color(egui::Color32::from_rgb(0, 150, 80)),
+                                                );
+                                            }
+                                            ui.add_space(2.0);
+                                        }
+                                    });
+                            }
+                        });
+                        self.hint_rects
+                            .insert(HintKey::ProtectionAlerts, alerts_resp.response.rect);
+                        ui.add_space(6.0);
+
+                        // ---- Quarantine ----
+                        let frame = self.section_frame();
+                        let quarantine_resp = frame.show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Quarantine ({})",
+                                        self.prot_quarantine.len()
+                                    ))
+                                    .strong()
+                                    .color(heading),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Quarantined files are stored with a .quarantine \
+                                         extension and are never executed.",
+                                    )
+                                    .small()
+                                    .color(weak),
+                                );
+                            });
+                            if self.prot_quarantine.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Quarantine is empty.")
+                                        .small()
+                                        .color(weak),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("protection_quarantine_list")
+                                    .max_height(140.0)
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        for entry in &self.prot_quarantine {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(entry.severity.short())
+                                                        .strong()
+                                                        .color(severity_color(
+                                                            entry.severity,
+                                                            dark,
+                                                        )),
+                                                );
+                                                ui.add_sized(
+                                                    [200.0, 18.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(&entry.name).strong(),
+                                                    )
+                                                    .truncate(),
+                                                )
+                                                .on_hover_text(format!(
+                                                    "Original path: {}\nQuarantined: {}\n\
+                                                     Fingerprint: {}\nIndicators:\n- {}",
+                                                    entry.original,
+                                                    entry.quarantined_at,
+                                                    entry.hash,
+                                                    entry.reasons.join("\n- ")
+                                                ));
+                                                ui.label(
+                                                    egui::RichText::new(&entry.quarantined_at)
+                                                        .small()
+                                                        .color(weak),
+                                                );
+                                                if animated_button(
+                                                    ui,
+                                                    true,
+                                                    None,
+                                                    egui::Button::new("Restore").small(),
+                                                )
+                                                .on_hover_text(
+                                                    "Put the file back at its original path",
+                                                )
+                                                .clicked()
+                                                {
+                                                    restore_id = Some(entry.id.clone());
+                                                }
+                                                if animated_button(
+                                                    ui,
+                                                    true,
+                                                    None,
+                                                    egui::Button::new("Delete permanently").small(),
+                                                )
+                                                .on_hover_text("Remove the stored copy forever")
+                                                .clicked()
+                                                {
+                                                    delete_q_id = Some(entry.id.clone());
+                                                }
+                                            });
+                                        }
+                                    });
+                            }
+                        });
+                        self.hint_rects
+                            .insert(HintKey::ProtectionQuarantine, quarantine_resp.response.rect);
+                        ui.add_space(6.0);
+
+                        // ---- Remediation guidance ----
+                        let guidance = egui::CollapsingHeader::new(
+                            egui::RichText::new(
+                                "Remediation guidance: what to do if something was found",
+                            )
+                            .strong()
+                            .color(heading),
+                        )
+                        .id_salt("protection_guidance")
+                        .default_open(
+                            !self.prot_findings.is_empty() || !self.prot_alerts.is_empty(),
+                        )
+                        .show(ui, |ui| {
+                            for (index, line) in REMEDIATION_STEPS.iter().enumerate() {
+                                ui.label(format!("{}. {}", index + 1, line));
+                                ui.add_space(2.0);
+                            }
+                        });
+                        self.hint_rects
+                            .insert(HintKey::ProtectionGuidance, guidance.header_response.rect);
+                        ui.add_space(6.0);
+
+                        // Keep the highlighted Protection section in view while
+                        // the guided tour walks through the tab.
+                        if let Some(key) = hint_key {
+                            if matches!(
+                                key,
+                                HintKey::ProtectionFindings
+                                    | HintKey::ProtectionAlerts
+                                    | HintKey::ProtectionQuarantine
+                                    | HintKey::ProtectionGuidance
+                            ) {
+                                if let Some(rect) = self.hint_rects.get(&key).copied() {
+                                    if !ui.clip_rect().contains(rect.center()) {
+                                        ui.scroll_to_rect(rect, Some(egui::Align::Center));
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                            }
+                        }
+                    });
+
+                if select_all {
+                    let paths: Vec<PathBuf> = self
+                        .prot_findings
+                        .iter()
+                        .map(|finding| finding.path.clone())
+                        .collect();
+                    self.prot_selected.extend(paths);
+                }
+                if clear_sel {
+                    self.prot_selected.clear();
+                }
+                if clear_alerts {
+                    self.prot_alerts.clear();
+                }
+                if let Some(path) = row_open {
+                    let folder = path.parent().unwrap_or(&path).to_path_buf();
+                    if let Err(e) = shell_open::open_explorer(&folder) {
+                        self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                    }
+                }
+                if !quarantine_selected.is_empty() {
+                    self.quarantine_paths(quarantine_selected);
+                } else if let Some(path) = row_quarantine {
+                    self.quarantine_paths(vec![path]);
+                }
+                if !delete_selected.is_empty() {
+                    self.prot_delete_pending = delete_selected;
+                    self.prot_delete_confirm = true;
+                } else if let Some(path) = row_delete {
+                    self.prot_delete_pending = vec![path];
+                    self.prot_delete_confirm = true;
+                }
+                if !restore_id.is_none() {
+                    if let Some(id) = restore_id {
+                        self.restore_quarantine_entry(&id);
+                    }
+                }
+                if let Some(id) = delete_q_id {
+                    self.prot_quarantine_delete = Some(id);
+                }
+            });
+    }
+
+    /// Confirmation modals for permanent deletion of findings and quarantined
+    /// copies.
+    fn protection_confirm_windows(&mut self, ctx: &egui::Context) {
+        if self.prot_delete_confirm {
+            let pending = self.prot_delete_pending.clone();
+            let mut close = false;
+            let mut confirm = false;
+            let modal =
+                egui::Modal::new(egui::Id::unique("protection_delete_confirm")).show(ctx, |ui| {
+                    ui.set_width(480.0);
+                    ui.label(
+                        egui::RichText::new("Delete selected files permanently?")
+                            .size(18.0)
+                            .strong()
+                            .color(theme::heading_color(self.theme)),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(format!(
+                        "This permanently removes {} file(s):",
+                        pending.len()
+                    ));
+                    for path in pending.iter().take(6) {
+                        ui.label(
+                            egui::RichText::new(path.display().to_string())
+                                .small()
+                                .monospace(),
+                        );
+                    }
+                    if pending.len() > 6 {
+                        ui.label(
+                            egui::RichText::new(format!("... and {} more", pending.len() - 6))
+                                .small(),
+                        );
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        "Permanent deletion cannot be undone. Use Quarantine instead if you are \
+                         not sure. Files that are in use are scheduled for deletion at the next \
+                         Windows restart.",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                            close = true;
+                        }
+                        if primary_button(ui, !pending.is_empty(), "Delete permanently").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if modal.backdrop_response.clicked() {
+                close = true;
+            }
+            if confirm {
+                self.prot_delete_confirm = false;
+                let pending = std::mem::take(&mut self.prot_delete_pending);
+                self.delete_paths(pending);
+            } else if close {
+                self.prot_delete_confirm = false;
+                self.prot_delete_pending.clear();
+            }
+        }
+        if let Some(id) = self.prot_quarantine_delete.clone() {
+            let entry = self
+                .prot_quarantine
+                .iter()
+                .find(|entry| entry.id == id)
+                .cloned();
+            let mut close = false;
+            let mut confirm = false;
+            let modal = egui::Modal::new(egui::Id::unique("protection_quarantine_delete_confirm"))
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.label(
+                        egui::RichText::new("Delete quarantined copy permanently?")
+                            .size(18.0)
+                            .strong()
+                            .color(theme::heading_color(self.theme)),
+                    );
+                    ui.add_space(6.0);
+                    if let Some(entry) = &entry {
+                        ui.label(format!(
+                            "{} (original path: {})",
+                            entry.name, entry.original
+                        ));
+                    }
+                    ui.label("This cannot be undone. The file will not be restored.");
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                            close = true;
+                        }
+                        if primary_button(ui, true, "Delete permanently").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if modal.backdrop_response.clicked() {
+                close = true;
+            }
+            if confirm {
+                self.prot_quarantine_delete = None;
+                self.delete_quarantine_entry(&id);
+            } else if close {
+                self.prot_quarantine_delete = None;
+            }
+        }
+    }
+
+    /// Startup prompt shown when the automatic update check finds a newer
+    /// release: asks the user whether to update now.
+    fn update_prompt_window(&mut self, ctx: &egui::Context) {
+        if !self.update_prompt_open {
+            return;
+        }
+        let UpdateState::Available(release) = &self.update_state else {
+            self.update_prompt_open = false;
+            return;
+        };
+        let version = release.version.clone();
+        let html_url = release.html_url.clone();
+        let can_install = release.setup_url.is_some();
+        let mut update_now = false;
+        let mut later = false;
+        let mut notes = false;
+        let modal = egui::Modal::new(egui::Id::unique("update_prompt")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(
+                egui::RichText::new("Update available")
+                    .size(18.0)
+                    .strong()
+                    .color(theme::heading_color(self.theme)),
+            );
+            ui.add_space(6.0);
+            ui.label(format!(
+                "PUSA {} is available. You have v{}.",
+                version,
+                env!("CARGO_PKG_VERSION")
+            ));
+            ui.label(
+                "Do you want to download and install the update now? PUSA installs over this \
+                 copy; your settings, quarantine and backups are kept.",
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if can_install {
+                    if primary_button(ui, true, "Update now").clicked() {
+                        update_now = true;
+                    }
+                } else if primary_button(ui, true, "Open release page").clicked() {
+                    notes = true;
+                }
+                if animated_button(ui, true, None, egui::Button::new("Later")).clicked() {
+                    later = true;
+                }
+                if can_install
+                    && animated_button(ui, true, None, egui::Button::new("Release notes")).clicked()
+                {
+                    notes = true;
+                }
+            });
+        });
+        if modal.backdrop_response.clicked() {
+            later = true;
+        }
+        if update_now {
+            self.update_prompt_open = false;
+            self.start_update_download();
+        } else if later {
+            self.update_prompt_open = false;
+        } else if notes {
+            if let Err(e) = shell_open::open_url(&html_url) {
+                error_dialog("Cannot open the release page", &e);
+            }
+        }
     }
 
     fn tab1(&mut self, ui: &mut egui::Ui) {
@@ -3729,9 +5612,49 @@ impl PusaApp {
                         }
                     }
                 }
-                Msg::UpdateChecked(result) => match result {
+                Msg::ProtectionScanDone { report } => {
+                    self.prot_scanning = false;
+                    let count = report.findings.len();
+                    let high = report
+                        .findings
+                        .iter()
+                        .filter(|finding| finding.severity == Severity::High)
+                        .count();
+                    self.prot_findings = report.findings;
+                    self.prot_selected.clear();
+                    self.prot_status = if report.cancelled {
+                        format!(
+                            "Scan stopped after {} file(s): {} suspicious item(s), {} high risk.",
+                            report.scanned, count, high
+                        )
+                    } else {
+                        format!(
+                            "Scan complete: {} file(s) examined, {} suspicious item(s), {} high risk.",
+                            report.scanned, count, high
+                        )
+                    };
+                }
+                Msg::ProtectionAlert(alert) => {
+                    self.prot_alerts.push(alert);
+                    if self.prot_alerts.len() > 200 {
+                        let excess = self.prot_alerts.len() - 200;
+                        self.prot_alerts.drain(..excess);
+                    }
+                    // Auto-blocked alerts may have quarantined a file; keep the
+                    // quarantine list current without waiting for a tab switch.
+                    self.prot_quarantine = protection::list_quarantine();
+                }
+                Msg::UpdateChecked { result, auto } => match result {
                     Ok(Some(release)) => {
                         self.update_state = UpdateState::Available(release);
+                        if auto && !self.update_prompt_shown {
+                            if self.hints_active() {
+                                self.update_prompt_pending = true;
+                            } else {
+                                self.update_prompt_shown = true;
+                                self.update_prompt_open = true;
+                            }
+                        }
                     }
                     Ok(None) => self.update_state = UpdateState::Idle,
                     Err(e) => self.update_state = UpdateState::Failed(e),
@@ -3763,13 +5686,32 @@ impl eframe::App for PusaApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let now = ui.input(|i| i.time);
         self.drain_messages(now, ui.ctx());
+        // Widget rects are collected fresh every frame for the hint overlay;
+        // rects of tabs or sections that are not painted this frame disappear
+        // instead of highlighting stale positions.
+        self.hint_rects.clear();
+        self.sync_hints(now);
+        // An update discovered at startup while the guided tour was running
+        // asks for confirmation once the tour is over.
+        if self.update_prompt_pending && !self.hints_active() {
+            self.update_prompt_pending = false;
+            if !self.update_prompt_shown {
+                self.update_prompt_shown = true;
+                self.update_prompt_open = true;
+            }
+        }
         if self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy || progress::any() {
             ui.ctx().request_repaint_after(Duration::from_millis(120));
         }
         // Wake up when the background scan finishes; the channel itself cannot
         // schedule a frame.
-        if self.apps_loading {
+        if self.apps_loading || self.prot_scanning {
             ui.ctx().request_repaint_after(Duration::from_millis(150));
+        }
+        // The live monitor reports over the same channel, so keep the UI
+        // polling at a low rate while it is running to show alerts promptly.
+        if self.prot_monitor_on {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
         // Icon decoding runs on a worker; poll until the visible ones arrive.
         if !self.icon_pending.is_empty() {
@@ -3863,51 +5805,61 @@ impl eframe::App for PusaApp {
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
                                                 ui.set_min_width(log_w);
-                                                self.section_frame().show(ui, |ui| {
-                                                    ui.label(
-                                                        egui::RichText::new("Log").strong().color(
-                                                            theme::heading_color(self.theme),
-                                                        ),
-                                                    );
-                                                    // Only show progress bars that belong to the
-                                                    // active tab, so a background capture never
-                                                    // appears in another tab's log panel.
-                                                    let jobs: Vec<_> = progress::snapshots()
-                                                        .into_iter()
-                                                        .filter(|job| {
-                                                            progress_belongs_to(
-                                                                self.current,
-                                                                job.job,
-                                                            )
-                                                        })
-                                                        .collect();
-                                                    for job in &jobs {
-                                                        let percent =
-                                                            (job.fraction * 100.0).round() as i32;
-                                                        ui.add(
-                                                            egui::ProgressBar::new(job.fraction)
+                                                let log_response =
+                                                    self.section_frame().show(ui, |ui| {
+                                                        ui.label(
+                                                            egui::RichText::new("Log")
+                                                                .strong()
+                                                                .color(theme::heading_color(
+                                                                    self.theme,
+                                                                )),
+                                                        );
+                                                        // Only show progress bars that belong to the
+                                                        // active tab, so a background capture never
+                                                        // appears in another tab's log panel.
+                                                        let jobs: Vec<_> = progress::snapshots()
+                                                            .into_iter()
+                                                            .filter(|job| {
+                                                                progress_belongs_to(
+                                                                    self.current,
+                                                                    job.job,
+                                                                )
+                                                            })
+                                                            .collect();
+                                                        for job in &jobs {
+                                                            let percent = (job.fraction * 100.0)
+                                                                .round()
+                                                                as i32;
+                                                            ui.add(
+                                                                egui::ProgressBar::new(
+                                                                    job.fraction,
+                                                                )
                                                                 .desired_width(ui.available_width())
                                                                 .text(format!(
                                                                     "{}  {}%",
                                                                     job.label, percent
                                                                 )),
-                                                        );
-                                                    }
-                                                    ui.add_space(if jobs.is_empty() {
-                                                        2.0
-                                                    } else {
-                                                        6.0
-                                                    });
-                                                    let log_height = ui.available_height();
-                                                    egui::ScrollArea::vertical()
-                                                        .id_salt("log_scroll")
-                                                        .auto_shrink([false, false])
-                                                        .stick_to_bottom(true)
-                                                        .max_height(log_height)
-                                                        .show(ui, |ui| {
-                                                            self.log_view(ui);
+                                                            );
+                                                        }
+                                                        ui.add_space(if jobs.is_empty() {
+                                                            2.0
+                                                        } else {
+                                                            6.0
                                                         });
-                                                });
+                                                        let log_height = ui.available_height();
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt("log_scroll")
+                                                            .auto_shrink([false, false])
+                                                            .stick_to_bottom(true)
+                                                            .max_height(log_height)
+                                                            .show(ui, |ui| {
+                                                                self.log_view(ui);
+                                                            });
+                                                    });
+                                                self.hint_rects.insert(
+                                                    HintKey::LogPanel,
+                                                    log_response.response.rect,
+                                                );
                                             },
                                         );
                                         ui.add_space(COLUMN_GAP / 2.0);
@@ -3961,7 +5913,7 @@ impl eframe::App for PusaApp {
             // Settings sits at the right end of the same row as the tabs. The
             // theme picker lives inside Settings, so nothing else shares it.
             const EDGE_INSET: f32 = 4.0;
-            egui::Frame::new()
+            let strip_response = egui::Frame::new()
                 .fill(strip_fill)
                 .stroke(egui::Stroke::new(strip_line, strip_border))
                 .corner_radius(8)
@@ -3990,7 +5942,7 @@ impl eframe::App for PusaApp {
                                 format!(" {}. {} ", position + 1, feature.label())
                             };
                             let selected = self.current == *feature;
-                            if animated_button(
+                            let tab_response = animated_button(
                                 ui,
                                 true,
                                 Some(selected),
@@ -3998,9 +5950,10 @@ impl eframe::App for PusaApp {
                                     selected,
                                     egui::RichText::new(label).strong(),
                                 ),
-                            )
-                            .clicked()
-                            {
+                            );
+                            self.hint_rects
+                                .insert(HintKey::Tab(*feature), tab_response.rect);
+                            if tab_response.clicked() {
                                 clicked_feature = Some(*feature);
                             }
                         }
@@ -4016,6 +5969,8 @@ impl eframe::App for PusaApp {
                         });
                     });
                 });
+            self.hint_rects
+                .insert(HintKey::TabStrip, strip_response.response.rect);
             ui.add_space(6.0);
             ui.separator();
             self.update_banner(ui);
@@ -4035,7 +5990,7 @@ impl eframe::App for PusaApp {
                 (1.0 - tab_eased) * 18.0 * self.tab_anim_dir,
                 (1.0 - open_eased) * 10.0,
             );
-            ui.scope(|ui| {
+            let content_response = ui.scope(|ui| {
                 ui.set_opacity(opacity);
                 ui.with_visual_transform(
                     egui::emath::TSTransform::from_translation(offset),
@@ -4045,13 +6000,27 @@ impl eframe::App for PusaApp {
                         Feature::Restore => self.restore_tab(ui),
                         Feature::Leftovers => self.leftovers_tab(ui),
                         Feature::Autoruns => self.autoruns_tab(ui),
+                        Feature::Protection => self.protection_tab(ui),
                     },
                 );
             });
+            self.hint_rects
+                .insert(HintKey::Content, content_response.response.rect);
         });
         self.settings_window(ui.ctx());
         self.leftover_confirm_window(ui.ctx());
         self.autorun_detail_window(ui.ctx());
+        self.protection_confirm_windows(ui.ctx());
+        self.update_prompt_window(ui.ctx());
+        self.hint_overlay(ui.ctx());
+    }
+}
+
+impl Drop for PusaApp {
+    fn drop(&mut self) {
+        // Ask the behavioural monitor thread to leave its loop; the thread is
+        // detached and checks the flag between short sleeps.
+        self.prot_monitor_stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -4310,7 +6279,48 @@ fn progress_belongs_to(feature: Feature, job: &str) -> bool {
         Feature::UnpackPma => job == "repack",
         Feature::CaptureBackup => matches!(job, "capture" | "backup"),
         Feature::Restore => job == "restore",
-        Feature::Leftovers | Feature::Autoruns => false,
+        Feature::Leftovers | Feature::Autoruns | Feature::Protection => false,
+    }
+}
+
+/// Step-by-step remediation advice shown in the Protection tab when the user
+/// asks what to do after a detection.
+const REMEDIATION_STEPS: &[&str] = &[
+    "Disconnect this PC from the internet (Wi-Fi and cable) so malware cannot download more payloads, receive commands or send stolen data.",
+    "Quarantine or delete every High-risk finding on the Protection tab. Quarantine is reversible; Delete removes the file permanently. Files in use are scheduled for deletion at the next restart.",
+    "Restart Windows, then run a Quick scan again. A file scheduled for deletion disappears at boot; if a finding comes back, something is recreating it, so also remove the matching entry on the Autoruns tab.",
+    "Review the Autoruns tab (Run/RunOnce, Startup folder, scheduled tasks, services) and remove entries you did not create. Real-time alerts with automatic blocking already remove the source when possible.",
+    "Run a full scan with Microsoft Defender (Windows Security > Virus & threat protection > Scan options > Full scan). PUSA complements Defender with local heuristics; it does not replace it.",
+    "If a file cannot be deleted or keeps coming back, restart in Safe Mode (Settings > System > Recovery > Restart now > Troubleshoot > Advanced options > Startup Settings > Restart > press 4 or 5), delete the file manually from its folder, then start Windows normally and rescan.",
+    "After cleaning, change the passwords of important accounts (email, bank, social media) from another trusted device, because keyloggers and stealers may have captured credentials.",
+    "Scan removable drives and check that no unknown programs were installed in Settings > Apps. If personal data was exposed, contact your bank or employer as appropriate.",
+];
+
+/// Severity colour used by the Protection tab for findings, alerts and
+/// quarantine rows.
+fn severity_color(severity: Severity, dark: bool) -> egui::Color32 {
+    match severity {
+        Severity::Low => {
+            if dark {
+                egui::Color32::from_rgb(176, 190, 214)
+            } else {
+                egui::Color32::from_rgb(70, 82, 100)
+            }
+        }
+        Severity::Medium => {
+            if dark {
+                egui::Color32::from_rgb(240, 192, 92)
+            } else {
+                egui::Color32::from_rgb(138, 92, 0)
+            }
+        }
+        Severity::High => {
+            if dark {
+                egui::Color32::from_rgb(255, 122, 122)
+            } else {
+                egui::Color32::from_rgb(168, 32, 32)
+            }
+        }
     }
 }
 
@@ -4625,8 +6635,8 @@ mod tests {
     #[test]
     fn adaptive_order_sorts_by_main_action_usage_and_breaks_ties_manually() {
         let order = Feature::ALL.to_vec();
-        let hidden = [false; 5];
-        let mut usage = [0u64; 5];
+        let hidden = [false; FEATURE_COUNT];
+        let mut usage = [0u64; FEATURE_COUNT];
         usage[Feature::Leftovers.index()] = 7;
         usage[Feature::Autoruns.index()] = 3;
         usage[Feature::Restore.index()] = 3;
@@ -4640,6 +6650,7 @@ mod tests {
                 Feature::Autoruns,
                 Feature::UnpackPma,
                 Feature::CaptureBackup,
+                Feature::Protection,
             ]
         );
 
@@ -4651,16 +6662,27 @@ mod tests {
     #[test]
     fn adaptive_order_skips_hidden_tabs_and_keeps_one_tab_visible() {
         let order = Feature::ALL.to_vec();
-        let mut hidden = [false; 5];
+        let mut hidden = [false; FEATURE_COUNT];
         hidden[Feature::Leftovers.index()] = true;
-        let mut usage = [0u64; 5];
+        let mut usage = [0u64; FEATURE_COUNT];
         usage[Feature::Leftovers.index()] = 99;
         let visible = PusaApp::order_visible_tabs(&order, &hidden, true, &usage);
         assert!(!visible.contains(&Feature::Leftovers));
 
-        let all_hidden = [true; 5];
+        let all_hidden = [true; FEATURE_COUNT];
         let fallback = PusaApp::order_visible_tabs(&order, &all_hidden, true, &usage);
-        assert_eq!(fallback, vec![Feature::UnpackPma]);
+        assert_eq!(fallback, vec![Feature::CaptureBackup]);
+    }
+
+    #[test]
+    fn default_tab_order_puts_capture_first_and_unpack_last() {
+        assert_eq!(settings::DEFAULT_TAB_ORDER.first(), Some(&"capture"));
+        assert_eq!(settings::DEFAULT_TAB_ORDER.last(), Some(&"unpack"));
+        assert!(settings::DEFAULT_TAB_ORDER.contains(&"protection"));
+        assert_eq!(settings::DEFAULT_TAB_ORDER.len(), FEATURE_COUNT);
+        for key in settings::DEFAULT_TAB_ORDER {
+            assert!(Feature::from_key(key).is_some(), "unknown key {key}");
+        }
     }
 }
 

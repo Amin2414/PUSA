@@ -698,6 +698,12 @@ fn resolve_command(command: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Resolve a Run/Service/Task command to the executable on disk. Used by the
+/// protection monitor when a new autostart entry appears while it is running.
+pub fn resolve_target(command: &str) -> Option<PathBuf> {
+    resolve_command(command)
+}
+
 fn target_fields(command: &str) -> (Option<String>, bool) {
     let target = resolve_command(command);
     let windows_system = target.as_deref().is_some_and(is_windows_system_path);

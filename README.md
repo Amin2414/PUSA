@@ -32,8 +32,9 @@ The interface defaults to English and can be switched to Azerbaijani in
 interface, dialogs, log and status messages, and the guided hints; switching it
 also refreshes the log so old-language lines are not left behind. The log is
 labelled **Hesabat** in Azerbaijani. On Windows the interface uses the Segoe UI
-font with larger text styles for readability, with egui's bundled fonts as
-fallback for symbols, emoji or when Segoe UI is unavailable.
+font, with only the small caption/table-header text raised for readability and
+egui's bundled fonts as fallback for symbols, emoji or when Segoe UI is
+unavailable.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP

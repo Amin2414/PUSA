@@ -2762,7 +2762,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "pusa"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "chrono",
  "eframe",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "pusa-installer"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "pusa-shared",
  "serde_json",
@@ -2796,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "pusa-shared"
-version = "0.3.26"
+version = "0.3.27"
 dependencies = [
  "serde",
 ]

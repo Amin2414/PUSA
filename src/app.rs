@@ -528,11 +528,11 @@ fn install_segoe_ui_fonts(ctx: &egui::Context) {
     };
     let mut fonts = egui::FontDefinitions::default();
     // Segoe UI has a tall hhea ascent compared with its descent, so egui's
-    // line-box centering leaves glyphs sitting slightly low inside buttons and
-    // labels. A small upward tweak (~0.04em) puts capitals and the x-height on
-    // the visual centre of the box without changing layout.
+    // line-box centering leaves glyphs sitting low inside buttons and labels.
+    // A small upward tweak (~0.11em) puts capitals and the x-height on the
+    // visual centre of the box without changing layout.
     let font = egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
-        y_offset_factor: -0.04,
+        y_offset_factor: -0.11,
         ..Default::default()
     });
     fonts
@@ -885,7 +885,7 @@ impl PusaApp {
             let (bar, _) = ui.allocate_exact_size(egui::vec2(4.0, 24.0), egui::Sense::hover());
             ui.painter().rect_filled(bar, 2, color);
             ui.add_space(3.0);
-            ui.label(egui::RichText::new(text).size(28.0).strong().color(color));
+            ui.label(egui::RichText::new(text).size(26.0).strong().color(color));
         });
     }
 
@@ -948,11 +948,11 @@ impl PusaApp {
                                 (1.0 - open) * -10.0,
                             )),
                             |ui| {
-                                ui.set_width(440.0);
+                                ui.set_width(390.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(crate::i18n::tr("Settings"))
-                                            .size(21.0)
+                                            .size(18.0)
                                             .strong()
                                             .color(theme::heading_color(self.theme)),
                                     );
@@ -1098,7 +1098,7 @@ impl PusaApp {
                                             ui.horizontal(|ui| {
                                                 ui.label(format!("{}.", index + 1));
                                                 ui.add_sized(
-                                                    [200.0, 26.0],
+                                                    [175.0, 20.0],
                                                     egui::Label::new(feature.label()).truncate(),
                                                 );
                                                 if animated_button(
@@ -3008,7 +3008,7 @@ impl PusaApp {
             egui::StrokeKind::Outside,
         );
 
-        let bubble_w = 400.0_f32.min((screen.width() - 24.0).max(240.0));
+        let bubble_w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
         let gap = 12.0;
         let estimated_h = 250.0_f32;
         let max_x = (screen.right() - bubble_w - 12.0).max(screen.left() + 12.0);
@@ -3043,7 +3043,7 @@ impl PusaApp {
                         ui.set_width(bubble_w - 24.0);
                         ui.label(
                             egui::RichText::new(step.title)
-                                .size(19.0)
+                                .size(16.0)
                                 .strong()
                                 .color(theme::heading_color(self.theme)),
                         );
@@ -3230,7 +3230,7 @@ impl PusaApp {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 if let Some(tex) = self.icons.get(&icon_key) {
-                    let icon = (20.0 * factor).clamp(2.0, 20.0);
+                    let icon = (16.0 * factor).clamp(2.0, 16.0);
                     ui.add(egui::Image::new(egui::load::SizedTexture::new(
                         tex.id(),
                         egui::vec2(icon, icon),
@@ -3722,7 +3722,7 @@ impl PusaApp {
                                                         )),
                                                 );
                                                 ui.add_sized(
-                                                    [56.0, 26.0],
+                                                    [46.0, 18.0],
                                                     egui::Label::new(crate::i18n::trf(
                                                         "{} pts",
                                                         &[finding.score.to_string().as_str()],
@@ -3746,7 +3746,7 @@ impl PusaApp {
                                                     .collect::<Vec<_>>()
                                                     .join("\n- ");
                                                 ui.add_sized(
-                                                    [250.0, 26.0],
+                                                    [220.0, 18.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(name).strong(),
                                                     )
@@ -3999,7 +3999,7 @@ impl PusaApp {
                                                         )),
                                                 );
                                                 ui.add_sized(
-                                                    [240.0, 26.0],
+                                                    [200.0, 18.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(&entry.name).strong(),
                                                     )
@@ -4156,7 +4156,7 @@ impl PusaApp {
                     ui.set_width(480.0);
                     ui.label(
                         egui::RichText::new(crate::i18n::tr("Delete selected files permanently?"))
-                            .size(21.0)
+                            .size(18.0)
                             .strong()
                             .color(theme::heading_color(self.theme)),
                     );
@@ -4237,7 +4237,7 @@ impl PusaApp {
                         egui::RichText::new(crate::i18n::tr(
                             "Delete quarantined copy permanently?",
                         ))
-                        .size(21.0)
+                        .size(18.0)
                         .strong()
                         .color(theme::heading_color(self.theme)),
                     );
@@ -4293,7 +4293,7 @@ impl PusaApp {
                     ui.set_width(540.0);
                     ui.label(
                         egui::RichText::new(crate::i18n::tr("Inspect this file in detail?"))
-                            .size(21.0)
+                            .size(18.0)
                             .strong()
                             .color(theme::heading_color(self.theme)),
                     );
@@ -4386,7 +4386,7 @@ impl PusaApp {
                     ui.set_width(760.0);
                     ui.label(
                         egui::RichText::new(crate::i18n::tr("Inspection report"))
-                            .size(21.0)
+                            .size(18.0)
                             .strong()
                             .color(theme::heading_color(theme_id)),
                     );
@@ -4641,7 +4641,7 @@ impl PusaApp {
             ui.set_width(440.0);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Update available"))
-                    .size(21.0)
+                    .size(18.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
@@ -5284,7 +5284,7 @@ impl PusaApp {
                                     .id_salt("backup_app_list")
                                     .max_height(list_h)
                                     .auto_shrink([false, false])
-                                    .show_rows(ui, 30.0, rows.len(), |ui, range| {
+                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
                                         if rows.is_empty() {
                                             ui.label(crate::i18n::tr(
                                                 "No applications match the search.",
@@ -5302,14 +5302,14 @@ impl PusaApp {
                                                 self.ensure_icon(&key, &app);
                                             }
                                             ui.allocate_ui_with_layout(
-                                                egui::vec2(ui.available_width(), 30.0),
+                                                egui::vec2(ui.available_width(), 22.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
                                                     if let Some(tex) = self.icons.get(&key) {
                                                         ui.add(egui::Image::new(
                                                             egui::load::SizedTexture::new(
                                                                 tex.id(),
-                                                                egui::vec2(20.0, 20.0),
+                                                                egui::vec2(16.0, 16.0),
                                                             ),
                                                         ));
                                                     }
@@ -5518,7 +5518,7 @@ impl PusaApp {
                                     .id_salt("restore_app_list")
                                     .max_height(210.0)
                                     .auto_shrink([false, true])
-                                    .show_rows(ui, 30.0, rows.len(), |ui, range| {
+                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
                                         for i in range {
                                             let (idx, app) = &rows[i];
@@ -5536,7 +5536,7 @@ impl PusaApp {
                                                 label.push_str("  [registry]");
                                             }
                                             ui.allocate_ui_with_layout(
-                                                egui::vec2(ui.available_width(), 30.0),
+                                                egui::vec2(ui.available_width(), 22.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
                                                     let mut checked = self.imp_selected.contains(idx);
@@ -5690,16 +5690,16 @@ impl PusaApp {
                 frame.show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.add_space(30.0);
+                        ui.add_space(22.0);
                         for (width, label) in [
-                            (74.0, crate::i18n::tr("Status")),
-                            (68.0, crate::i18n::tr("Kind")),
-                            (190.0, crate::i18n::tr("Application / key")),
+                            (64.0, crate::i18n::tr("Status")),
+                            (58.0, crate::i18n::tr("Kind")),
+                            (170.0, crate::i18n::tr("Application / key")),
                         ] {
                             table_cell(
                                 ui,
                                 width,
-                                24.0,
+                                18.0,
                                 egui::RichText::new(label).small().strong(),
                             );
                         }
@@ -5725,7 +5725,7 @@ impl PusaApp {
                         .id_salt("leftovers_list")
                         .max_height(list_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 30.0, rows.len(), |ui, range| {
+                        .show_rows(ui, 22.0, rows.len(), |ui, range| {
                             for i in range {
                                 let trace = &traces[rows[i]];
                                 Self::leftover_row(ui, trace, selected, dark, &mut open_errors);
@@ -5755,15 +5755,15 @@ impl PusaApp {
         };
         let row_w = ui.available_width();
         ui.allocate_ui_with_layout(
-            egui::vec2(row_w, 30.0),
+            egui::vec2(row_w, 22.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.set_min_size(egui::vec2(row_w, 30.0));
+                ui.set_min_size(egui::vec2(row_w, 22.0));
                 ui.allocate_ui_with_layout(
-                    egui::vec2(30.0, 30.0),
+                    egui::vec2(22.0, 22.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.set_min_size(egui::vec2(30.0, 30.0));
+                        ui.set_min_size(egui::vec2(22.0, 22.0));
                         if trace.cleanable
                             && ui
                                 .checkbox(&mut checked, "")
@@ -5780,28 +5780,28 @@ impl PusaApp {
                 );
                 table_cell(
                     ui,
-                    74.0,
-                    24.0,
+                    64.0,
+                    18.0,
                     egui::RichText::new(crate::i18n::tr(trace.status.label()))
                         .small()
                         .color(status_color),
                 );
                 table_cell(
                     ui,
-                    68.0,
-                    24.0,
+                    58.0,
+                    18.0,
                     egui::RichText::new(crate::i18n::tr(trace.kind.label()))
                         .small()
                         .strong(),
                 );
-                table_cell(ui, 190.0, 24.0, egui::RichText::new(&trace.app).strong())
+                table_cell(ui, 170.0, 18.0, egui::RichText::new(&trace.app).strong())
                     .on_hover_text(format!("{}\n{}", trace.app, trace.location));
-                let open_w = 118.0;
+                let open_w = 98.0;
                 let location_w = (ui.available_width() - open_w - 12.0).max(60.0);
                 table_cell(
                     ui,
                     location_w,
-                    24.0,
+                    18.0,
                     egui::RichText::new(format!("{}  ·  {}", trace.group, trace.location))
                         .small()
                         .color(ui.visuals().weak_text_color()),
@@ -5809,7 +5809,7 @@ impl PusaApp {
                 .on_hover_text(&trace.location);
                 if ui
                     .add_sized(
-                        [open_w, 26.0],
+                        [open_w, 20.0],
                         egui::Button::new(
                             egui::RichText::new(crate::i18n::tr("Open location")).small(),
                         ),
@@ -5904,14 +5904,14 @@ impl PusaApp {
                     ui.horizontal(|ui| {
                         table_cell(
                             ui,
-                            165.0,
-                            24.0,
+                            150.0,
+                            18.0,
                             egui::RichText::new(crate::i18n::tr("Entry")).small().strong(),
                         );
                         table_cell(
                             ui,
-                            120.0,
-                            24.0,
+                            110.0,
+                            18.0,
                             egui::RichText::new(crate::i18n::tr("Type")).small().strong(),
                         );
                         ui.label(egui::RichText::new(crate::i18n::tr("Command / location")).small().strong());
@@ -5929,22 +5929,22 @@ impl PusaApp {
                         .id_salt("autoruns_list")
                         .max_height(list_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 48.0, rows.len(), |ui, range| {
+                        .show_rows(ui, 40.0, rows.len(), |ui, range| {
                             for i in range {
                                 let entry_index = rows[i];
                                 let entry = &entries[entry_index];
                                 let row_w = ui.available_width();
                                 let mut open_clicked = false;
                                 let row_response = ui.allocate_ui_with_layout(
-                                    egui::vec2(row_w, 48.0),
+                                    egui::vec2(row_w, 40.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.set_min_size(egui::vec2(row_w, 48.0));
+                                        ui.set_min_size(egui::vec2(row_w, 40.0));
                                         ui.allocate_ui_with_layout(
-                                            egui::vec2(165.0, 48.0),
+                                            egui::vec2(150.0, 40.0),
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
-                                                ui.set_min_size(egui::vec2(165.0, 48.0));
+                                                ui.set_min_size(egui::vec2(150.0, 40.0));
                                                 ui.add_space(3.0);
                                                 ui.add(
                                                     egui::Label::new(
@@ -5980,20 +5980,20 @@ impl PusaApp {
                                         );
                                         table_cell(
                                             ui,
-                                            120.0,
-                                            44.0,
+                                            110.0,
+                                            36.0,
                                             egui::RichText::new(crate::i18n::tr_runtime(&entry.kind))
                                                 .small()
                                                 .color(ui.visuals().weak_text_color()),
                                         );
-                                        let open_w = 118.0;
+                                        let open_w = 98.0;
                                         let command_w =
                                             (ui.available_width() - open_w - 12.0).max(80.0);
                                         ui.allocate_ui_with_layout(
-                                            egui::vec2(command_w, 48.0),
+                                            egui::vec2(command_w, 40.0),
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
-                                                ui.set_min_size(egui::vec2(command_w, 48.0));
+                                                ui.set_min_size(egui::vec2(command_w, 40.0));
                                                 ui.add_space(3.0);
                                                 ui.add(
                                                     egui::Label::new(
@@ -6023,7 +6023,7 @@ impl PusaApp {
                                         );
                                         if ui
                                             .add_sized(
-                                                [open_w, 26.0],
+                                                [open_w, 22.0],
                                                 egui::Button::new(
                                                     egui::RichText::new(crate::i18n::tr("Open location")).small(),
                                                 ),
@@ -6102,7 +6102,7 @@ impl PusaApp {
             ui.set_width(560.0);
             ui.label(
                 egui::RichText::new(&entry.name)
-                    .size(21.0)
+                    .size(19.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
@@ -6228,7 +6228,7 @@ impl PusaApp {
             ui.set_width(520.0);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Include scheduled task?"))
-                    .size(21.0)
+                    .size(18.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
@@ -6313,12 +6313,12 @@ impl PusaApp {
         let mut close = false;
         let mut confirm = false;
         let modal = egui::Modal::new(egui::Id::unique("leftover_confirm")).show(ctx, |ui| {
-            ui.set_width(560.0);
+            ui.set_width(480.0);
             ui.label(
                 egui::RichText::new(crate::i18n::tr(
                     "Clean leftover registry keys, AppData and services?",
                 ))
-                .size(21.0)
+                .size(18.0)
                 .strong()
                 .color(theme::heading_color(self.theme)),
             );
@@ -6406,7 +6406,7 @@ impl PusaApp {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(16.0),
+            egui::FontId::proportional(14.0),
             color,
         );
     }
@@ -7061,8 +7061,8 @@ impl eframe::App for PusaApp {
 
         egui::Panel::bottom("log_panel")
             .resizable(true)
-            .default_size(220.0)
-            .min_size(130.0)
+            .default_size(190.0)
+            .min_size(110.0)
             .show(ui, |ui| {
                 // Keep the log text clear of the panel edges.
                 egui::Frame::NONE
@@ -7094,8 +7094,8 @@ impl eframe::App for PusaApp {
                                     // the action pane stays a narrow strip on
                                     // the right, so buttons remain reachable
                                     // without squeezing the log.
-                                    const ACTION_WIDTH: f32 = 270.0;
-                                    const COLUMN_GAP: f32 = 30.0;
+                                    const ACTION_WIDTH: f32 = 240.0;
+                                    const COLUMN_GAP: f32 = 26.0;
                                     let full_w = ui.available_width();
                                     let full_h = ui.available_height();
                                     let action_w = ACTION_WIDTH.min((full_w * 0.45).max(150.0));
@@ -7234,9 +7234,9 @@ impl eframe::App for PusaApp {
                     // Settings, so shorten them instead of wrapping the row.
                     // The tier depends only on the available width, never on
                     // hover, and tooltips keep the full caption available.
-                    let tier = if strip_w < 760.0 {
+                    let tier = if strip_w < 640.0 {
                         2
-                    } else if strip_w < 1120.0 {
+                    } else if strip_w < 900.0 {
                         1
                     } else {
                         0
@@ -7343,7 +7343,7 @@ impl Drop for PusaApp {
 const OPEN_ANIM_SECS: f64 = 0.40;
 const TAB_ANIM_SECS: f64 = 0.22;
 /// Height of one installed-application row before animation scaling.
-const LIST_ROW_HEIGHT: f32 = 30.0;
+const LIST_ROW_HEIGHT: f32 = 22.0;
 /// The log panel shapes at most this many trailing lines; older output stays
 /// in the log file and keeps long sessions responsive.
 const MAX_LOG_LINES: usize = 800;
@@ -7381,7 +7381,7 @@ fn log_job(
             egui::Color32::from_rgb(138, 92, 0),
         )
     };
-    let font = egui::FontId::monospace(15.0);
+    let font = egui::FontId::monospace(12.0);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width;
     for (i, line) in text.lines().enumerate() {
@@ -8055,7 +8055,7 @@ mod tests {
             },
             |ui| {
                 let small = ui.add_sized(
-                    [118.0, 26.0],
+                    [98.0, 22.0],
                     egui::Button::new(egui::RichText::new("Yerini").small()),
                 );
                 rects.push(("Yerini".to_string(), small.rect));

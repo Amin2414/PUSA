@@ -1,6 +1,6 @@
 [package]
 name = "pusa-installer"
-version = "0.3.26"
+version = "0.3.27"
 edition = "2021"
 description = "Rust installer/uninstaller runtime embedded in PUSA setups"
 license = "MIT"

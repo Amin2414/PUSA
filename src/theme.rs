@@ -51,32 +51,15 @@ impl ThemeKind {
 
 pub fn apply(ctx: &egui::Context, theme: ThemeKind) {
     ctx.set_visuals(visuals(theme));
-    // Larger, more readable text everywhere. The explicit sizes below are
-    // deliberately above egui's small defaults (10/14 px); controls, tables and
-    // row heights in `app.rs` are scaled to match.
+    // Raise only the small caption style (egui's default is 9 px) so table
+    // headers, hints and secondary labels are readable. Body, button, heading
+    // and monospace sizes keep their original values.
     ctx.all_styles_mut(|style| {
         use egui::{FontFamily, FontId, TextStyle};
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(14.0, FontFamily::Proportional),
+            FontId::new(12.0, FontFamily::Proportional),
         );
-        style
-            .text_styles
-            .insert(TextStyle::Body, FontId::new(17.0, FontFamily::Proportional));
-        style.text_styles.insert(
-            TextStyle::Button,
-            FontId::new(16.0, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Heading,
-            FontId::new(23.0, FontFamily::Proportional),
-        );
-        style.text_styles.insert(
-            TextStyle::Monospace,
-            FontId::new(15.0, FontFamily::Monospace),
-        );
-        style.spacing.button_padding = egui::vec2(12.0, 5.0);
-        style.spacing.interact_size.y = 28.0;
     });
 }
 

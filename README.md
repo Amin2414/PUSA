@@ -11,10 +11,10 @@ in the default tab order. **UnpackPMA** is hidden until enabled under
    it cannot confidently link to the app).
 2. **Restore from a backup** — open a `.psbu` file, choose the applications it
    contains and install them on another PC, offline.
-3. **Registry & AppData** — audit registry keys and AppData folders for
-   installed applications, see what was left behind after uninstalled apps,
-   clean those leftovers after confirming, and open any entry's folder in File
-   Explorer or key in Registry Editor.
+3. **Registry, AppData & services** — audit registry keys, AppData folders
+   and Windows services for installed applications, see what was left behind
+   after uninstalled apps, clean those leftovers after confirming, and open any
+   entry's folder in File Explorer or key in Registry Editor.
 4. **Autoruns** — a read-only list of Windows autostart entries: Run/RunOnce
    keys, Startup folders, scheduled tasks and automatic services/drivers.
    Click any entry to see what it does and why it was labelled; local
@@ -30,9 +30,10 @@ in the default tab order. **UnpackPMA** is hidden until enabled under
 The interface defaults to English and can be switched to Azerbaijani in
 **Settings > Appearance > Language**. The language setting covers the whole
 interface, dialogs, log and status messages, and the guided hints; switching it
-also refreshes the log so old-language lines are not left behind. On Windows the
-interface uses the Segoe UI font, with egui's bundled fonts as fallback for
-symbols, emoji or when Segoe UI is unavailable.
+also refreshes the log so old-language lines are not left behind. The log is
+labelled **Hesabat** in Azerbaijani. On Windows the interface uses the Segoe UI
+font with larger text styles for readability, with egui's bundled fonts as
+fallback for symbols, emoji or when Segoe UI is unavailable.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -275,15 +276,16 @@ panel is split into a log on the left (with a **Clear log** button) and a narrow
 action strip on the right holding the current workflow's primary button and a
 **Refresh** button, so actions stay clickable even when the window is short; the
 capture details pane scrolls on its own. **Refresh** rescans the current tab
-(installed applications, Registry & AppData leftovers or Autoruns), drops the
-current selection and clears that tab's log before the fresh results arrive:
+(installed applications, Registry/AppData/services leftovers or Autoruns), drops
+the current selection and clears that tab's log before the fresh results arrive:
 the old list rows squeeze upward one by one before the fresh rows grow back
 from the top, while the log erases like a held Backspace key and then types the
 new content in.
 **Clear log** uses the same backspace animation. Content fades and slides in
 when the app opens, and switching tabs slides the new panel into place. The
-log panel shows only the active tab: switching tabs clears the log of the tab
-being left so its lines do not appear on another tab. The installed-app list
+log panel is per-tab and each tab keeps its own log buffer, so returning to a
+tab rebuilds its saved output instead of showing an empty panel or another
+tab's lines. The installed-app list
 keeps a fixed width while scrolling and can be widened or narrowed by dragging
 its edge.
 Application icons keep their transparency instead of being drawn on a white
@@ -301,7 +303,7 @@ output fields and **Browse** dialogs start where the last file was saved or
 opened instead of always at the Desktop. Capture output fields default to the
 Desktop each time another application is selected, unless you manually edit the
 field or choose a folder with **Browse...**; that manual choice is kept in the
-current session. When PUSA starts on Protection, Registry & AppData
+current session. When PUSA starts on Protection, Registry, AppData & services
 or Autoruns (for example after adaptive tab ordering), that tab's scan starts
 immediately so its list is populated without switching tabs. **Refresh**
 rescans the data and clears the log on every tab.
@@ -387,36 +389,39 @@ for Windows, so it is defence in depth that complements Microsoft Defender; it
 does not replace a full antivirus engine, and the severity labels are
 explainable indicators rather than a malware verdict.
 
-### Registry & AppData leftovers
+### Registry, AppData & services leftovers
 
-The **Registry & AppData** tab lists uninstall entries, top-level keys under
-`HKCU\Software`, `HKLM\SOFTWARE` and `HKLM\SOFTWARE\WOW6432Node`, and the
-top-level folders under `Roaming`, `Local` and `LocalLow`. Every item is matched
-against the applications Windows still lists and still has on disk:
+The **Registry, AppData & services** tab lists uninstall entries, top-level keys
+under `HKCU\Software`, `HKLM\SOFTWARE` and `HKLM\SOFTWARE\WOW6432Node`,
+the top-level folders under `Roaming`, `Local` and `LocalLow`, and the Windows
+services registered under `HKLM\SYSTEM\CurrentControlSet\Services`. Every item
+is matched against the applications Windows still lists and still has on disk:
 
 - **Installed** — belongs to an installed application. Matching also follows
   registry values that point into an installed application's folder, and keys
-  named after a service or driver (for example `HKLM\SOFTWARE\tap0901`) are
-  linked through the service's display name, INF metadata and driver version
-  information.
-- **Leftover** — no installed application matches the folder or key. Empty
-  keys with nothing to clean are skipped.
+  or services named after a service or driver (for example
+  `HKLM\SOFTWARE\tap0901`) are linked through the service's display name, INF
+  metadata, executable path and driver version information.
+- **Leftover** — no installed application matches the folder, key or service.
+  Empty keys with nothing to clean are skipped.
 - **Protected** — Windows components, `SystemComponent` MSI entries, hardware
-  vendor keys/folders, values that point into Windows- or Microsoft-owned
-  locations, wording such as `AppDataLow`, and well-known toolchain caches.
-  These are never offered for cleanup.
+  vendor keys/folders/services, values that point into Windows- or
+  Microsoft-owned locations, wording such as `AppDataLow`, and well-known
+  toolchain caches. These are never offered for cleanup.
 
 The list can be filtered to leftovers, installed apps or everything, and
-searched by name or path. The **Open location** button on each row opens an
-AppData folder in File Explorer or a registry key in Registry Editor (selected
-through Registry Editor's last-key setting, so no write-warning prompt
-appears). **Clean all leftovers** selects every leftover and
-opens a confirmation dialog that shows how many registry keys and AppData
-folders will be deleted; individual rows can also be checked for a partial
-cleanup. Deletion runs on a worker thread, asks for no elevation on its own
-(keys under `HKLM` need PUSA started as administrator) and reports anything
-that could not be removed (for example locked files) in the log and a message
-box. The scan and the installed-app list are refreshed after a cleanup.
+searched by name, kind or path. The **Open location** button on each row opens
+an AppData folder in File Explorer or a registry key or service key in Registry
+Editor (selected through Registry Editor's last-key setting, so no write-warning
+prompt appears). **Clean all leftovers** selects every leftover and
+opens a confirmation dialog that shows how many registry keys, AppData folders
+and services will be deleted; individual rows can also be checked for a partial
+cleanup. Services are removed through the Windows Service Control Manager
+(`DeleteService`). Deletion runs on a worker thread, asks for no elevation on
+its own (keys and services under `HKLM` need PUSA started as administrator) and
+reports anything that could not be removed (for example locked files) in the
+log and a message box. The scan and the installed-app list are refreshed after
+a cleanup.
 
 ### Autoruns
 
@@ -473,11 +478,11 @@ thread and the log keeps only its newest 800 lines shaped, which keeps
 scrolling smooth on weak hardware. The log panel is per-tab: each workflow keeps
 its own buffer and progress bars, so a Leftovers scan never displays
 installed-application counts and an Autoruns scan never displays capture output.
-Switching tabs discards the log of the tab being left, so old lines never linger
-on another tab; returning to a tab does not restore lines from before the switch.
-Switching to Registry & AppData, pressing **Refresh** and returning to Capture &
-Back up no longer duplicates lines in that tab's log; shared background scans
-are recorded only once.
+Switching tabs rebuilds the panel from the entered tab's saved buffer, so its
+output is shown immediately and the tab being left keeps its own log for when
+you return. Switching to Registry, AppData & services, pressing **Refresh** and
+returning to Capture & Back up no longer duplicates lines in that tab's log;
+shared background scans are recorded only once.
 
 The **Protection** section of Settings switches **Real-time protection** (start
 or stop the behavioural monitor while PUSA is open) and **Block & quarantine
@@ -628,8 +633,9 @@ cargo test
   round-trip; severity tests check that single weak indicators stay Low and
   normal signed programs are not reported.
 - Settings tests cover the one-time migration to the current default tab order
-  (**Capture & Back up**, **Restore from a backup**, **Registry & AppData**,
-  **Autoruns**, **Protection**, **UnpackPMA**), **UnpackPMA** hidden by default,
+  (**Capture & Back up**, **Restore from a backup**,
+  **Registry, AppData & services**, **Autoruns**, **Protection**,
+  **UnpackPMA**), **UnpackPMA** hidden by default,
   the Azerbaijani language preference with fallback for unknown values, custom
   order persistence and round-tripping the protection, update-check and hint
   preferences.

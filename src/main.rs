@@ -76,8 +76,8 @@ fn run_pusa(options: eframe::NativeOptions, startup_file: Option<PathBuf>) -> ef
 fn base_options() -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 700.0])
-            .with_min_inner_size([720.0, 560.0])
+            .with_inner_size([1180.0, 840.0])
+            .with_min_inner_size([980.0, 720.0])
             .with_title("PickUsSomeApp")
             .with_icon(window_icon()),
         ..Default::default()

@@ -1,15 +1,16 @@
-//! Registry and AppData audit.
+//! Registry, AppData and Windows service audit.
 //!
-//! Enumerates uninstall entries, the top-level software registry keys and the
-//! top-level folders under the user's AppData locations. Every item is matched
-//! against the applications Windows still lists as installed, so the GUI can
-//! show what belongs to an installed application and what is left behind after
-//! an application was uninstalled.
+//! Enumerates uninstall entries, the top-level software registry keys, the
+//! top-level folders under the user's AppData locations and the Windows
+//! service registry entries. Every item is matched against the applications
+//! Windows still lists as installed, so the GUI can show what belongs to an
+//! installed application and what is left behind after an application was
+//! uninstalled.
 //!
 //! Deletion only runs on items explicitly marked `Leftover` and `cleanable`,
-//! and the GUI asks for confirmation before calling [`clean`]. Windows and
-//! hardware-vendor keys/folders are marked `Protected` and never offered for
-//! cleanup.
+//! and the GUI asks for confirmation before calling [`clean`]. Windows,
+//! Microsoft and hardware-vendor keys/folders/services are marked `Protected`
+//! and never offered for cleanup.
 
 use std::collections::{HashMap, HashSet};
 use std::env;
@@ -31,6 +32,7 @@ use crate::core::Log;
 pub enum TraceKind {
     Registry,
     AppData,
+    Service,
 }
 
 impl TraceKind {
@@ -38,6 +40,7 @@ impl TraceKind {
         match self {
             TraceKind::Registry => "Registry",
             TraceKind::AppData => "AppData",
+            TraceKind::Service => "Service",
         }
     }
 
@@ -45,6 +48,7 @@ impl TraceKind {
         match self {
             TraceKind::Registry => "reg",
             TraceKind::AppData => "appdata",
+            TraceKind::Service => "svc",
         }
     }
 }
@@ -92,6 +96,7 @@ pub struct Report {
     pub leftovers: usize,
     pub leftover_registry: usize,
     pub leftover_appdata: usize,
+    pub leftover_services: usize,
     pub protected: usize,
 }
 
@@ -849,6 +854,7 @@ fn windows_owned_markers() -> &'static [String] {
             "\\programdata\\microsoft\\".to_string(),
             "\\windows defender\\".to_string(),
             "%programdata%\\microsoft".to_string(),
+            "\\systemroot\\".to_string(),
             "%windir%\\".to_string(),
             "%systemroot%\\".to_string(),
             "\\program files\\windows defender\\".to_string(),
@@ -1370,8 +1376,172 @@ fn scan_appdata_root(
     }
 }
 
-/// Scan the uninstall entries, top-level software registry keys and AppData
-/// folders, classifying each item against the currently installed apps.
+// --------------------------------------------------------------- services
+
+fn resolve_service_image(image: &str) -> Option<PathBuf> {
+    if let Some(exe) = exe_from_command(image) {
+        if let Some(path) = resolve_image_file(&exe.to_string_lossy()) {
+            return Some(path);
+        }
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    resolve_image_file(image)
+}
+
+fn service_display_label(name: &str, display: &str) -> String {
+    let trimmed = display.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.starts_with('@') {
+        name.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn is_protected_service_name(name: &str) -> bool {
+    is_protected(name, &["microsoft", "windows"]) || is_vendor(name)
+}
+
+/// Classify one entry under `HKLM\SYSTEM\CurrentControlSet\Services`.
+///
+/// Installed ownership is checked first (install folders, executables and
+/// version/INF metadata), then Windows/Microsoft/vendor protection. Anything
+/// left is a service whose program is no longer installed.
+fn classify_service(
+    index: &InstalledIndex,
+    name: &str,
+    display: &str,
+    image: &str,
+    service_dll: &str,
+) -> (TraceStatus, String) {
+    let label = service_display_label(name, display);
+    let mut effective_image = if image.trim().is_empty() {
+        service_dll.trim().to_string()
+    } else {
+        image.trim().to_string()
+    };
+    // A few services run inside svchost.exe and register their real code via
+    // Parameters\ServiceDll. When that DLL lives outside Windows, use it as
+    // the identifying binary instead of the shared Windows host.
+    if !service_dll.trim().is_empty() {
+        let host_path = resolve_service_image(image);
+        let dll_path = resolve_service_image(service_dll);
+        if host_path.as_deref().is_some_and(path_inside_windows_dir)
+            && dll_path
+                .as_deref()
+                .is_some_and(|path| !path_inside_windows_dir(path))
+        {
+            effective_image = service_dll.trim().to_string();
+        }
+    }
+    let image_path = resolve_service_image(&effective_image);
+
+    let mut metadata = format!("{} {}", name, display);
+    if !effective_image.is_empty() {
+        metadata.push(' ');
+        metadata.push_str(&effective_image);
+    }
+    if !service_dll.trim().is_empty() && !effective_image.eq_ignore_ascii_case(service_dll.trim()) {
+        metadata.push(' ');
+        metadata.push_str(service_dll);
+    }
+    if let Some(inf) = inf_path_from_display(display) {
+        if let Some(text) = read_text_file_limited(&inf, 256 * 1024) {
+            metadata.push(' ');
+            metadata.push_str(&text);
+        }
+    }
+    if let Some(path) = image_path.as_deref() {
+        metadata.push(' ');
+        metadata.push_str(&path.to_string_lossy());
+        let info = crate::core::file_version_info(path);
+        metadata.push_str(&format!(
+            " {} {} {} {}",
+            info.description, info.product, info.company, info.version
+        ));
+    }
+
+    if let Some(app) = index.value_matches_installed(&effective_image) {
+        return (TraceStatus::Installed, app);
+    }
+    if let Some(app) = index.value_matches_installed(image) {
+        return (TraceStatus::Installed, app);
+    }
+    if let Some(app) = index.match_metadata(&metadata) {
+        return (TraceStatus::Installed, app);
+    }
+    if let Some(app) = index.match_name(display) {
+        return (TraceStatus::Installed, app);
+    }
+    if let Some(app) = index.match_name(name) {
+        return (TraceStatus::Installed, app);
+    }
+
+    if image_path.as_deref().is_some_and(path_inside_windows_dir)
+        || text_references_windows(&metadata)
+        || is_protected_service_name(name)
+        || is_protected_service_name(display)
+        || is_vendor(&effective_image)
+    {
+        return (TraceStatus::Protected, label);
+    }
+    // Unknown entries without a usable executable path are kept protected so
+    // a malformed service record is never offered for deletion.
+    let trimmed = effective_image.trim();
+    if trimmed.is_empty()
+        || (image_path.is_none()
+            && !trimmed.contains('\\')
+            && !trimmed.contains('/')
+            && !trimmed.contains(':'))
+    {
+        return (TraceStatus::Protected, label);
+    }
+    (TraceStatus::Leftover, label)
+}
+
+fn scan_services(index: &InstalledIndex, traces: &mut Vec<AppTrace>, seen: &mut HashSet<String>) {
+    let Ok(root) = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
+        r"SYSTEM\CurrentControlSet\Services",
+        KEY_READ | KEY_WOW64_64KEY,
+    ) else {
+        return;
+    };
+    let mut names: Vec<String> = root.enum_keys().flatten().collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    for name in names {
+        let Ok(key) = root.open_subkey_with_flags(&name, KEY_READ | KEY_WOW64_64KEY) else {
+            continue;
+        };
+        let display = value_string_from_key(&key, "DisplayName").unwrap_or_default();
+        let image = value_string_from_key(&key, "ImagePath").unwrap_or_default();
+        let service_dll = key
+            .open_subkey_with_flags("Parameters", KEY_READ | KEY_WOW64_64KEY)
+            .ok()
+            .and_then(|parameters| value_string_from_key(&parameters, "ServiceDll"))
+            .unwrap_or_default();
+        if display.trim().is_empty() && image.trim().is_empty() && service_dll.trim().is_empty() {
+            continue;
+        }
+        let location = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{}", name);
+        if !seen.insert(format!("svc|{}", location.to_lowercase())) {
+            continue;
+        }
+        let (status, app) = classify_service(index, &name, &display, &image, &service_dll);
+        traces.push(AppTrace {
+            kind: TraceKind::Service,
+            status,
+            app,
+            location,
+            group: "Services".to_string(),
+            cleanable: status == TraceStatus::Leftover,
+        });
+    }
+}
+
+/// Scan the uninstall entries, top-level software registry keys, AppData
+/// folders and Windows services, classifying each item against the currently
+/// installed apps.
 pub fn scan(log: &Log) -> Result<Report, String> {
     let apps = capture::list_installed_apps()?;
     let index = InstalledIndex::build(&apps);
@@ -1412,6 +1582,9 @@ pub fn scan(log: &Log) -> Result<Report, String> {
         wow,
         wow_display,
     );
+
+    // Windows services (and drivers) registered under CurrentControlSet.
+    scan_services(&index, &mut traces, &mut seen);
 
     // AppData top-level folders.
     if let Ok(base) = env::var("APPDATA") {
@@ -1462,11 +1635,15 @@ pub fn scan(log: &Log) -> Result<Report, String> {
         .iter()
         .filter(|t| t.cleanable && t.kind == TraceKind::AppData)
         .count();
-    let leftovers = leftover_registry + leftover_appdata;
+    let leftover_services = traces
+        .iter()
+        .filter(|t| t.cleanable && t.kind == TraceKind::Service)
+        .count();
+    let leftovers = leftover_registry + leftover_appdata + leftover_services;
 
     log(&format!(
-        "Registry & AppData scan: {} installed item(s), {} leftover(s) ({} registry, {} AppData), {} protected.",
-        installed, leftovers, leftover_registry, leftover_appdata, protected
+        "Registry, AppData & services scan: {} installed item(s), {} leftover(s) ({} registry, {} AppData, {} service(s)), {} protected.",
+        installed, leftovers, leftover_registry, leftover_appdata, leftover_services, protected
     ));
 
     Ok(Report {
@@ -1475,6 +1652,7 @@ pub fn scan(log: &Log) -> Result<Report, String> {
         leftovers,
         leftover_registry,
         leftover_appdata,
+        leftover_services,
         protected,
     })
 }
@@ -1485,13 +1663,54 @@ pub fn scan(log: &Log) -> Result<Report, String> {
 pub struct CleanSummary {
     pub removed_registry: usize,
     pub removed_appdata: usize,
+    pub removed_services: usize,
     pub failed: usize,
     pub failures: Vec<String>,
 }
 
 impl CleanSummary {
     pub fn removed(&self) -> usize {
-        self.removed_registry + self.removed_appdata
+        self.removed_registry + self.removed_appdata + self.removed_services
+    }
+}
+
+fn service_name_from_location(location: &str) -> Option<&str> {
+    let prefix = r"HKLM\SYSTEM\CurrentControlSet\Services\";
+    let name = location.get(prefix.len()..)?;
+    if !location
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        || name.is_empty()
+        || name.contains('\\')
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Remove a service through the Service Control Manager. Deleting through the
+/// SCM also lets Windows clean up the service's registry key correctly.
+fn delete_service(name: &str) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, DeleteService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT,
+        SERVICE_ALL_ACCESS,
+    };
+
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)
+            .map_err(|e| e.to_string())?;
+        let result = match OpenServiceW(scm, PCWSTR(wide.as_ptr()), SERVICE_ALL_ACCESS) {
+            Ok(service) => {
+                let deleted = DeleteService(service).map_err(|e| e.to_string());
+                let _ = CloseServiceHandle(service);
+                deleted
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        let _ = CloseServiceHandle(scm);
+        result
     }
 }
 
@@ -1576,6 +1795,25 @@ pub fn clean(selected: &[AppTrace], log: &Log) -> CleanSummary {
                     }
                 }
             }
+            TraceKind::Service => {
+                let Some(name) = service_name_from_location(&trace.location) else {
+                    summary.failed += 1;
+                    summary
+                        .failures
+                        .push(format!("{}: unsupported service path", trace.location));
+                    continue;
+                };
+                match delete_service(name) {
+                    Ok(()) => {
+                        summary.removed_services += 1;
+                        log(&format!("Removed service: {}", trace.location));
+                    }
+                    Err(e) => {
+                        summary.failed += 1;
+                        summary.failures.push(format!("{}: {}", trace.location, e));
+                    }
+                }
+            }
         }
     }
     for failure in summary.failures.iter().take(20) {
@@ -1588,10 +1826,11 @@ pub fn clean(selected: &[AppTrace], log: &Log) -> CleanSummary {
         ));
     }
     log(&format!(
-        "Cleanup finished: {} removed ({} registry, {} AppData), {} failed.",
+        "Cleanup finished: {} removed ({} registry, {} AppData, {} service(s)), {} failed.",
         summary.removed(),
         summary.removed_registry,
         summary.removed_appdata,
+        summary.removed_services,
         summary.failed
     ));
     summary
@@ -1855,6 +2094,83 @@ mod tests {
         let summary = clean(&[trace], &log);
         assert_eq!(summary.removed(), 0);
         assert!(root.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn maps_service_locations_to_service_names() {
+        assert_eq!(
+            service_name_from_location(r"HKLM\SYSTEM\CurrentControlSet\Services\OldVendorSvc"),
+            Some("OldVendorSvc")
+        );
+        assert_eq!(
+            service_name_from_location(r"hklm\system\currentcontrolset\services\OldVendorSvc"),
+            Some("OldVendorSvc")
+        );
+        assert_eq!(
+            service_name_from_location(
+                r"HKLM\SYSTEM\CurrentControlSet\Services\OldVendorSvc\Parameters"
+            ),
+            None
+        );
+        assert_eq!(
+            service_name_from_location(r"HKLM\SYSTEM\CurrentControlSet\Services\"),
+            None
+        );
+        assert_eq!(
+            service_name_from_location(r"HKLM\SOFTWARE\OldVendorSvc"),
+            None
+        );
+    }
+
+    #[test]
+    fn classifies_services_as_installed_protected_or_leftover() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_service_classify_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app_dir = root.join("DemoApp");
+        fs::create_dir_all(&app_dir).unwrap();
+        let exe = app_dir.join("DemoAppService.exe");
+        fs::write(&exe, b"MZ").unwrap();
+        let installed = app(
+            "DemoApplication",
+            "Demo Software",
+            &app_dir.to_string_lossy(),
+        );
+        let index = InstalledIndex::build(&[installed]);
+
+        let service_exe = exe.to_string_lossy().to_string();
+        let (status, owner) = classify_service(
+            &index,
+            "DemoAppSvc",
+            "DemoApplication Service",
+            &format!("\"{}\" --service", service_exe),
+            "",
+        );
+        assert_eq!(status, TraceStatus::Installed);
+        assert_eq!(owner, "DemoApplication");
+
+        let (status, _) = classify_service(
+            &index,
+            "DiskSvc",
+            "Disk Service",
+            r"\SystemRoot\System32\drivers\disk.sys",
+            "",
+        );
+        assert_eq!(status, TraceStatus::Protected);
+
+        let (status, _) = classify_service(
+            &index,
+            "OldVendorSvc",
+            "Old Vendor Background Service",
+            r"C:\Program Files\Old Vendor\OldApp\service.exe",
+            "",
+        );
+        assert_eq!(status, TraceStatus::Leftover);
+
+        let (status, _) = classify_service(&index, "UnknownSvc", "Unknown Service", "", "");
+        assert_eq!(status, TraceStatus::Protected);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

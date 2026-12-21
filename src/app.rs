@@ -97,7 +97,7 @@ enum Msg {
     },
 }
 
-/// Which audit rows the Registry & AppData tab shows.
+/// Which audit rows the Registry, AppData & services tab shows.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TraceFilter {
     All,
@@ -168,7 +168,7 @@ impl Feature {
             Feature::UnpackPma => crate::i18n::tr("UnpackPMA"),
             Feature::CaptureBackup => crate::i18n::tr("Capture & Back up"),
             Feature::Restore => crate::i18n::tr("Restore from a backup"),
-            Feature::Leftovers => crate::i18n::tr("Registry & AppData"),
+            Feature::Leftovers => crate::i18n::tr("Registry, AppData & services"),
             Feature::Autoruns => crate::i18n::tr("Autoruns"),
             Feature::Protection => crate::i18n::tr("Protection"),
         }
@@ -192,7 +192,7 @@ impl Feature {
             Feature::UnpackPma => crate::i18n::tr("Unpack"),
             Feature::CaptureBackup => crate::i18n::tr("Capture"),
             Feature::Restore => crate::i18n::tr("Restore"),
-            Feature::Leftovers => crate::i18n::tr("AppData"),
+            Feature::Leftovers => crate::i18n::tr("Leftovers"),
             Feature::Autoruns => crate::i18n::tr("Startup"),
             Feature::Protection => crate::i18n::tr("Protection"),
         }
@@ -493,15 +493,15 @@ fn task_confirmer(tx: Sender<Msg>) -> impl Fn(&str, &capture::TaskCandidate) -> 
     }
 }
 
-/// Switching tabs discards the buffer of the tab being left so its log lines
-/// never linger on another tab, and returns the buffer of the tab being
-/// entered (which may hold output produced while it was in the background).
+/// Each tab keeps its own log buffer. Switching tabs returns the buffer of the
+/// tab being entered so the log panel can rebuild and show that tab's output
+/// (including any lines produced while it was in the background) without
+/// clearing the tab that was left.
 fn switch_log_buffers(
     tab_logs: &mut [String; FEATURE_COUNT],
-    leaving: Feature,
+    _leaving: Feature,
     entering: Feature,
 ) -> String {
-    tab_logs[leaving.index()].clear();
     tab_logs[entering.index()].clone()
 }
 
@@ -528,11 +528,11 @@ fn install_segoe_ui_fonts(ctx: &egui::Context) {
     };
     let mut fonts = egui::FontDefinitions::default();
     // Segoe UI has a tall hhea ascent compared with its descent, so egui's
-    // line-box centering leaves glyphs sitting low inside buttons and labels.
-    // A small upward tweak (~0.11em) puts capitals and the x-height on the
-    // visual centre of the box without changing layout.
+    // line-box centering leaves glyphs sitting slightly low inside buttons and
+    // labels. A small upward tweak (~0.04em) puts capitals and the x-height on
+    // the visual centre of the box without changing layout.
     let font = egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
-        y_offset_factor: -0.11,
+        y_offset_factor: -0.04,
         ..Default::default()
     });
     fonts
@@ -756,9 +756,9 @@ impl PusaApp {
         // Sweep the registry on a worker thread so the window paints
         // immediately even on a slow machine.
         app.start_app_scan(false, true);
-        // The first visible tab may already be Registry & AppData, Autoruns or
-        // Protection; no tab switch happens in that case, so start its work
-        // here as well.
+        // The first visible tab may already be Registry, AppData & services,
+        // Autoruns or Protection; no tab switch happens in that case, so start
+        // its work here as well.
         match app.current {
             Feature::Leftovers => app.start_leftover_scan(),
             Feature::Autoruns => app.start_autorun_scan(),
@@ -885,7 +885,7 @@ impl PusaApp {
             let (bar, _) = ui.allocate_exact_size(egui::vec2(4.0, 24.0), egui::Sense::hover());
             ui.painter().rect_filled(bar, 2, color);
             ui.add_space(3.0);
-            ui.label(egui::RichText::new(text).size(26.0).strong().color(color));
+            ui.label(egui::RichText::new(text).size(28.0).strong().color(color));
         });
     }
 
@@ -948,11 +948,11 @@ impl PusaApp {
                                 (1.0 - open) * -10.0,
                             )),
                             |ui| {
-                                ui.set_width(390.0);
+                                ui.set_width(440.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new(crate::i18n::tr("Settings"))
-                                            .size(18.0)
+                                            .size(21.0)
                                             .strong()
                                             .color(theme::heading_color(self.theme)),
                                     );
@@ -1098,7 +1098,7 @@ impl PusaApp {
                                             ui.horizontal(|ui| {
                                                 ui.label(format!("{}.", index + 1));
                                                 ui.add_sized(
-                                                    [175.0, 20.0],
+                                                    [200.0, 26.0],
                                                     egui::Label::new(feature.label()).truncate(),
                                                 );
                                                 if animated_button(
@@ -1916,20 +1916,16 @@ impl PusaApp {
             .unwrap_or(old_pos);
         self.tab_anim_dir = if new_pos >= old_pos { 1.0 } else { -1.0 };
 
-        // Discard the log of the tab being left so its lines are removed when
-        // switching to another tab. The entered tab keeps any output that was
-        // produced in the background for it.
+        // Rebuild the panel from the entered tab's own buffer. The tab being
+        // left keeps its buffer so returning to it restores its output, and
+        // the entered buffer is shown immediately instead of starting blank.
         let leaving = self.current;
         let new_log = switch_log_buffers(&mut self.tab_logs, leaving, feature);
         self.current = feature;
         self.log_text = new_log;
+        self.log_display = self.log_text.clone();
         self.log_galley = None;
-        if self.animations {
-            self.log_display.clear();
-            self.log_wipe = false;
-        } else {
-            self.log_display = self.log_text.clone();
-        }
+        self.log_wipe = false;
         self.tab_anim_start = if self.animations { Some(now) } else { None };
 
         // Usage counts main-action presses only; switching into a tab does
@@ -2359,7 +2355,8 @@ impl PusaApp {
         }
         self.leftovers_loading = true;
         self.leftovers_selected.clear();
-        self.leftover_status = crate::i18n::tr("Scanning registry keys and AppData...").to_string();
+        self.leftover_status =
+            crate::i18n::tr("Scanning registry keys, AppData and services...").to_string();
         let tx = self.tx.clone();
         let log = self.log_sink_for(Feature::Leftovers);
         std::thread::spawn(move || {
@@ -2708,10 +2705,12 @@ impl PusaApp {
                      install the selected applications, AppData folders and registry keys."),
                 ),
                 Feature::Leftovers => (
-                    crate::i18n::tr("Registry & AppData"),
-                    crate::i18n::tr_template("Audit registry keys and AppData folders that belong to installed applications \
-                     and to programs you already uninstalled. Windows and driver entries are \
-                     protected and cannot be cleaned."),
+                    crate::i18n::tr("Registry, AppData & services"),
+                    crate::i18n::tr_template(
+                        "Audit registry keys, AppData folders and Windows services that belong \
+                         to installed applications and to programs you already uninstalled. \
+                         Windows and driver entries are protected and cannot be cleaned.",
+                    ),
                 ),
                 Feature::Autoruns => (
                     crate::i18n::tr("Autoruns"),
@@ -2772,9 +2771,9 @@ impl PusaApp {
             key: HintKey::LogPanel,
             title: crate::i18n::tr("Log panel"),
             body: crate::i18n::tr_template(
-                "Each tab has its own log. Switching tabs clears the previous tab's log so only \
-                   the active tab's output is shown. Background progress bars and errors appear \
-                   here, and you can drag the panel's top edge to resize it.",
+                "Each tab has its own log. Switching tabs shows the selected tab's saved log \
+                   again without clearing the other tabs. Background progress bars and errors \
+                   appear here, and you can drag the panel's top edge to resize it.",
             )
             .to_string(),
         });
@@ -3009,7 +3008,7 @@ impl PusaApp {
             egui::StrokeKind::Outside,
         );
 
-        let bubble_w = 340.0_f32.min((screen.width() - 24.0).max(220.0));
+        let bubble_w = 400.0_f32.min((screen.width() - 24.0).max(240.0));
         let gap = 12.0;
         let estimated_h = 250.0_f32;
         let max_x = (screen.right() - bubble_w - 12.0).max(screen.left() + 12.0);
@@ -3044,7 +3043,7 @@ impl PusaApp {
                         ui.set_width(bubble_w - 24.0);
                         ui.label(
                             egui::RichText::new(step.title)
-                                .size(16.0)
+                                .size(19.0)
                                 .strong()
                                 .color(theme::heading_color(self.theme)),
                         );
@@ -3231,7 +3230,7 @@ impl PusaApp {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 if let Some(tex) = self.icons.get(&icon_key) {
-                    let icon = (16.0 * factor).clamp(2.0, 16.0);
+                    let icon = (20.0 * factor).clamp(2.0, 20.0);
                     ui.add(egui::Image::new(egui::load::SizedTexture::new(
                         tex.id(),
                         egui::vec2(icon, icon),
@@ -3723,7 +3722,7 @@ impl PusaApp {
                                                         )),
                                                 );
                                                 ui.add_sized(
-                                                    [46.0, 18.0],
+                                                    [56.0, 26.0],
                                                     egui::Label::new(crate::i18n::trf(
                                                         "{} pts",
                                                         &[finding.score.to_string().as_str()],
@@ -3747,7 +3746,7 @@ impl PusaApp {
                                                     .collect::<Vec<_>>()
                                                     .join("\n- ");
                                                 ui.add_sized(
-                                                    [220.0, 18.0],
+                                                    [250.0, 26.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(name).strong(),
                                                     )
@@ -4000,7 +3999,7 @@ impl PusaApp {
                                                         )),
                                                 );
                                                 ui.add_sized(
-                                                    [200.0, 18.0],
+                                                    [240.0, 26.0],
                                                     egui::Label::new(
                                                         egui::RichText::new(&entry.name).strong(),
                                                     )
@@ -4157,7 +4156,7 @@ impl PusaApp {
                     ui.set_width(480.0);
                     ui.label(
                         egui::RichText::new(crate::i18n::tr("Delete selected files permanently?"))
-                            .size(18.0)
+                            .size(21.0)
                             .strong()
                             .color(theme::heading_color(self.theme)),
                     );
@@ -4238,7 +4237,7 @@ impl PusaApp {
                         egui::RichText::new(crate::i18n::tr(
                             "Delete quarantined copy permanently?",
                         ))
-                        .size(18.0)
+                        .size(21.0)
                         .strong()
                         .color(theme::heading_color(self.theme)),
                     );
@@ -4294,7 +4293,7 @@ impl PusaApp {
                     ui.set_width(540.0);
                     ui.label(
                         egui::RichText::new(crate::i18n::tr("Inspect this file in detail?"))
-                            .size(18.0)
+                            .size(21.0)
                             .strong()
                             .color(theme::heading_color(self.theme)),
                     );
@@ -4387,7 +4386,7 @@ impl PusaApp {
                     ui.set_width(760.0);
                     ui.label(
                         egui::RichText::new(crate::i18n::tr("Inspection report"))
-                            .size(18.0)
+                            .size(21.0)
                             .strong()
                             .color(theme::heading_color(theme_id)),
                     );
@@ -4642,7 +4641,7 @@ impl PusaApp {
             ui.set_width(440.0);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Update available"))
-                    .size(18.0)
+                    .size(21.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
@@ -5285,7 +5284,7 @@ impl PusaApp {
                                     .id_salt("backup_app_list")
                                     .max_height(list_h)
                                     .auto_shrink([false, false])
-                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                                    .show_rows(ui, 30.0, rows.len(), |ui, range| {
                                         if rows.is_empty() {
                                             ui.label(crate::i18n::tr(
                                                 "No applications match the search.",
@@ -5303,14 +5302,14 @@ impl PusaApp {
                                                 self.ensure_icon(&key, &app);
                                             }
                                             ui.allocate_ui_with_layout(
-                                                egui::vec2(ui.available_width(), 22.0),
+                                                egui::vec2(ui.available_width(), 30.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
                                                     if let Some(tex) = self.icons.get(&key) {
                                                         ui.add(egui::Image::new(
                                                             egui::load::SizedTexture::new(
                                                                 tex.id(),
-                                                                egui::vec2(16.0, 16.0),
+                                                                egui::vec2(20.0, 20.0),
                                                             ),
                                                         ));
                                                     }
@@ -5519,7 +5518,7 @@ impl PusaApp {
                                     .id_salt("restore_app_list")
                                     .max_height(210.0)
                                     .auto_shrink([false, true])
-                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                                    .show_rows(ui, 30.0, rows.len(), |ui, range| {
                                         ui.spacing_mut().item_spacing.y = 0.0;
                                         for i in range {
                                             let (idx, app) = &rows[i];
@@ -5537,7 +5536,7 @@ impl PusaApp {
                                                 label.push_str("  [registry]");
                                             }
                                             ui.allocate_ui_with_layout(
-                                                egui::vec2(ui.available_width(), 22.0),
+                                                egui::vec2(ui.available_width(), 30.0),
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
                                                     let mut checked = self.imp_selected.contains(idx);
@@ -5574,11 +5573,13 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                self.headline(ui, crate::i18n::tr("Registry & AppData"));
+                self.headline(ui, crate::i18n::tr("Registry, AppData & services"));
+                // Large headings use the body/heading scale in `theme::apply`.
                 ui.label(crate::i18n::tr(
-                    "Audit the registry keys and AppData folders that belong to installed \
-                     applications, and see what was left behind after an application was \
-                     uninstalled. Windows and driver entries are protected and cannot be cleaned.",
+                    "Audit the registry keys, AppData folders and Windows services that belong \
+                     to installed applications, and see what was left behind after an \
+                     application was uninstalled. Windows and driver entries are protected and \
+                     cannot be cleaned.",
                 ));
                 ui.add_space(4.0);
 
@@ -5689,16 +5690,16 @@ impl PusaApp {
                 frame.show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.add_space(22.0);
+                        ui.add_space(30.0);
                         for (width, label) in [
-                            (64.0, crate::i18n::tr("Status")),
-                            (58.0, crate::i18n::tr("Kind")),
-                            (170.0, crate::i18n::tr("Application / key")),
+                            (74.0, crate::i18n::tr("Status")),
+                            (68.0, crate::i18n::tr("Kind")),
+                            (190.0, crate::i18n::tr("Application / key")),
                         ] {
                             table_cell(
                                 ui,
                                 width,
-                                18.0,
+                                24.0,
                                 egui::RichText::new(label).small().strong(),
                             );
                         }
@@ -5724,7 +5725,7 @@ impl PusaApp {
                         .id_salt("leftovers_list")
                         .max_height(list_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                        .show_rows(ui, 30.0, rows.len(), |ui, range| {
                             for i in range {
                                 let trace = &traces[rows[i]];
                                 Self::leftover_row(ui, trace, selected, dark, &mut open_errors);
@@ -5754,15 +5755,15 @@ impl PusaApp {
         };
         let row_w = ui.available_width();
         ui.allocate_ui_with_layout(
-            egui::vec2(row_w, 22.0),
+            egui::vec2(row_w, 30.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.set_min_size(egui::vec2(row_w, 22.0));
+                ui.set_min_size(egui::vec2(row_w, 30.0));
                 ui.allocate_ui_with_layout(
-                    egui::vec2(22.0, 22.0),
+                    egui::vec2(30.0, 30.0),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.set_min_size(egui::vec2(22.0, 22.0));
+                        ui.set_min_size(egui::vec2(30.0, 30.0));
                         if trace.cleanable
                             && ui
                                 .checkbox(&mut checked, "")
@@ -5779,28 +5780,28 @@ impl PusaApp {
                 );
                 table_cell(
                     ui,
-                    64.0,
-                    18.0,
+                    74.0,
+                    24.0,
                     egui::RichText::new(crate::i18n::tr(trace.status.label()))
                         .small()
                         .color(status_color),
                 );
                 table_cell(
                     ui,
-                    58.0,
-                    18.0,
+                    68.0,
+                    24.0,
                     egui::RichText::new(crate::i18n::tr(trace.kind.label()))
                         .small()
                         .strong(),
                 );
-                table_cell(ui, 170.0, 18.0, egui::RichText::new(&trace.app).strong())
+                table_cell(ui, 190.0, 24.0, egui::RichText::new(&trace.app).strong())
                     .on_hover_text(format!("{}\n{}", trace.app, trace.location));
-                let open_w = 98.0;
+                let open_w = 118.0;
                 let location_w = (ui.available_width() - open_w - 12.0).max(60.0);
                 table_cell(
                     ui,
                     location_w,
-                    18.0,
+                    24.0,
                     egui::RichText::new(format!("{}  ·  {}", trace.group, trace.location))
                         .small()
                         .color(ui.visuals().weak_text_color()),
@@ -5808,7 +5809,7 @@ impl PusaApp {
                 .on_hover_text(&trace.location);
                 if ui
                     .add_sized(
-                        [open_w, 20.0],
+                        [open_w, 26.0],
                         egui::Button::new(
                             egui::RichText::new(crate::i18n::tr("Open location")).small(),
                         ),
@@ -5816,6 +5817,9 @@ impl PusaApp {
                     .on_hover_text(match trace.kind {
                         TraceKind::AppData => crate::i18n::tr("Open this folder in File Explorer"),
                         TraceKind::Registry => crate::i18n::tr("Open this key in Registry Editor"),
+                        TraceKind::Service => {
+                            crate::i18n::tr("Open this service key in Registry Editor")
+                        }
                     })
                     .clicked()
                 {
@@ -5900,14 +5904,14 @@ impl PusaApp {
                     ui.horizontal(|ui| {
                         table_cell(
                             ui,
-                            150.0,
-                            18.0,
+                            165.0,
+                            24.0,
                             egui::RichText::new(crate::i18n::tr("Entry")).small().strong(),
                         );
                         table_cell(
                             ui,
-                            110.0,
-                            18.0,
+                            120.0,
+                            24.0,
                             egui::RichText::new(crate::i18n::tr("Type")).small().strong(),
                         );
                         ui.label(egui::RichText::new(crate::i18n::tr("Command / location")).small().strong());
@@ -5925,22 +5929,22 @@ impl PusaApp {
                         .id_salt("autoruns_list")
                         .max_height(list_h)
                         .auto_shrink([false, false])
-                        .show_rows(ui, 40.0, rows.len(), |ui, range| {
+                        .show_rows(ui, 48.0, rows.len(), |ui, range| {
                             for i in range {
                                 let entry_index = rows[i];
                                 let entry = &entries[entry_index];
                                 let row_w = ui.available_width();
                                 let mut open_clicked = false;
                                 let row_response = ui.allocate_ui_with_layout(
-                                    egui::vec2(row_w, 40.0),
+                                    egui::vec2(row_w, 48.0),
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.set_min_size(egui::vec2(row_w, 40.0));
+                                        ui.set_min_size(egui::vec2(row_w, 48.0));
                                         ui.allocate_ui_with_layout(
-                                            egui::vec2(150.0, 40.0),
+                                            egui::vec2(165.0, 48.0),
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
-                                                ui.set_min_size(egui::vec2(150.0, 40.0));
+                                                ui.set_min_size(egui::vec2(165.0, 48.0));
                                                 ui.add_space(3.0);
                                                 ui.add(
                                                     egui::Label::new(
@@ -5976,20 +5980,20 @@ impl PusaApp {
                                         );
                                         table_cell(
                                             ui,
-                                            110.0,
-                                            36.0,
+                                            120.0,
+                                            44.0,
                                             egui::RichText::new(crate::i18n::tr_runtime(&entry.kind))
                                                 .small()
                                                 .color(ui.visuals().weak_text_color()),
                                         );
-                                        let open_w = 98.0;
+                                        let open_w = 118.0;
                                         let command_w =
                                             (ui.available_width() - open_w - 12.0).max(80.0);
                                         ui.allocate_ui_with_layout(
-                                            egui::vec2(command_w, 40.0),
+                                            egui::vec2(command_w, 48.0),
                                             egui::Layout::top_down(egui::Align::Min),
                                             |ui| {
-                                                ui.set_min_size(egui::vec2(command_w, 40.0));
+                                                ui.set_min_size(egui::vec2(command_w, 48.0));
                                                 ui.add_space(3.0);
                                                 ui.add(
                                                     egui::Label::new(
@@ -6019,7 +6023,7 @@ impl PusaApp {
                                         );
                                         if ui
                                             .add_sized(
-                                                [open_w, 22.0],
+                                                [open_w, 26.0],
                                                 egui::Button::new(
                                                     egui::RichText::new(crate::i18n::tr("Open location")).small(),
                                                 ),
@@ -6098,7 +6102,7 @@ impl PusaApp {
             ui.set_width(560.0);
             ui.label(
                 egui::RichText::new(&entry.name)
-                    .size(19.0)
+                    .size(21.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
@@ -6224,7 +6228,7 @@ impl PusaApp {
             ui.set_width(520.0);
             ui.label(
                 egui::RichText::new(crate::i18n::tr("Include scheduled task?"))
-                    .size(18.0)
+                    .size(21.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
@@ -6298,25 +6302,39 @@ impl PusaApp {
             .iter()
             .filter(|trace| trace.kind == TraceKind::Registry)
             .count();
-        let appdata = selected.len() - registry;
+        let appdata = selected
+            .iter()
+            .filter(|trace| trace.kind == TraceKind::AppData)
+            .count();
+        let services = selected
+            .iter()
+            .filter(|trace| trace.kind == TraceKind::Service)
+            .count();
         let mut close = false;
         let mut confirm = false;
         let modal = egui::Modal::new(egui::Id::unique("leftover_confirm")).show(ctx, |ui| {
-            ui.set_width(480.0);
+            ui.set_width(560.0);
             ui.label(
-                egui::RichText::new(crate::i18n::tr("Clean leftover registry keys and AppData?"))
-                    .size(18.0)
-                    .strong()
-                    .color(theme::heading_color(self.theme)),
+                egui::RichText::new(crate::i18n::tr(
+                    "Clean leftover registry keys, AppData and services?",
+                ))
+                .size(21.0)
+                .strong()
+                .color(theme::heading_color(self.theme)),
             );
             ui.add_space(6.0);
             ui.label(crate::i18n::trf(
-                "This permanently deletes {} registry key(s) and {} AppData folder(s).",
-                &[&registry.to_string(), &appdata.to_string()],
+                "This permanently deletes {} registry key(s), {} AppData folder(s) and {} service(s).",
+                &[
+                    &registry.to_string(),
+                    &appdata.to_string(),
+                    &services.to_string(),
+                ],
             ));
             ui.label(crate::i18n::tr(
-                "Close the affected applications first. Keys under HKLM require running PUSA \
-                 as administrator; items that cannot be removed are reported in the log.",
+                "Close the affected applications first. Keys and services under HKLM require \
+                 running PUSA as administrator; items that cannot be removed are reported in \
+                 the log.",
             ));
             ui.add_space(8.0);
             ui.label(
@@ -6388,7 +6406,7 @@ impl PusaApp {
             rect.center(),
             egui::Align2::CENTER_CENTER,
             text,
-            egui::FontId::proportional(14.0),
+            egui::FontId::proportional(16.0),
             color,
         );
     }
@@ -6758,17 +6776,18 @@ impl PusaApp {
                             self.leftovers_loaded = true;
                             self.leftovers_selected.clear();
                             self.leftover_status = crate::i18n::trf(
-                                "{} leftover(s): {} registry key(s), {} AppData folder(s).",
+                                "{} leftover(s): {} registry key(s), {} AppData folder(s), {} service(s).",
                                 &[
                                     &report.leftovers.to_string(),
                                     &report.leftover_registry.to_string(),
                                     &report.leftover_appdata.to_string(),
+                                    &report.leftover_services.to_string(),
                                 ],
                             );
                             self.write_log_for(
                                 Feature::Leftovers,
                                 &crate::i18n::trf(
-                                    "Scanned registry and AppData: {} leftover(s), {} installed item(s) kept.",
+                                    "Scanned registry, AppData and services: {} leftover(s), {} installed item(s) kept.",
                                     &[
                                         &report.leftovers.to_string(),
                                         &report.installed.to_string(),
@@ -6780,9 +6799,15 @@ impl PusaApp {
                             self.leftover_status.clear();
                             self.write_log_for(
                                 Feature::Leftovers,
-                                &crate::i18n::trf("ERROR scanning registry and AppData: {}", &[&e]),
+                                &crate::i18n::trf(
+                                    "ERROR scanning registry, AppData and services: {}",
+                                    &[&e],
+                                ),
                             );
-                            error_dialog(crate::i18n::tr("Registry & AppData scan failed"), &e);
+                            error_dialog(
+                                crate::i18n::tr("Registry, AppData & services scan failed"),
+                                &e,
+                            );
                         }
                     }
                 }
@@ -6794,11 +6819,12 @@ impl PusaApp {
                         String::new()
                     };
                     let message = crate::i18n::trf(
-                        "Removed {} item(s): {} registry key(s), {} AppData folder(s){}.",
+                        "Removed {} item(s): {} registry key(s), {} AppData folder(s), {} service(s){}.",
                         &[
                             &result.removed().to_string(),
                             &result.removed_registry.to_string(),
                             &result.removed_appdata.to_string(),
+                            &result.removed_services.to_string(),
                             &failed_note,
                         ],
                     );
@@ -6819,7 +6845,7 @@ impl PusaApp {
                             crate::i18n::tr("Some leftovers could not be removed"),
                             &crate::i18n::trf(
                                 "{}\n\n{}\n\nClose the applications using these files or run \
-                                 PUSA as administrator for keys under HKLM.",
+                                 PUSA as administrator for keys and services under HKLM.",
                                 &[&message, &detail],
                             ),
                         );
@@ -7035,8 +7061,8 @@ impl eframe::App for PusaApp {
 
         egui::Panel::bottom("log_panel")
             .resizable(true)
-            .default_size(190.0)
-            .min_size(110.0)
+            .default_size(220.0)
+            .min_size(130.0)
             .show(ui, |ui| {
                 // Keep the log text clear of the panel edges.
                 egui::Frame::NONE
@@ -7068,8 +7094,8 @@ impl eframe::App for PusaApp {
                                     // the action pane stays a narrow strip on
                                     // the right, so buttons remain reachable
                                     // without squeezing the log.
-                                    const ACTION_WIDTH: f32 = 240.0;
-                                    const COLUMN_GAP: f32 = 26.0;
+                                    const ACTION_WIDTH: f32 = 270.0;
+                                    const COLUMN_GAP: f32 = 30.0;
                                     let full_w = ui.available_width();
                                     let full_h = ui.available_height();
                                     let action_w = ACTION_WIDTH.min((full_w * 0.45).max(150.0));
@@ -7208,9 +7234,9 @@ impl eframe::App for PusaApp {
                     // Settings, so shorten them instead of wrapping the row.
                     // The tier depends only on the available width, never on
                     // hover, and tooltips keep the full caption available.
-                    let tier = if strip_w < 640.0 {
+                    let tier = if strip_w < 760.0 {
                         2
-                    } else if strip_w < 900.0 {
+                    } else if strip_w < 1120.0 {
                         1
                     } else {
                         0
@@ -7317,7 +7343,7 @@ impl Drop for PusaApp {
 const OPEN_ANIM_SECS: f64 = 0.40;
 const TAB_ANIM_SECS: f64 = 0.22;
 /// Height of one installed-application row before animation scaling.
-const LIST_ROW_HEIGHT: f32 = 22.0;
+const LIST_ROW_HEIGHT: f32 = 30.0;
 /// The log panel shapes at most this many trailing lines; older output stays
 /// in the log file and keeps long sessions responsive.
 const MAX_LOG_LINES: usize = 800;
@@ -7355,7 +7381,7 @@ fn log_job(
             egui::Color32::from_rgb(138, 92, 0),
         )
     };
-    let font = egui::FontId::monospace(12.0);
+    let font = egui::FontId::monospace(15.0);
     let mut job = egui::text::LayoutJob::default();
     job.wrap.max_width = wrap_width;
     for (i, line) in text.lines().enumerate() {
@@ -7688,7 +7714,7 @@ fn autorun_risk_color(risk: AutorunRisk, dark: bool) -> egui::Color32 {
 fn open_trace_location(trace: &AppTrace) -> Result<(), String> {
     match trace.kind {
         TraceKind::AppData => shell_open::open_explorer(Path::new(&trace.location)),
-        TraceKind::Registry => shell_open::open_registry_key(&trace.location),
+        TraceKind::Registry | TraceKind::Service => shell_open::open_registry_key(&trace.location),
     }
 }
 
@@ -7976,19 +8002,20 @@ mod tests {
     }
 
     #[test]
-    fn switching_tabs_clears_the_log_of_the_tab_being_left() {
+    fn switching_tabs_preserves_each_tabs_log_buffer() {
         let mut logs: [String; FEATURE_COUNT] = std::array::from_fn(|_| String::new());
         logs[Feature::CaptureBackup.index()] = "capture line\n".to_string();
         logs[Feature::Autoruns.index()] = "older autorun line\n".to_string();
 
         let loaded = switch_log_buffers(&mut logs, Feature::CaptureBackup, Feature::Autoruns);
-        assert!(logs[Feature::CaptureBackup.index()].is_empty());
         assert_eq!(loaded, "older autorun line\n");
+        assert_eq!(logs[Feature::CaptureBackup.index()], "capture line\n");
+        assert_eq!(logs[Feature::Autoruns.index()], "older autorun line\n");
 
-        // Returning to the previous tab does not bring its old lines back.
+        // Returning to the previous tab rebuilds its saved output.
         let loaded = switch_log_buffers(&mut logs, Feature::Autoruns, Feature::CaptureBackup);
-        assert!(loaded.is_empty());
-        assert!(logs[Feature::Autoruns.index()].is_empty());
+        assert_eq!(loaded, "capture line\n");
+        assert_eq!(logs[Feature::Autoruns.index()], "older autorun line\n");
 
         // Output written for the entered tab while it was in the background
         // is still shown when the user switches to it.
@@ -8028,7 +8055,7 @@ mod tests {
             },
             |ui| {
                 let small = ui.add_sized(
-                    [98.0, 22.0],
+                    [118.0, 26.0],
                     egui::Button::new(egui::RichText::new("Yerini").small()),
                 );
                 rects.push(("Yerini".to_string(), small.rect));

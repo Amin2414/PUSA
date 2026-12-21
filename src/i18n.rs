@@ -84,7 +84,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Applications" => "Tətbiqlər",
         "Applications in this backup" => "Bu ehtiyat nüsxəsindəki tətbiqlər",
         "At least one tab must stay visible." => "Ən azı bir tab görünən qalmalıdır.",
-        "Audit the registry keys and AppData folders that belong to installed applications, and see what was left behind after an application was uninstalled. Windows and driver entries are protected and cannot be cleaned." => "Quraşdırılmış tətbiqlərə aid registry açarlarını və AppData qovluqlarını yoxlayın və tətbiq silindikdən sonra nə qaldığını görün. Windows və sürücü qeydləri qorunur və təmizlənə bilməz.",
+        "Audit the registry keys, AppData folders and Windows services that belong to installed applications, and see what was left behind after an application was uninstalled. Windows and driver entries are protected and cannot be cleaned." => "Quraşdırılmış tətbiqlərə aid registry açarlarını, AppData qovluqlarını və Windows xidmətlərini yoxlayın və tətbiq silindikdən sonra nə qaldığını görün. Windows və sürücü qeydləri qorunur və təmizlənə bilməz.",
         "Auto-detect & capture registry keys" => "Registry açarlarını avtomatik tap və çək",
         "Autoruns" => "Avtostartlar",
         "Back" => "Geri",
@@ -116,11 +116,11 @@ pub fn tr(en: &'static str) -> &'static str {
         "Choose .psbu file..." => ".psbu faylını seç...",
         "Choose a PickMeApp setup file..." => "PickMeApp quraşdırıcı faylını seç...",
         "Choose a folder to scan for malware" => "Zərərli proqramlar üçün skan ediləcək qovluğu seçin",
-        "Clean leftover registry keys and AppData?" => "Qalıq registry açarları və AppData təmizlənsin?",
+        "Clean leftover registry keys, AppData and services?" => "Qalıq registry açarları, AppData və xidmətlər təmizlənsin?",
         "Cleanup" => "Təmizlik",
         "Clear" => "Təmizlə",
         "Clear alerts" => "Xəbərdarlıqları təmizlə",
-        "Clear log" => "Jurnalı təmizlə",
+        "Clear log" => "Hesabatı təmizlə",
         "Clear selection" => "Seçimi təmizlə",
         "Click to see what this entry does and why it is labelled" => "Bu qeydin nə etdiyini və niyə işarələndiyini görmək üçün klikləyin",
         "Close" => "Bağla",
@@ -134,7 +134,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Delete selected files permanently?" => "Seçilmiş fayllar həmişəlik silinsin?",
         "Download & install" => "Endir və quraşdır",
         "Drag & drop a .psbu backup file here" => ".psbu ehtiyat nüsxəsi faylını buraya sürükləyib buraxın",
-        "Empty the log panel. The log file on disk keeps its history." => "Jurnal panelini boşaldır. Diskdəki jurnal faylı tarixçəni saxlayır.",
+        "Empty the log panel. The log file on disk keeps its history." => "Hesabat panelini boşaldır. Diskdəki hesabat faylı tarixçəni saxlayır.",
         "Enable animations" => "Animasiyaları aktivləşdir",
         "Entry" => "Qeyd",
         "Extra registry keys (one per line, e.g. HKCU\\Software\\X):" => "Əlavə registry açarları (hər sətirdə bir, məs. HKCU\\Software\\X):",
@@ -165,8 +165,8 @@ pub fn tr(en: &'static str) -> &'static str {
         "Later" => "Sonra",
         "Leftovers" => "Qalıqlar",
         "Location" => "Yer",
-        "Log" => "Jurnal",
-        "Log panel" => "Jurnal paneli",
+        "Log" => "Hesabat",
+        "Log panel" => "Hesabat paneli",
         "Main action" => "Əsas əməliyyat",
         "Monitor running processes, core Windows modules and startup entries while PUSA is open." => "PUSA açıq olduqda işləyən prosesləri, əsas Windows modullarını və avtostart qeydlərini izləyir.",
         "Move this file to quarantine." => "Bu faylı karantinə köçür.",
@@ -188,6 +188,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Open the containing folder" => "Faylın qovluğunu aç",
         "Open this file or its folder in File Explorer" => "Bu faylı və ya qovluğunu File Explorer-da aç",
         "Open this folder in File Explorer" => "Bu qovluğu File Explorer-da aç",
+        "Open this service key in Registry Editor" => "Bu xidmət açarını Registry Editor-da aç",
         "Open this key in Registry Editor" => "Bu açarı Registry Editor-da aç",
         "Order tabs by most used" => "Tabları ən çox istifadə olunanlara görə sırala",
         "Output" => "Çıxış",
@@ -220,6 +221,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Real-time protection: ON" => "Real vaxtda qorunma: AKTİV",
         "Refresh" => "Yenilə",
         "Refresh app list" => "Tətbiq siyahısını yenilə",
+        "Registry, AppData & services" => "Registry, AppData və xidmətlər",
         "Registry & AppData" => "Registry və AppData",
         "Release notes" => "Buraxılış qeydləri",
         "Release to open this backup in PUSA" => "Bu ehtiyat nüsxəsini PUSA-da açmaq üçün buraxın",
@@ -228,7 +230,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Reorder with ↑/↓, uncheck Show to hide a tab. Usage counts presses of each tab's main action button (not visits), and ties keep your manual order." => "↑/↓ ilə sıranı dəyişin, tabı gizlətmək üçün Show işarəsini götürün. İstifadə sayı hər tabın əsas əməliyyat düyməsinin basılmasını göstərir (keçidlər yox), bərabərlikdə əl ilə düzülüş qalır.",
         "Replay guided hints" => "Bələdçini yenidən göstər",
         "Rescan autoruns" => "Avtostartları yenidən yoxla",
-        "Rescan the data shown on this tab, clear the log and drop the current selection." => "Bu tabda göstərilən məlumatı yenidən skan edir, jurnalı təmizləyir və cari seçimi ləğv edir.",
+        "Rescan the data shown on this tab, clear the log and drop the current selection." => "Bu tabda göstərilən məlumatı yenidən skan edir, hesabatı təmizləyir və cari seçimi ləğv edir.",
         "Reset tab order & usage" => "Tab sırasını və statistikasını sıfırla",
         "Restore" => "Bərpa et",
         "Restore from a backup" => "Ehtiyat nüsxəsindən bərpa et",
@@ -271,7 +273,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "The indicators behind the current finding and what they mean" => "Cari tapıntının arxasındakı göstəricilər və onların mənası",
         "The most used tab moves to position 1, the second most used to position 2, and so on. Only presses of a tab's main action button count, and the order applies from the next launch so tabs never move while you work." => "Ən çox istifadə olunan tab 1-ci yerə, ikinci ən çox istifadə olunan 2-ci yerə və s. keçir. Yalnız tabın əsas əməliyyat düyməsinin basılması sayılır və yeni sıra növbəti açılışdan tətbiq olunur ki, iş zamanı tablar yerindən tərpənməsin.",
         "Theme:" => "Mövzu:",
-        "Turn animations off on older PCs: screens open instantly and the log updates without the typing effect." => "Köhnə kompüterlərdə animasiyaları söndürün: ekranlar dərhal açılır və jurnal yazma effekti olmadan yenilənir.",
+        "Turn animations off on older PCs: screens open instantly and the log updates without the typing effect." => "Köhnə kompüterlərdə animasiyaları söndürün: ekranlar dərhal açılır və hesabat yazma effekti olmadan yenilənir.",
         "Turn off" => "Söndür",
         "Turn on" => "Aktivləşdir",
         "Type" => "Növ",
@@ -344,7 +346,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Scan Downloads, Desktop, Documents, Temp, per-user programs and Startup folders with offline heuristics. Nothing is uploaded." => "Downloads, Desktop, Documents, Temp, istifadəçi proqramları və Startup qovluqlarını oflayn evristika ilə skan edir. Heç nə göndərilmir.",
         "Scan results ({})" => "Skan nəticələri ({})",
         "Scanning Windows autostart entries..." => "Windows avtostart qeydləri skan edilir...",
-        "Scanning registry keys and AppData..." => "Registry açarları və AppData skan edilir...",
+        "Scanning registry keys, AppData and services..." => "Registry açarları, AppData və xidmətlər skan edilir...",
         "Scanning {} location(s)..." => "{} yer skan edilir...",
         "Scanning... suspicious files will appear here as they are found." => "Skan edilir... şübhəli fayllar tapıldıqca burada görünəcək.",
         "Signature: {}" => "İmza: {}",
@@ -417,8 +419,8 @@ pub fn tr(en: &'static str) -> &'static str {
         "Technical name: {}" => "Texniki ad: {}",
         "- disabled" => "- söndürülüb",
         "These labels come from local rules (file location, command patterns and Windows system paths). They cannot prove a file is malicious or safe; check the publisher and digital signature, or scan the file with Microsoft Defender, before deleting anything." => "Bu etiketlər yerli qaydalardan gəlir (fayl yeri, əmr nümunələri və Windows sistem yolları). Onlar faylın zərərli və ya təhlükəsiz olduğunu sübut edə bilməz; hər hansı faylı silməzdən əvvəl nəşrçini və rəqəmsal imzanı yoxlayın və ya Microsoft Defender ilə skan edin.",
-        "This permanently deletes {} registry key(s) and {} AppData folder(s)." => "Bu, {} registry açarını və {} AppData qovluğunu həmişəlik silir.",
-        "Close the affected applications first. Keys under HKLM require running PUSA as administrator; items that cannot be removed are reported in the log." => "Əvvəlcə təsirlənən tətbiqləri bağlayın. HKLM altındakı açarlar üçün PUSA-nı administrator kimi işə salmaq lazımdır; silinə bilməyən elementlər jurnalda göstərilir.",
+        "This permanently deletes {} registry key(s), {} AppData folder(s) and {} service(s)." => "Bu, {} registry açarını, {} AppData qovluğunu və {} xidməti həmişəlik silir.",
+        "Close the affected applications first. Keys and services under HKLM require running PUSA as administrator; items that cannot be removed are reported in the log." => "Əvvəlcə təsirlənən tətbiqləri bağlayın. HKLM altındakı açarlar və xidmətlər üçün PUSA-nı administrator kimi işə salmaq lazımdır; silinə bilməyən elementlər hesabatda göstərilir.",
         "Only entries marked Leftover can be deleted. Installed and protected entries are ignored." => "Yalnız Qalıq kimi işarələnmiş qeydlər silinə bilər. Quraşdırılmış və qorunan qeydlər nəzərə alınmır.",
         "Backup" => "Ehtiyat nüsxəsi",
         "Select at least one application to back up." => "Ehtiyat nüsxəsi üçün ən azı bir tətbiq seçin.",
@@ -435,14 +437,14 @@ pub fn tr(en: &'static str) -> &'static str {
         "==== Restore started: {} application(s) ====" => "==== Bərpa başladı: {} tətbiq ====",
         "Error listing applications" => "Tətbiqlərin siyahılanması xətası",
         "Backup failed" => "Ehtiyat nüsxəsi alınmadı",
-        "{} leftover(s): {} registry key(s), {} AppData folder(s)." => "{} qalıq: {} registry açarı, {} AppData qovluğu.",
-        "Scanned registry and AppData: {} leftover(s), {} installed item(s) kept." => "Registry və AppData skan edildi: {} qalıq, {} quraşdırılmış element saxlanıldı.",
-        "ERROR scanning registry and AppData: {}" => "Registry və AppData skanı xətası: {}",
-        "Registry & AppData scan failed" => "Registry və AppData skanı alınmadı",
-        "Removed {} item(s): {} registry key(s), {} AppData folder(s){}." => "{} element silindi: {} registry açarı, {} AppData qovluğu{}.",
+        "{} leftover(s): {} registry key(s), {} AppData folder(s), {} service(s)." => "{} qalıq: {} registry açarı, {} AppData qovluğu, {} xidmət.",
+        "Scanned registry, AppData and services: {} leftover(s), {} installed item(s) kept." => "Registry, AppData və xidmətlər skan edildi: {} qalıq, {} quraşdırılmış element saxlanıldı.",
+        "ERROR scanning registry, AppData and services: {}" => "Registry, AppData və xidmətlər skanı xətası: {}",
+        "Registry, AppData & services scan failed" => "Registry, AppData və xidmətlər skanı alınmadı",
+        "Removed {} item(s): {} registry key(s), {} AppData folder(s), {} service(s){}." => "{} element silindi: {} registry açarı, {} AppData qovluğu, {} xidmət{}.",
         "; {} could not be removed" => "; {} silinə bilmədi",
         "Some leftovers could not be removed" => "Bəzi qalıqlar silinə bilmədi",
-        "{}\n\n{}\n\nClose the applications using these files or run PUSA as administrator for keys under HKLM." => "{}\n\n{}\n\nBu faylları istifadə edən tətbiqləri bağlayın və ya HKLM altındakı açarlar üçün PUSA-nı administrator kimi işə salın.",
+        "{}\n\n{}\n\nClose the applications using these files or run PUSA as administrator for keys and services under HKLM." => "{}\n\n{}\n\nBu faylları istifadə edən tətbiqləri bağlayın və ya HKLM altındakı açarlar və xidmətlər üçün PUSA-nı administrator kimi işə salın.",
         "{} autostart entries found." => "{} avtostart qeydi tapıldı.",
         "ERROR scanning autoruns: {}" => "Avtostartların skanı xətası: {}",
         "Autoruns scan failed" => "Avtostartların skanı alınmadı",
@@ -457,6 +459,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Leftover" => "Qalıq",
         "Protected" => "Qorunur",
         "Registry" => "Registry",
+        "Service" => "Xidmət",
         "Windows component" => "Windows komponenti",
         "Likely safe" => "Çox güman təhlükəsiz",
         "Possibly malicious" => "Şübhəli ola bilər",
@@ -522,10 +525,10 @@ pub fn tr_template(en: &'static str) -> &'static str {
         "Installing {}..." => "{} quraşdırılır...",
         "Quarantine selected ({})" => "Seçilmişləri karantinə al ({})",
         "Stopped process: {} (PID {})" => "Dayandırılan proses: {} (PID {})",
-        "Audit registry keys and AppData folders that belong to installed applications and to programs you already uninstalled. Windows and driver entries are protected and cannot be cleaned." => "Quraşdırılmış tətbiqlərə və artıq sildiyiniz proqramlara aid registry açarlarını və AppData qovluqlarını yoxlayın. Windows və sürücü qeydləri qorunur və təmizlənə bilməz.",
+        "Audit registry keys, AppData folders and Windows services that belong to installed applications and to programs you already uninstalled. Windows and driver entries are protected and cannot be cleaned." => "Quraşdırılmış tətbiqlərə və artıq sildiyiniz proqramlara aid registry açarlarını, AppData qovluqlarını və Windows xidmətlərini yoxlayın. Windows və sürücü qeydləri qorunur və təmizlənə bilməz.",
         "Choose a theme. The change is applied immediately and remembered for the next launch." => "Mövzu seçin. Dəyişiklik dərhal tətbiq olunur və növbəti açılış üçün yadda saxlanılır.",
-        "Empties only the log panel for the current tab. The log file on disk keeps its full history." => "Yalnız cari tabın jurnal panelini boşaldır. Diskdəki jurnal faylı bütün tarixçəni saxlayır.",
-        "Each tab has its own log. Switching tabs clears the previous tab's log so only the active tab's output is shown. Background progress bars and errors appear here, and you can drag the panel's top edge to resize it." => "Hər tabın öz jurnalı var. Tab dəyişdirildikdə əvvəlki tabın jurnalı silinir və yalnız aktiv tabın çıxışı göstərilir. Fon proseslərinin gedişatı və xətalar burada görünür, panelin yuxarı kənarını sürükləyərək ölçüsünü dəyişə bilərsiniz.",
+        "Empties only the log panel for the current tab. The log file on disk keeps its full history." => "Yalnız cari tabın hesabat panelini boşaldır. Diskdəki hesabat faylı bütün tarixçəni saxlayır.",
+        "Each tab has its own log. Switching tabs shows the selected tab's saved log again without clearing the other tabs. Background progress bars and errors appear here, and you can drag the panel's top edge to resize it." => "Hər tabın öz hesabatı var. Tab dəyişdirildikdə seçilmiş tabın saxlanmış hesabatı yenidən göstərilir, digər tabların hesabatı silinmir. Fon proseslərinin gedişatı və xətalar burada görünür, panelin yuxarı kənarını sürükləyərək ölçüsünü dəyişə bilərsiniz.",
         "Lists Run/RunOnce keys, Startup folders, scheduled tasks, services and drivers, and marks entries with suspicious indicators. Click a row for details and removal guidance." => "Run/RunOnce açarlarını, Startup qovluqlarını, planlaşdırılmış tapşırıqları, xidmətləri və sürücüləri siyahıya alır, şübhəli göstəriciləri olan qeydləri işarələyir. Təfərrüatlar və silmə təlimatı üçün sətrə klikləyin.",
         "Offline malware protection. Quick scan uses heuristics on files (packing, entropy, suspicious imports, scripts, keylogger APIs). Real-time protection monitors processes, core Windows modules and startup entries, and can block and quarantine threats automatically. Findings can be quarantined or deleted, with step-by-step remediation guidance below." => "Oflayn zərərli proqram qorunması. Sürətli skan fayllarda evristikadan istifadə edir (paketləmə, entropiya, şübhəli importlar, skriptlər, keylogger API-ləri). Real vaxtda qorunma prosesləri, əsas Windows modullarını və avtostart qeydlərini izləyir, təhdidləri avtomatik bloklaya və karantinə ala bilər. Tapıntılar karantinə alına və ya silinə bilər, aşağıda addım-addım təmizləmə təlimatı var.",
         "Open a .psbu backup made on this or another PC (or drop it on the window) and install the selected applications, AppData folders and registry keys." => "Bu və ya başqa kompüterdə yaradılmış .psbu ehtiyat nüsxəsini açın (və ya pəncərəyə sürükləyin) və seçilmiş tətbiqləri, AppData qovluqlarını və registry açarlarını quraşdırın.",
@@ -544,7 +547,7 @@ pub fn tr_template(en: &'static str) -> &'static str {
         "This strip holds every workspace tab. Click a numbered tab to switch tools; your current tab and its selections are kept while you move around." => "Bu zolaqda bütün iş sahəsi tabları var. Alət dəyişmək üçün nömrəli taba klikləyin; keçid edərkən cari tab və onun seçimləri saxlanılır.",
         "This tab now sits at the end of the strip. Use it to unpack a setup/installer and repack it as a standalone setup." => "Bu tab indi zolağın sonundadır. Quraşdırıcını açmaq və müstəqil quraşdırıcı kimi yenidən paketləmək üçün istifadə edin.",
         "This tour runs only on first launch. Clear Show guided hints to turn hints off, or press Replay guided hints to see it again." => "Bu tur yalnız ilk açılışda işləyir. İpucları söndürmək üçün Show guided hints işarəsini götürün və ya yenidən görmək üçün Replay guided hints düyməsini basın.",
-        "Turn animations off on older PCs: screens open instantly and the log updates without the typing effect." => "Köhnə kompüterlərdə animasiyaları söndürün: ekranlar dərhal açılır və jurnal yazma effekti olmadan yenilənir.",
+        "Turn animations off on older PCs: screens open instantly and the log updates without the typing effect." => "Köhnə kompüterlərdə animasiyaları söndürün: ekranlar dərhal açılır və hesabat yazma effekti olmadan yenilənir.",
         "Turn real-time protection and automatic blocking on or off. The monitor starts with PUSA when enabled, and only touches suspicious sources outside Windows and Program Files." => "Real vaxtda qorunmanı və avtomatik bloklamanı aktivləşdirin və ya söndürün. Monitor aktiv olduqda PUSA ilə başlayır və yalnız Windows və Program Files xaricindəki şübhəli mənbələrə toxunur.",
         "Watch running processes for core Windows processes launching command or script hosts, suspicious modules loaded into explorer.exe/lsass.exe and similar processes (injection or keylogger hooks), and new Run/RunOnce or Startup-folder entries. Automatic blocking quarantines the source and removes the persistence entry." => "Əsas Windows proseslərinin əmr və ya skript hostlarını başlatmasını, explorer.exe/lsass.exe və bənzər proseslərə yüklənən şübhəli modulları (inyeksiya və ya keylogger qarmaqları) və yeni Run/RunOnce və ya Startup qovluğu qeydlərini izləyir. Avtomatik bloklama mənbəyi karantinə alır və qalıcılıq qeydini silir.",
         _ => tr(en),
@@ -1242,6 +1245,9 @@ fn generated_pattern(en: &str) -> Option<String> {
     if let Some(rest) = en.strip_prefix("Removed AppData folder: ") {
         return Some(format!("AppData qovluğu silindi: {}", rest));
     }
+    if let Some(rest) = en.strip_prefix("Removed service: ") {
+        return Some(format!("Xidmət silindi: {}", rest));
+    }
     if let Some(name) = en.strip_prefix("Updated the embedded setup for ") {
         if let Some(name) = name.strip_suffix('.') {
             return Some(format!(
@@ -1407,23 +1413,46 @@ fn generated_pattern(en: &str) -> Option<String> {
             return Some(format!("AppData köçürülür {} -> {}", src, dst));
         }
     }
-    if let Some(rest) = en.strip_prefix("Registry & AppData scan: ") {
-        if let Some((left, protected)) = rest.rsplit_once(", ") {
-            if let Some(protected) = protected.strip_suffix(" protected.") {
-                return Some(format!(
-                    "Registry və AppData skanı: {}; {} qorunur.",
-                    left, protected
-                ));
+    if let Some(rest) = en.strip_prefix("Registry, AppData & services scan: ") {
+        if let Some(counts) = rest.strip_suffix(" protected.") {
+            if let Some((before, protected)) = counts.rsplit_once(", ") {
+                if let Some((installed, leftovers)) = before.split_once(" installed item(s), ") {
+                    if let Some((leftover_count, details)) = leftovers.split_once(" leftover(s) (")
+                    {
+                        if let Some(details) = details.strip_suffix(')') {
+                            if let Some((registry, tail)) = details.split_once(" registry, ") {
+                                if let Some((appdata, services)) = tail.split_once(" AppData, ") {
+                                    if let Some(services) = services.strip_suffix(" service(s)") {
+                                        return Some(format!(
+                                            "Registry, AppData və xidmətlər skanı: {} quraşdırılmış element, {} qalıq ({} registry, {} AppData, {} xidmət), {} qorunur.",
+                                            installed, leftover_count, registry, appdata, services, protected
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
     if let Some(rest) = en.strip_prefix("Cleanup finished: ") {
         if let Some((summary, failed)) = rest.rsplit_once(", ") {
             if let Some(failed) = failed.strip_suffix(" failed.") {
-                return Some(format!(
-                    "Təmizlik tamamlandı: {} silindi, {} alınmadı.",
-                    summary, failed
-                ));
+                if let Some((removed_count, details)) = summary.split_once(" removed (") {
+                    if let Some(details) = details.strip_suffix(')') {
+                        if let Some((registry, tail)) = details.split_once(" registry, ") {
+                            if let Some((appdata, services)) = tail.split_once(" AppData, ") {
+                                if let Some(services) = services.strip_suffix(" service(s)") {
+                                    return Some(format!(
+                                        "Təmizlik tamamlandı: {} silindi ({} registry, {} AppData, {} xidmət), {} alınmadı.",
+                                        removed_count, registry, appdata, services, failed
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1439,7 +1468,7 @@ fn generated_pattern(en: &str) -> Option<String> {
         if let Some(count) = rest.strip_suffix(" failed - see the log for details.") {
             if count.chars().all(|c| c.is_ascii_digit()) {
                 return Some(format!(
-                    " {} uğursuz oldu - təfərrüatlar üçün jurnala baxın.",
+                    " {} uğursuz oldu - təfərrüatlar üçün hesabata baxın.",
                     count
                 ));
             }
@@ -1661,6 +1690,11 @@ mod tests {
         assert_eq!(tr("Capture & build setup"), "Ehtiyyat nüsxəsini çıxart");
         assert_eq!(tr("Open location"), "Yerini aç");
         assert_eq!(tr("Protection"), "Təhlükəsizlik");
+        assert_eq!(tr("Log"), "Hesabat");
+        assert_eq!(
+            tr("Registry, AppData & services"),
+            "Registry, AppData və xidmətlər"
+        );
         assert_eq!(tr("MEDIUM"), "Belə də");
         assert_eq!(
             trf(
@@ -1708,6 +1742,14 @@ mod tests {
         assert_eq!(log_level("ordinary line"), None);
         assert!(
             tr_generated("setup.exe was started by explorer.exe").contains("tərəfindən başladıldı")
+        );
+        assert!(
+            tr_generated("Registry, AppData & services scan: 2 installed item(s), 1 leftover(s) (0 registry, 0 AppData, 1 service(s)), 3 protected.")
+                .contains("2 quraşdırılmış element, 1 qalıq (0 registry, 0 AppData, 1 xidmət), 3 qorunur.")
+        );
+        assert!(
+            tr_generated("Removed service: HKLM\\SYSTEM\\CurrentControlSet\\Services\\OldSvc")
+                .contains("Xidmət silindi: HKLM\\SYSTEM\\CurrentControlSet\\Services\\OldSvc")
         );
         assert!(
             tr_generated("Backup created: C:\\b.psbu (2 application(s), 10 KB)")

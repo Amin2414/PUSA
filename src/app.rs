@@ -466,10 +466,17 @@ fn install_segoe_ui_fonts(ctx: &egui::Context) {
         return;
     };
     let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "segoe-ui".to_owned(),
-        Arc::new(egui::FontData::from_owned(bytes)),
-    );
+    // Segoe UI has a tall hhea ascent compared with its descent, so egui's
+    // line-box centering leaves glyphs sitting low inside buttons and labels.
+    // A small upward tweak (~0.11em) puts capitals and the x-height on the
+    // visual centre of the box without changing layout.
+    let font = egui::FontData::from_owned(bytes).tweak(egui::FontTweak {
+        y_offset_factor: -0.11,
+        ..Default::default()
+    });
+    fonts
+        .font_data
+        .insert("segoe-ui".to_owned(), Arc::new(font));
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts
             .families
@@ -7779,6 +7786,72 @@ mod tests {
         assert_eq!(settings::DEFAULT_TAB_ORDER.len(), FEATURE_COUNT);
         for key in settings::DEFAULT_TAB_ORDER {
             assert!(Feature::from_key(key).is_some(), "unknown key {key}");
+        }
+    }
+
+    #[test]
+    fn segoe_button_labels_are_visually_centered() {
+        if !Path::new(r"C:\Windows\Fonts\segoeui.ttf").is_file() {
+            return;
+        }
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        install_segoe_ui_fonts(&ctx);
+        theme::apply(&ctx, ThemeKind::Light);
+        let mut rects: Vec<(String, egui::Rect)> = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800.0, 600.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                let small = ui.add_sized(
+                    [98.0, 22.0],
+                    egui::Button::new(egui::RichText::new("Yerini").small()),
+                );
+                rects.push(("Yerini".to_string(), small.rect));
+                let body = animated_button(ui, true, None, egui::Button::new("Select all"));
+                rects.push(("Select all".to_string(), body.rect));
+            },
+        );
+
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.job.text.clone(),
+                    text.galley.mesh_bounds.translate(text.pos.to_vec2()),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts: Vec<(String, egui::Rect)> = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        output.textures_delta.clear();
+        for (label, rect) in &rects {
+            let candidates: Vec<&(String, egui::Rect)> =
+                texts.iter().filter(|(text, _)| text == label).collect();
+            assert_eq!(candidates.len(), 1, "{label}");
+            let ink = candidates[0].1;
+            let dx = ink.center().x - rect.center().x;
+            let dy = ink.center().y - rect.center().y;
+            assert!(
+                dx.abs() <= 0.75,
+                "{label}: horizontal label offset {dx} (rect {rect:?}, ink {ink:?})"
+            );
+            assert!(
+                dy.abs() <= 0.6,
+                "{label}: vertical label offset {dy} (rect {rect:?}, ink {ink:?})"
+            );
         }
     }
 }

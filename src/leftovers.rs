@@ -699,21 +699,33 @@ impl InstalledIndex {
         best.map(|(_, app, _)| app.to_string())
     }
 
+    fn add_app_locations(&mut self, app: &AppInfo, name: &str) {
+        self.add_location(&app.install_location, name);
+        if let Some(exe) = display_icon_executable(&app.display_icon) {
+            self.add_location(&exe.to_string_lossy(), name);
+        }
+        if let Some(exe) = exe_from_command(&app.uninstall_string) {
+            self.add_location(&exe.to_string_lossy(), name);
+        }
+    }
+
     fn build(apps: &[AppInfo]) -> Self {
         let mut index = InstalledIndex::default();
         for app in apps {
-            if !app_is_installed(app) || app.system_component {
+            if !app_is_installed(app) {
+                continue;
+            }
+            let name = app.name.trim();
+            index.add_app_locations(app, name);
+            if app.system_component {
+                // System-component entries are hidden from Apps & Features
+                // and skipped for name matching, but they still own their
+                // install folder. Keep that location as ownership evidence so
+                // per-user applications installed under AppData are never
+                // offered for cleanup.
                 continue;
             }
             index.apps.push(app.clone());
-            let name = app.name.trim();
-            index.add_location(&app.install_location, name);
-            if let Some(exe) = display_icon_executable(&app.display_icon) {
-                index.add_location(&exe.to_string_lossy(), name);
-            }
-            if let Some(exe) = exe_from_command(&app.uninstall_string) {
-                index.add_location(&exe.to_string_lossy(), name);
-            }
             let app_norm = normalize(name);
             if app_norm.is_empty() {
                 continue;
@@ -1760,6 +1772,49 @@ mod tests {
             ..Default::default()
         };
         assert!(app_is_installed(&msi));
+    }
+
+    #[test]
+    fn per_user_install_location_is_not_a_leftover() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_per_user_install_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let appdata = root.join("Local").join("PowerToys");
+        fs::create_dir_all(&appdata).unwrap();
+        fs::write(appdata.join("PowerToys.exe"), b"MZ").unwrap();
+        let location = appdata.to_string_lossy().to_string();
+
+        let user_entry = AppInfo {
+            name: "PowerToys (Preview) x64".to_string(),
+            publisher: "Microsoft Corporation".to_string(),
+            install_location: location.clone(),
+            ..Default::default()
+        };
+        let index = InstalledIndex::build(&[user_entry]);
+        assert_eq!(
+            index.match_name("PowerToys").as_deref(),
+            Some("PowerToys (Preview) x64")
+        );
+        assert_eq!(
+            index.folder_contains_installed_app(&appdata).as_deref(),
+            Some("PowerToys (Preview) x64")
+        );
+
+        // A system-component duplicate is not used for name matching, but its
+        // install folder still proves the AppData directory belongs to an app.
+        let system_entry = AppInfo {
+            name: "PowerToys (Preview)".to_string(),
+            install_location: location,
+            system_component: true,
+            ..Default::default()
+        };
+        let index = InstalledIndex::build(&[system_entry]);
+        assert!(index.match_name("PowerToys").is_none());
+        assert_eq!(
+            index.folder_contains_installed_app(&appdata).as_deref(),
+            Some("PowerToys (Preview)")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

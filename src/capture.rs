@@ -283,6 +283,17 @@ fn dedupe_apps(apps: Vec<AppInfo>) -> Vec<AppInfo> {
             continue;
         }
         let cur = group.get(&key).unwrap();
+        // A system-component entry is hidden from Apps & Features and the
+        // leftovers index ignores it. When the same application also has a
+        // real uninstall entry (for example an HKLM component entry plus an
+        // HKCU per-user entry), the visible entry must win so the app stays
+        // installed instead of its AppData folder being reported as leftover.
+        if a.system_component != cur.system_component {
+            if !a.system_component && cur.system_component {
+                group.insert(key, a);
+            }
+            continue;
+        }
         let a_folder = guess_install_folder(&a);
         let cur_folder = guess_install_folder(cur);
         let a_has = folder_has_exe(Path::new(&a_folder), 3);
@@ -2369,6 +2380,44 @@ mod tests {
             detect_main_exe(&app, None),
             Some(fdm.to_string_lossy().to_string())
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedupe_prefers_visible_entry_over_system_component_duplicate() {
+        let dir =
+            std::env::temp_dir().join(format!("pusa_dedupe_component_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("PowerToys.exe"), b"MZ").unwrap();
+        let location = dir.to_string_lossy().to_string();
+        let system = AppInfo {
+            name: "PowerToys (Preview)".to_string(),
+            version: "0.102.0.0".to_string(),
+            install_location: location.clone(),
+            system_component: true,
+            hive: "HKLM".to_string(),
+            ..Default::default()
+        };
+        let user = AppInfo {
+            name: "PowerToys (Preview) x64".to_string(),
+            version: "0.102.0.0".to_string(),
+            install_location: location,
+            system_component: false,
+            hive: "HKCU".to_string(),
+            ..Default::default()
+        };
+
+        for ordered in [
+            vec![system.clone(), user.clone()],
+            vec![user.clone(), system.clone()],
+        ] {
+            let deduped = dedupe_apps(ordered);
+            assert_eq!(deduped.len(), 1);
+            assert!(!deduped[0].system_component);
+            assert_eq!(deduped[0].hive, "HKCU");
+            assert_eq!(deduped[0].name, "PowerToys (Preview) x64");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

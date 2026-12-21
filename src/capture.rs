@@ -1667,7 +1667,7 @@ pub fn export_reg_key(full_path: &str, log: &Log) -> Vec<RegKeyData> {
 
 // ---------------------------------------------------------------- copy utils
 
-fn copy_tree(src: &Path, dst: &Path, log: &Log) -> bool {
+fn copy_tree(src: &Path, dst: &Path, log: &Log) -> Result<bool, String> {
     core::ensure_dir(dst);
     let mut ok = true;
     let mut failures = 0usize;
@@ -1677,6 +1677,7 @@ fn copy_tree(src: &Path, dst: &Path, log: &Log) -> bool {
         .into_iter()
         .filter_map(Result::ok)
     {
+        progress::check()?;
         let rel = match entry.path().strip_prefix(src) {
             Ok(rel) if !rel.as_os_str().is_empty() => rel,
             _ => continue,
@@ -1714,7 +1715,7 @@ fn copy_tree(src: &Path, dst: &Path, log: &Log) -> bool {
             failures - 10
         ));
     }
-    ok
+    Ok(ok)
 }
 
 // ------------------------------------------------------------- AppData files
@@ -1892,9 +1893,15 @@ fn appdata_display(kind: &str, name: &str) -> String {
     }
 }
 
-fn copy_into(src: &str, payload: &Path, rel_name: &str, log: &Log, copied: &mut usize) {
+fn copy_into(
+    src: &str,
+    payload: &Path,
+    rel_name: &str,
+    log: &Log,
+    copied: &mut usize,
+) -> Result<(), String> {
     if src.is_empty() || !Path::new(src).is_dir() {
-        return;
+        return Ok(());
     }
     let dst = payload.join(rel_name);
     let display = if rel_name == "." {
@@ -1903,7 +1910,7 @@ fn copy_into(src: &str, payload: &Path, rel_name: &str, log: &Log, copied: &mut 
         format!("$INSTDIR\\{}", rel_name.replace('/', "\\"))
     };
     log(&format!("Copying {} -> {}", src, display));
-    if copy_tree(Path::new(src), &dst, log) {
+    if copy_tree(Path::new(src), &dst, log)? {
         *copied += 1;
     } else {
         log(&format!(
@@ -1911,6 +1918,7 @@ fn copy_into(src: &str, payload: &Path, rel_name: &str, log: &Log, copied: &mut 
             src
         ));
     }
+    Ok(())
 }
 
 // ------------------------------------------------------------- capture flow
@@ -1928,6 +1936,42 @@ pub fn capture_app(
     install_folder: Option<String>,
     capture_registry: bool,
 ) -> Result<String, String> {
+    let result = capture_app_inner(
+        app_info,
+        out_exe,
+        app_display,
+        scope,
+        include_appdata,
+        create_shortcuts,
+        reg_keys,
+        log,
+        install_folder,
+        capture_registry,
+    );
+    if progress::cancelled() {
+        // A cancelled capture must not leave a half-written setup or staged
+        // payload behind for the next run to mistake for a finished product.
+        let _ = fs::remove_file(out_exe);
+        let _ = fs::remove_dir_all(core::workflow_dir("capture").join("payload"));
+        return Err(progress::CANCELLED.to_string());
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn capture_app_inner(
+    app_info: &AppInfo,
+    out_exe: &Path,
+    app_display: &str,
+    scope: &str,
+    include_appdata: bool,
+    create_shortcuts: bool,
+    reg_keys: Option<Vec<String>>,
+    log: &Log,
+    install_folder: Option<String>,
+    capture_registry: bool,
+) -> Result<String, String> {
+    progress::check()?;
     let app = if app_display.trim().is_empty() {
         app_info.name.clone()
     } else {
@@ -1979,6 +2023,7 @@ pub fn capture_app(
                     ..Default::default()
                 };
                 progress::scope("Building an installer from the MSI", 0.05, 0.92, || {
+                    progress::check()?;
                     setup::build_setup(opts, log)
                 })?;
                 progress::set(0.99, "Finishing the installer");
@@ -1996,8 +2041,8 @@ pub fn capture_app(
     let mut copied = 0usize;
 
     progress::scope("Collecting application files", 0.05, 0.35, || {
-        copy_into(&loc, &payload, ".", log, &mut copied);
-    });
+        copy_into(&loc, &payload, ".", log, &mut copied)
+    })?;
 
     let main_exe = detect_main_exe(app_info, if loc.is_empty() { None } else { Some(&loc) });
     let main_rel = main_exe.as_deref().and_then(|exe| {
@@ -2012,27 +2057,34 @@ pub fn capture_app(
     if include_appdata {
         let roots = appdata_roots();
         let folders = discover_appdata_folders(&app, app_info, main_exe.as_deref(), &roots);
-        progress::scope("Collecting AppData", 0.40, 0.12, || {
-            if folders.is_empty() {
-                log("No matching AppData folder was found for this application.");
-            }
-            for (kind, path) in &folders {
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                let rel = format!("_pusa\\appdata\\{}\\{}", kind, name);
-                let display = appdata_display(kind, name);
-                log(&format!(
-                    "Copying AppData {} -> {}",
-                    path.display(),
-                    display
-                ));
-                let dst = payload.join(&rel);
-                if copy_tree(path, &dst, log) {
-                    copied += 1;
+        progress::scope(
+            "Collecting AppData",
+            0.40,
+            0.12,
+            || -> Result<(), String> {
+                if folders.is_empty() {
+                    log("No matching AppData folder was found for this application.");
                 }
-            }
-        });
+                for (kind, path) in &folders {
+                    progress::check()?;
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let rel = format!("_pusa\\appdata\\{}\\{}", kind, name);
+                    let display = appdata_display(kind, name);
+                    log(&format!(
+                        "Copying AppData {} -> {}",
+                        path.display(),
+                        display
+                    ));
+                    let dst = payload.join(&rel);
+                    if copy_tree(path, &dst, log)? {
+                        copied += 1;
+                    }
+                }
+                Ok(())
+            },
+        )?;
     }
 
     progress::set(0.54, "Removing unreadable files");
@@ -2060,6 +2112,7 @@ pub fn capture_app(
         }
     };
     for full in &keys {
+        progress::check()?;
         add_registry(full, &mut exported);
     }
 
@@ -2068,6 +2121,7 @@ pub fn capture_app(
         let extra = find_class_registry_refs(&loc, log);
         let mut known: HashSet<String> = keys.iter().map(|k| k.to_uppercase()).collect();
         for full in extra {
+            progress::check()?;
             if !known.insert(full.to_uppercase()) {
                 continue;
             }
@@ -2078,6 +2132,7 @@ pub fn capture_app(
     if !keys.is_empty() || !exported.is_empty() {
         log(&format!("Registry captured: {} key(s)", exported.len()));
     }
+    progress::check()?;
     progress::set(0.68, "Detecting executable and OS integration");
 
     let total_payload = core::file_count(&payload);
@@ -2198,7 +2253,9 @@ pub fn capture_app(
         env: env_vars,
         msi: None,
     };
+    progress::check()?;
     progress::scope("Packing files into the setup", 0.88, 0.11, || {
+        progress::check()?;
         setup::build_setup(opts, log)
     })?;
     progress::set(0.99, "Finishing the setup");

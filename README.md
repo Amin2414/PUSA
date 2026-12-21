@@ -1,28 +1,33 @@
 # PickUsSomeApp (PUSA)
 
 It offers six workflows, with **Capture & Back up** first and **UnpackPMA** last
-in the default tab order:
+in the default tab order. **UnpackPMA** is hidden until enabled under
+**Settings > Tabs**:
 
 1. **Capture & Back up** — capture one installed application as a
    standalone setup, or package all installed applications (or a selection)
    into one `.psbu` file with optional AppData and registry data.
-2. **Protection** — offline malware protection: a heuristic file scanner, a
-   real-time behavioural monitor, quarantine and step-by-step remediation
-   guidance (see [Protection](#protection)).
-3. **Restore from a backup** — open a `.psbu` file, choose the applications it
+2. **Restore from a backup** — open a `.psbu` file, choose the applications it
    contains and install them on another PC, offline.
-4. **Registry & AppData** — audit registry keys and AppData folders for
+3. **Registry & AppData** — audit registry keys and AppData folders for
    installed applications, see what was left behind after uninstalled apps,
    clean those leftovers after confirming, and open any entry's folder in File
    Explorer or key in Registry Editor.
-5. **Autoruns** — a read-only list of Windows autostart entries: Run/RunOnce
+4. **Autoruns** — a read-only list of Windows autostart entries: Run/RunOnce
    keys, Startup folders, scheduled tasks and automatic services/drivers.
    Click any entry to see what it does and why it was labelled; local
    heuristics mark entries as **Windows component**, **Likely safe**,
    **Possibly malicious** or **Malicious indicators** (these labels are
    explainable indicators, not an antivirus verdict).
+5. **Protection** — offline malware protection: a heuristic file scanner, a
+   real-time behavioural monitor, quarantine and step-by-step remediation
+   guidance (see [Protection](#protection)).
 6. **UnpackPMA** — unpack a PickMeApp-packed `*_packed_*.exe`,
    reverse its `.tap` payload and rebuild the contents as a standalone setup.
+
+The interface defaults to English and can be switched to Azerbaijani in
+**Settings > Appearance > Language**. The language setting covers the whole
+interface, dialogs, log and status messages, and the guided hints.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -257,7 +262,10 @@ dark text and stronger borders so labels stay readable on a bright screen, and
 every palette keeps its own accent colour. Section headlines use a larger bold
 face, the palette's accent colour and a short accent bar.
 The tabs sit in a framed strip at the top of the window in every theme, with bold
-labels, and related controls are grouped in bordered section panels. The bottom
+labels, and related controls are grouped in bordered section panels. On narrow
+windows the tab strip switches to shorter or abbreviated labels so the buttons
+stay compact; hovering a button shows the full name, and hovering does not move
+neighbouring tabs. The bottom
 panel is split into a log on the left (with a **Clear log** button) and a narrow
 action strip on the right holding the current workflow's primary button and a
 **Refresh** button, so actions stay clickable even when the window is short; the
@@ -278,14 +286,15 @@ and it hides system dependencies by default. The log reports the total number of
 applications, how many are ordinary installed apps, and how many system
 components are hidden; error and warning lines are tinted so they stand out.
 Startup, theme changes and successful `.psbu` registration stay out of the log,
-which keeps it focused on scans and jobs. The theme, the animation preference,
-the last folder used in a picker or output field, the tab order, protection,
-update-check and guided-hint settings are stored in
+which keeps it focused on scans and jobs. The theme, the interface language, the
+animation preference, the last folder used in a picker or output field, the tab
+order, protection, update-check and guided-hint settings are stored in
 `%APPDATA%\PickUsSomeApp\ui-state.json` and restored on the next launch, so the
 output fields and **Browse** dialogs start where the last file was saved or
-opened instead of always at the Desktop. Capture output fields still default to
-the Desktop for each newly selected application; **Browse...** can point that
-capture at another folder. When PUSA starts on Protection, Registry & AppData
+opened instead of always at the Desktop. Capture output fields default to the
+Desktop each time another application is selected, unless you manually edit the
+field or choose a folder with **Browse...**; that manual choice is kept in the
+current session. When PUSA starts on Protection, Registry & AppData
 or Autoruns (for example after adaptive tab ordering), that tab's scan starts
 immediately so its list is populated without switching tabs. **Refresh**
 rescans the data and clears the log on every tab.
@@ -302,9 +311,11 @@ and remediation guidance). Each bubble highlights the control it describes and
 the window switches to the matching tab or scrolls the Settings panel to the
 matching section. Use **Next** / **Back** (or the Right / Left arrow keys) to
 move through the tour, **Skip tour** (Esc) to end it, or **Finish** on the last
-step. The tour is recorded as completed in `ui-state.json` and does not appear
-on later launches. To see it again, tick **Show guided hints** in Settings or
-press **Replay guided hints**; both restart the tour from the first step.
+step. The speech bubbles follow the language selected in **Settings >
+Appearance**, so changing the language updates the tour as well. The tour is
+recorded as completed in `ui-state.json` and does not appear on later launches.
+To see it again, tick **Show guided hints** in Settings or press **Replay guided
+hints**; both restart the tour from the first step.
 
 ### Protection
 
@@ -413,7 +424,9 @@ tasks, the service display name for services and drivers, and the executable's
 FileDescription/ProductName version resource for Run entries and other
 targets. The original technical name (Run value name, service key, task path or
 startup file name, plus the resolved shortcut target) stays visible in the row
-tooltip, the detail dialog and search results. Disabled tasks are marked, and
+tooltip, the detail dialog and search results. Entries are ordered with
+possible malware and malicious indicators at the top, ordinary entries next and
+**Windows component** entries at the bottom. Disabled tasks are marked, and
 the list can be filtered by entry name, technical name, command, type, location
 or risk label. Clicking an entry opens a detail dialog that explains what that
 kind of autostart does, shows the exact command, target, location and the
@@ -430,7 +443,8 @@ the registry key or task file when no file is found).
 ### Settings
 
 The **Settings** button in the top bar opens a small scrollable window with the
-theme picker and an **Enable animations** switch. Turning animations off removes every
+theme picker, the **Language** picker (English or Azerbaijani) and an
+**Enable animations** switch. Turning animations off removes every
 fade, slide and typing effect, so screens switch instantly — the recommended
 setting for older PCs. The **Tabs** section lets you reorder tabs with ↑/↓,
 hide unwanted tabs with the **Show** checkboxes (at least one tab always stays
@@ -440,16 +454,21 @@ Clean, Rescan or Quick scan — not tab visits), persists the counters in
 `ui-state.json` and puts the most-used tab first from the next launch. The tab
 strip stays frozen while the app is open, so tabs never move under the pointer;
 ties keep the manual order. **Reset tab order & usage** restores the default
-order — **Capture & Back up** first, **Protection** second and **UnpackPMA**
-last — shows every tab and clears the counters, immediately. A
-`ui-state.json` written by an older version (before Protection existed) adopts
-the new default order once; the hidden tabs and usage counters are kept. The
+order — **Capture & Back up**, **Restore from a backup**, **Registry &
+AppData**, **Autoruns**, **Protection**, **UnpackPMA** — resets the visible tabs
+so **UnpackPMA** is hidden again, and clears the counters, immediately. A
+`ui-state.json` written by an older version adopts the default order once; the
+hidden tabs and usage counters are kept, except that **UnpackPMA** is added to
+the hidden set when it is not listed. The
 window also opens with only the visible rows built: the installed-app list is
 virtualised, icons are downscaled to 32 px, the registry scan runs on a worker
 thread and the log keeps only its newest 800 lines shaped, which keeps
 scrolling smooth on weak hardware. The log panel is per-tab: each workflow keeps
 its own buffer and progress bars, so a Leftovers scan never displays
 installed-application counts and an Autoruns scan never displays capture output.
+Switching to Registry & AppData, pressing **Refresh** and returning to Capture &
+Back up no longer duplicates lines in that tab's log; shared background scans
+are recorded only once.
 
 The **Protection** section of Settings switches **Real-time protection** (start
 or stop the behavioural monitor while PUSA is open) and **Block & quarantine
@@ -495,7 +514,12 @@ only asked to refresh when an association value or the icon actually changed.
 While a job runs, the log panel shows one progress bar per active process —
 for example a capture and a backup at the same time. Bars report the current
 stage (copying files, capturing registry data, packing the setup, installing an
-application) and disappear when the job finishes.
+application) and the estimated time remaining, and disappear when the job
+finishes. While **Capture & Back up** or **Restore from a backup** is working, a
+**Cancel** button appears under the main action. Cancelling ends the job's
+external helper processes, removes partial output and temporary files, reports
+in the log which processes were stopped, and leaves the tab ready for another
+attempt.
 
 The file is a ZIP container:
 
@@ -587,9 +611,16 @@ cargo test
   stability, manual inspection reports and a quarantine/restore/delete
   round-trip; severity tests check that single weak indicators stay Low and
   normal signed programs are not reported.
-- Settings tests cover the one-time migration to the new default tab order
-  (**Capture & Back up** first, **UnpackPMA** last), custom order persistence
-  and round-tripping the new protection, update-check and hint preferences.
+- Settings tests cover the one-time migration to the current default tab order
+  (**Capture & Back up**, **Restore from a backup**, **Registry & AppData**,
+  **Autoruns**, **Protection**, **UnpackPMA**), **UnpackPMA** hidden by default,
+  the Azerbaijani language preference with fallback for unknown values, custom
+  order persistence and round-tripping the protection, update-check and hint
+  preferences.
+- Localization tests verify Azerbaijani interface and guided-hint translations,
+  formatted status templates and localized log-level colouring.
+- Progress tests cover estimated remaining time, per-job cancellation and child
+  process cleanup.
 
 ## Notes / differences from the Python original
 

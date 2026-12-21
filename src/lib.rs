@@ -18,6 +18,7 @@ pub mod core;
 pub mod extract;
 pub mod file_assoc;
 pub mod gpu;
+pub mod i18n;
 pub mod icon;
 pub mod icon_embed;
 pub mod leftovers;

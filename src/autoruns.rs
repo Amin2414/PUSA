@@ -1112,9 +1112,11 @@ pub fn scan() -> Result<Vec<AutorunEntry>, String> {
         ))
     });
     entries.sort_by(|a, b| {
-        a.kind
-            .to_lowercase()
-            .cmp(&b.kind.to_lowercase())
+        // Suspicious and malicious entries come first, ordinary entries in
+        // the middle and Windows system components at the bottom.
+        b.risk
+            .cmp(&a.risk)
+            .then_with(|| a.kind.to_lowercase().cmp(&b.kind.to_lowercase()))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(entries)

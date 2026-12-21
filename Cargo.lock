@@ -1922,9 +1922,9 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lzma-rust2"
-version = "0.25.0"
+version = "0.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef1d73c59a56771343712b22ea5615092c612c16ba291c0979e3105dfeec4890"
+checksum = "77b1ef24c57b441d91c7f70c72848ba55b1cf17838843d0a4ea75a9115284221"
 
 [[package]]
 name = "memchr"
@@ -2065,10 +2065,11 @@ dependencies = [
 
 [[package]]
 name = "nsis"
-version = "0.6.2"
+version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b02189713b4ef13defa8b4b2d549045d5f291ac2100bbd8d6fb72a6447c337d5"
+checksum = "b5b0f0e25bec7faad950a78dfd706a767e081885aec6d9d8519eb8ff5e63f1d5"
 dependencies = [
+ "bytes",
  "flate2",
  "goblin",
  "lzma-rust2",
@@ -2761,7 +2762,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "pusa"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "chrono",
  "eframe",
@@ -2783,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "pusa-installer"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "pusa-shared",
  "serde_json",
@@ -2795,7 +2796,7 @@ dependencies = [
 
 [[package]]
 name = "pusa-shared"
-version = "0.3.21"
+version = "0.3.22"
 dependencies = [
  "serde",
 ]

@@ -13,6 +13,7 @@ use crate::autoruns::{self, AutorunEntry, AutorunRisk};
 use crate::backup::{self, BackupApp};
 use crate::capture::{self, AppInfo};
 use crate::core::{self, Log};
+use crate::i18n::{self, Lang};
 use crate::icon;
 use crate::leftovers::{self, AppTrace, TraceKind, TraceStatus};
 use crate::progress;
@@ -42,6 +43,10 @@ enum Msg {
     Apps {
         scan_id: u64,
         refresh: bool,
+        /// False for scans started only to refresh the base list for the
+        /// leftovers audit; those must not append another "Loaded ..." line
+        /// to the Capture & Back up log.
+        log_result: bool,
         result: Result<Vec<AppInfo>, String>,
     },
     Icon {
@@ -155,23 +160,36 @@ impl Feature {
 
     fn label(self) -> &'static str {
         match self {
-            Feature::UnpackPma => "UnpackPMA",
-            Feature::CaptureBackup => "Capture & Back up",
-            Feature::Restore => "Restore from a backup",
-            Feature::Leftovers => "Registry & AppData",
-            Feature::Autoruns => "Autoruns",
-            Feature::Protection => "Protection",
+            Feature::UnpackPma => crate::i18n::tr("UnpackPMA"),
+            Feature::CaptureBackup => crate::i18n::tr("Capture & Back up"),
+            Feature::Restore => crate::i18n::tr("Restore from a backup"),
+            Feature::Leftovers => crate::i18n::tr("Registry & AppData"),
+            Feature::Autoruns => crate::i18n::tr("Autoruns"),
+            Feature::Protection => crate::i18n::tr("Protection"),
         }
     }
 
     fn short_label(self) -> &'static str {
         match self {
-            Feature::UnpackPma => "UnpackPMA",
-            Feature::CaptureBackup => "Capture & Back up",
-            Feature::Restore => "Restore",
-            Feature::Leftovers => "Leftovers",
-            Feature::Autoruns => "Autoruns",
-            Feature::Protection => "Protection",
+            Feature::UnpackPma => crate::i18n::tr("Unpack"),
+            Feature::CaptureBackup => crate::i18n::tr("Capture"),
+            Feature::Restore => crate::i18n::tr("Restore"),
+            Feature::Leftovers => crate::i18n::tr("Leftovers"),
+            Feature::Autoruns => crate::i18n::tr("Autoruns"),
+            Feature::Protection => crate::i18n::tr("Protection"),
+        }
+    }
+
+    /// Narrowest caption used when the window is very small. UnpackPMA and
+    /// AppData are already short technical names users recognise.
+    fn mini_label(self) -> &'static str {
+        match self {
+            Feature::UnpackPma => crate::i18n::tr("Unpack"),
+            Feature::CaptureBackup => crate::i18n::tr("Capture"),
+            Feature::Restore => crate::i18n::tr("Restore"),
+            Feature::Leftovers => crate::i18n::tr("AppData"),
+            Feature::Autoruns => crate::i18n::tr("Startup"),
+            Feature::Protection => crate::i18n::tr("Protection"),
         }
     }
 }
@@ -324,11 +342,15 @@ pub struct PusaApp {
     t2_app: String,
     t2_scope: String,
     t2_out: String,
+    /// True after the user typed or browsed to a capture output folder.
+    /// Until then every freshly selected app starts on the Desktop.
+    t2_out_manual: bool,
     cap_appdata: bool,
     cap_reg: bool,
     cap_shortcuts: bool,
     extra_keys: String,
     t2_busy: bool,
+    t2_status: String,
     // Tab 2 - "Capture an installed app" or "Back up apps"
     t2_backup: bool,
     // Tab 3 - restore from a backup
@@ -375,6 +397,7 @@ pub struct PusaApp {
     autorun_detail_open: bool,
     // Shared
     theme: ThemeKind,
+    language: Lang,
     /// Mirrors the "Enable animations" preference in Settings.
     animations: bool,
     /// Last folder used by a picker or an output field; persisted in
@@ -424,6 +447,7 @@ fn tagged_log(tx: &Sender<Msg>, feature: Feature) -> Log {
 impl PusaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_file: Option<PathBuf>) -> Self {
         let preferences = settings::load();
+        i18n::set_active(preferences.language);
         let theme = preferences.theme;
         theme::apply(&cc.egui_ctx, theme);
         cc.egui_ctx.all_styles_mut(|style| {
@@ -550,11 +574,13 @@ impl PusaApp {
             t2_app: String::new(),
             t2_scope: "user".to_string(),
             t2_out: desktop_dir(),
+            t2_out_manual: false,
             cap_appdata: true,
             cap_reg: true,
             cap_shortcuts: true,
             extra_keys: String::new(),
             t2_busy: false,
+            t2_status: String::new(),
             t2_backup: false,
             b3_all: true,
             b3_selected: HashSet::new(),
@@ -593,6 +619,7 @@ impl PusaApp {
             autorun_selected: None,
             autorun_detail_open: false,
             theme,
+            language: preferences.language,
             animations: preferences.animations,
             last_dir: start_dir,
             settings_open: false,
@@ -620,7 +647,7 @@ impl PusaApp {
             .unwrap_or(Feature::CaptureBackup);
         // Sweep the registry on a worker thread so the window paints
         // immediately even on a slow machine.
-        app.start_app_scan(false);
+        app.start_app_scan(false, true);
         // The first visible tab may already be Registry & AppData, Autoruns or
         // Protection; no tab switch happens in that case, so start its work
         // here as well.
@@ -643,7 +670,10 @@ impl PusaApp {
         // so double-clicking a backup always opens this build. Successful
         // registration stays silent; only problems are worth reporting.
         if let Err(e) = crate::file_assoc::register() {
-            app.write_log(&format!("WARNING: cannot register .psbu files: {}", e));
+            app.write_log(&crate::i18n::trf(
+                "WARNING: cannot register .psbu files: {}",
+                &[&e.to_string()],
+            ));
         }
         // Uninstallers written by older PUSA builds cannot close a running app
         // before deleting its files. Refresh them in the background so Control
@@ -659,9 +689,9 @@ impl PusaApp {
             } else {
                 app.write_log_for(
                     Feature::Restore,
-                    &format!(
+                    &crate::i18n::trf(
                         "Ignoring startup file {}: only .psbu backups open in PUSA.",
-                        path.display()
+                        &[&path.display().to_string()],
                     ),
                 );
             }
@@ -724,7 +754,10 @@ impl PusaApp {
             ui,
             true,
             Some(self.settings_open),
-            egui::Button::selectable(self.settings_open, egui::RichText::new("Settings").strong()),
+            egui::Button::selectable(
+                self.settings_open,
+                egui::RichText::new(crate::i18n::tr("Settings")).strong(),
+            ),
         );
         self.settings_button_rect = Some(response.rect);
         self.hint_rects
@@ -776,7 +809,7 @@ impl PusaApp {
                                 ui.set_width(390.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Settings")
+                                        egui::RichText::new(crate::i18n::tr("Settings"))
                                             .size(18.0)
                                             .strong()
                                             .color(theme::heading_color(self.theme)),
@@ -813,9 +846,9 @@ impl PusaApp {
                                     .show(ui, |ui| {
                                 let appearance = ui
                                     .scope(|ui| {
-                                        ui.label(egui::RichText::new("Appearance").strong());
+                                        ui.label(egui::RichText::new(crate::i18n::tr("Appearance")).strong());
                                         ui.horizontal(|ui| {
-                                            ui.label("Theme:");
+                                            ui.label(crate::i18n::tr("Theme:"));
                                             for option in ThemeKind::ALL {
                                                 let selected = self.theme == option;
                                                 let response = animated_button(
@@ -831,6 +864,23 @@ impl PusaApp {
                                                 }
                                             }
                                         });
+                                        ui.horizontal(|ui| {
+                                            ui.label(crate::i18n::tr("Language:"));
+                                            for option in Lang::ALL {
+                                                let selected = self.language == option;
+                                                let response = animated_button(
+                                                    ui,
+                                                    true,
+                                                    Some(selected),
+                                                    egui::Button::selectable(selected, option.label()),
+                                                );
+                                                if response.clicked() && !selected {
+                                                    self.language = option;
+                                                    i18n::set_active(option);
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
                                     })
                                     .response;
                                 self.hint_rects
@@ -841,9 +891,9 @@ impl PusaApp {
                                 ui.add_space(6.0);
                                 let performance = ui
                                     .scope(|ui| {
-                                        ui.label(egui::RichText::new("Performance").strong());
+                                        ui.label(egui::RichText::new(crate::i18n::tr("Performance")).strong());
                                         if ui
-                                            .checkbox(&mut self.animations, "Enable animations")
+                                            .checkbox(&mut self.animations, crate::i18n::tr("Enable animations"))
                                             .changed()
                                         {
                                             changed = true;
@@ -853,8 +903,8 @@ impl PusaApp {
                                         }
                                         ui.label(
                                             egui::RichText::new(
-                                                "Turn animations off on older PCs: screens open instantly \
-                                                 and the log updates without the typing effect.",
+                                                crate::i18n::tr("Turn animations off on older PCs: screens open instantly \
+                                                 and the log updates without the typing effect."),
                                             )
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
@@ -869,17 +919,17 @@ impl PusaApp {
                                 ui.add_space(6.0);
                                 let tabs = ui
                                     .scope(|ui| {
-                                        ui.label(egui::RichText::new("Tabs").strong());
+                                        ui.label(egui::RichText::new(crate::i18n::tr("Tabs")).strong());
                                         if ui
                                             .checkbox(
                                                 &mut self.sort_tabs_by_usage,
-                                                "Order tabs by most used",
+                                                crate::i18n::tr("Order tabs by most used"),
                                             )
                                             .on_hover_text(
-                                                "The most used tab moves to position 1, the second most \
+                                                crate::i18n::tr("The most used tab moves to position 1, the second most \
                                                  used to position 2, and so on. Only presses of a tab's \
                                                  main action button count, and the order applies from the \
-                                                 next launch so tabs never move while you work.",
+                                                 next launch so tabs never move while you work."),
                                             )
                                             .changed()
                                         {
@@ -888,9 +938,9 @@ impl PusaApp {
                                         }
                                         ui.label(
                                             egui::RichText::new(
-                                                "Reorder with ↑/↓, uncheck Show to hide a tab. Usage \
+                                                crate::i18n::tr("Reorder with ↑/↓, uncheck Show to hide a tab. Usage \
                                                  counts presses of each tab's main action button (not \
-                                                 visits), and ties keep your manual order.",
+                                                 visits), and ties keep your manual order."),
                                             )
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
@@ -914,7 +964,7 @@ impl PusaApp {
                                                     None,
                                                     egui::Button::new("↑").small(),
                                                 )
-                                                .on_hover_text("Move this tab up")
+                                                .on_hover_text(crate::i18n::tr("Move this tab up"))
                                                 .clicked()
                                                 {
                                                     self.tab_order.swap(index, index - 1);
@@ -927,7 +977,7 @@ impl PusaApp {
                                                     None,
                                                     egui::Button::new("↓").small(),
                                                 )
-                                                .on_hover_text("Move this tab down")
+                                                .on_hover_text(crate::i18n::tr("Move this tab down"))
                                                 .clicked()
                                                 {
                                                     self.tab_order.swap(index, index + 1);
@@ -939,12 +989,12 @@ impl PusaApp {
                                                 if ui
                                                     .add_enabled(
                                                         can_toggle,
-                                                        egui::Checkbox::new(&mut shown, "Show"),
+                                                        egui::Checkbox::new(&mut shown, crate::i18n::tr("Show")),
                                                     )
                                                     .on_hover_text(if visible_count == 1 && shown {
-                                                        "At least one tab must stay visible."
+                                                        crate::i18n::tr("At least one tab must stay visible.")
                                                     } else {
-                                                        "Show or hide this tab in the tab strip."
+                                                        crate::i18n::tr("Show or hide this tab in the tab strip.")
                                                     })
                                                     .changed()
                                                 {
@@ -959,16 +1009,32 @@ impl PusaApp {
                                             ui,
                                             true,
                                             None,
-                                            egui::Button::new("Reset tab order & usage"),
+                                            egui::Button::new(crate::i18n::tr("Reset tab order & usage")),
                                         )
                                         .on_hover_text(
-                                            "Restore the default tab order, show every tab and clear the \
-                                             use counters.",
+                                            crate::i18n::tr("Restore the default tab order, keep UnpackPMA hidden and clear the \
+                                             use counters."),
                                         )
                                         .clicked()
                                         {
-                                            self.tab_order = Feature::ALL.to_vec();
+                                            let mut order = Vec::new();
+                                            for key in settings::DEFAULT_TAB_ORDER {
+                                                if let Some(feature) = Feature::from_key(key) {
+                                                    order.push(feature);
+                                                }
+                                            }
+                                            for feature in Feature::ALL {
+                                                if !order.contains(&feature) {
+                                                    order.push(feature);
+                                                }
+                                            }
+                                            self.tab_order = order;
                                             self.hidden = [false; FEATURE_COUNT];
+                                            for key in settings::DEFAULT_HIDDEN_TABS {
+                                                if let Some(feature) = Feature::from_key(key) {
+                                                    self.hidden[feature.index()] = true;
+                                                }
+                                            }
                                             self.tab_usage = [0; FEATURE_COUNT];
                                             self.sort_tabs_by_usage = true;
                                             changed = true;
@@ -983,13 +1049,13 @@ impl PusaApp {
                                 ui.add_space(6.0);
                                 let protection = ui
                                     .scope(|ui| {
-                                        ui.label(egui::RichText::new("Protection").strong());
+                                        ui.label(egui::RichText::new(crate::i18n::tr("Protection")).strong());
                                         let mut realtime = self.prot_monitor_on;
                                         if ui
-                                            .checkbox(&mut realtime, "Real-time protection")
+                                            .checkbox(&mut realtime, crate::i18n::tr("Real-time protection"))
                                             .on_hover_text(
-                                                "Monitor running processes, core Windows modules and \
-                                                 startup entries while PUSA is open.",
+                                                crate::i18n::tr("Monitor running processes, core Windows modules and \
+                                                 startup entries while PUSA is open."),
                                             )
                                             .changed()
                                         {
@@ -1003,12 +1069,12 @@ impl PusaApp {
                                         if ui
                                             .checkbox(
                                                 &mut self.prot_auto_block,
-                                                "Block & quarantine threats automatically",
+                                                crate::i18n::tr("Block & quarantine threats automatically"),
                                             )
                                             .on_hover_text(
-                                                "Terminate suspicious processes, quarantine their \
+                                                crate::i18n::tr("Terminate suspicious processes, quarantine their \
                                                  files and remove malicious startup entries outside \
-                                                 Windows and Program Files.",
+                                                 Windows and Program Files."),
                                             )
                                             .changed()
                                         {
@@ -1018,9 +1084,9 @@ impl PusaApp {
                                         }
                                         ui.label(
                                             egui::RichText::new(
-                                                "Real-time protection starts with PUSA when enabled. \
+                                                crate::i18n::tr("Real-time protection starts with PUSA when enabled. \
                                                  Windows and Program Files are never modified; locked \
-                                                 files are scheduled for deletion at the next restart.",
+                                                 files are scheduled for deletion at the next restart."),
                                             )
                                             .small()
                                             .color(ui.visuals().weak_text_color()),
@@ -1040,14 +1106,14 @@ impl PusaApp {
                                 ui.add_space(6.0);
                                 let hints = ui
                                     .scope(|ui| {
-                                        ui.label(egui::RichText::new("Guided hints").strong());
+                                        ui.label(egui::RichText::new(crate::i18n::tr("Guided hints")).strong());
                                         let mut enabled = self.hints_enabled;
                                         if ui
-                                            .checkbox(&mut enabled, "Show guided hints")
+                                            .checkbox(&mut enabled, crate::i18n::tr("Show guided hints"))
                                             .on_hover_text(
-                                                "Bubble hints explain every tab, button and Settings \
+                                                crate::i18n::tr("Bubble hints explain every tab, button and Settings \
                                                  feature. They run once on first launch; re-enable \
-                                                 them here to see the tour again.",
+                                                 them here to see the tour again."),
                                             )
                                             .changed()
                                         {
@@ -1068,10 +1134,10 @@ impl PusaApp {
                                             ui,
                                             true,
                                             None,
-                                            egui::Button::new("Replay guided hints"),
+                                            egui::Button::new(crate::i18n::tr("Replay guided hints")),
                                         )
                                         .on_hover_text(
-                                            "Show the guided tour again from the first step.",
+                                            crate::i18n::tr("Show the guided tour again from the first step."),
                                         )
                                         .clicked()
                                         {
@@ -1158,6 +1224,7 @@ impl PusaApp {
         }
         settings::save(&settings::Settings {
             theme: self.theme,
+            language: self.language,
             animations: self.animations,
             last_dir: self.last_dir.clone(),
             sort_tabs_by_usage: self.sort_tabs_by_usage,
@@ -1234,7 +1301,7 @@ impl PusaApp {
     /// panel so it stays visible and clickable even when the window is short.
     fn action_pane(&mut self, ui: &mut egui::Ui) {
         ui.label(
-            egui::RichText::new("Action")
+            egui::RichText::new(crate::i18n::tr("Action"))
                 .strong()
                 .color(theme::heading_color(self.theme)),
         );
@@ -1242,8 +1309,15 @@ impl PusaApp {
 
         // Utility buttons come first: Clear log on top, Refresh under it.
         // Clearing only empties the panel; the log file keeps its history.
-        let clear_response = animated_button(ui, true, None, egui::Button::new("Clear log"))
-            .on_hover_text("Empty the log panel. The log file on disk keeps its history.");
+        let clear_response = animated_button(
+            ui,
+            true,
+            None,
+            egui::Button::new(crate::i18n::tr("Clear log")),
+        )
+        .on_hover_text(crate::i18n::tr(
+            "Empty the log panel. The log file on disk keeps its history.",
+        ));
         self.hint_rects
             .insert(HintKey::ClearLog, clear_response.rect);
         if clear_response.clicked() {
@@ -1257,10 +1331,15 @@ impl PusaApp {
         // for the audit, so the audit tabs also refresh that list.
         let busy = self.t1_busy || self.t2_busy || self.b3_busy || self.imp_busy;
         ui.add_space(6.0);
-        let refresh_response = animated_button(ui, !busy, None, egui::Button::new("Refresh"))
-            .on_hover_text(
-                "Rescan the data shown on this tab, clear the log and drop the current selection.",
-            );
+        let refresh_response = animated_button(
+            ui,
+            !busy,
+            None,
+            egui::Button::new(crate::i18n::tr("Refresh")),
+        )
+        .on_hover_text(crate::i18n::tr(
+            "Rescan the data shown on this tab, clear the log and drop the current selection.",
+        ));
         self.hint_rects
             .insert(HintKey::Refresh, refresh_response.rect);
         if refresh_response.clicked() {
@@ -1268,7 +1347,7 @@ impl PusaApp {
             match self.current {
                 Feature::Leftovers => {
                     self.clear_log_panel();
-                    self.start_app_scan(true);
+                    self.start_app_scan(true, false);
                     self.start_leftover_scan();
                 }
                 Feature::Autoruns => {
@@ -1278,7 +1357,7 @@ impl PusaApp {
                 Feature::Protection => {
                     self.clear_log_panel();
                     self.prot_quarantine = protection::list_quarantine();
-                    self.prot_status = "Quarantine list refreshed.".to_string();
+                    self.prot_status = crate::i18n::tr("Quarantine list refreshed.").to_string();
                 }
                 _ => self.refresh_apps(now),
             }
@@ -1290,8 +1369,11 @@ impl PusaApp {
         ui.add_space(10.0);
         match self.current {
             Feature::UnpackPma => {
-                let response =
-                    primary_button(ui, !self.t1_busy, "Unpack & repack as standalone setup");
+                let response = primary_button(
+                    ui,
+                    !self.t1_busy,
+                    crate::i18n::tr("Unpack & repack as standalone setup"),
+                );
                 self.hint_rects
                     .insert(HintKey::PrimaryAction, response.rect);
                 if response.clicked() {
@@ -1306,10 +1388,11 @@ impl PusaApp {
                 } else {
                     self.b3_selected.len()
                 };
+                let count_text = count.to_string();
                 let label = if self.b3_all {
-                    format!("Create backup ({} applications)", count)
+                    i18n::trf("Create backup ({} applications)", &[&count_text])
                 } else {
-                    format!("Create backup ({} selected)", count)
+                    i18n::trf("Create backup ({} selected)", &[&count_text])
                 };
                 let response = primary_button(ui, !self.b3_busy, label);
                 self.hint_rects
@@ -1318,26 +1401,40 @@ impl PusaApp {
                     self.record_tab_use(Feature::CaptureBackup);
                     self.run_backup();
                 }
+                if self.b3_busy {
+                    self.cancel_job_button(ui);
+                }
                 self.action_status(ui, self.b3_status.clone());
             }
             Feature::CaptureBackup => {
-                let response = primary_button(ui, !self.t2_busy, "Capture & build setup");
+                let response =
+                    primary_button(ui, !self.t2_busy, crate::i18n::tr("Capture & build setup"));
                 self.hint_rects
                     .insert(HintKey::PrimaryAction, response.rect);
                 if response.clicked() {
                     self.record_tab_use(Feature::CaptureBackup);
                     self.run_capture();
                 }
+                if self.t2_busy {
+                    self.cancel_job_button(ui);
+                }
+                self.action_status(ui, self.t2_status.clone());
             }
             Feature::Restore => {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
-                let label = format!("Install selected apps ({})", self.imp_selected.len());
+                let label = i18n::trf(
+                    "Install selected apps ({})",
+                    &[&self.imp_selected.len().to_string()],
+                );
                 let response = primary_button(ui, enabled, label);
                 self.hint_rects
                     .insert(HintKey::PrimaryAction, response.rect);
                 if response.clicked() {
                     self.record_tab_use(Feature::Restore);
                     self.run_import();
+                }
+                if self.imp_busy {
+                    self.cancel_job_button(ui);
                 }
                 self.action_status(ui, self.imp_status.clone());
             }
@@ -1349,12 +1446,12 @@ impl PusaApp {
                 // confirmation dialog as a manual selection.
                 let (label, enabled) = if count > 0 {
                     (
-                        format!("Clean selected leftovers ({})", count),
+                        i18n::trf("Clean selected leftovers ({})", &[&count.to_string()]),
                         !self.leftover_busy,
                     )
                 } else {
                     (
-                        format!("Clean all leftovers ({})", total),
+                        i18n::trf("Clean all leftovers ({})", &[&total.to_string()]),
                         !self.leftover_busy && !self.leftovers_loading && total > 0,
                     )
                 };
@@ -1376,7 +1473,11 @@ impl PusaApp {
                 self.action_status(ui, self.leftover_status.clone());
             }
             Feature::Autoruns => {
-                let response = primary_button(ui, !self.autoruns_loading, "Rescan autoruns");
+                let response = primary_button(
+                    ui,
+                    !self.autoruns_loading,
+                    crate::i18n::tr("Rescan autoruns"),
+                );
                 self.hint_rects
                     .insert(HintKey::PrimaryAction, response.rect);
                 if response.clicked() {
@@ -1388,9 +1489,9 @@ impl PusaApp {
             Feature::Protection => {
                 let count = self.prot_selected.len();
                 let label = if count > 0 {
-                    format!("Quarantine selected ({})", count)
+                    i18n::trf("Quarantine selected ({})", &[&count.to_string()])
                 } else {
-                    "Quick scan".to_string()
+                    crate::i18n::tr("Quick scan").to_string()
                 };
                 let response = primary_button(ui, !self.prot_scanning, label);
                 self.hint_rects
@@ -1415,11 +1516,92 @@ impl PusaApp {
         }
     }
 
+    /// Dedicated cancel control shown under the primary action while a long
+    /// job runs on Capture & Back up or Restore.
+    fn cancel_job_button(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Cancel")))
+            .on_hover_text(crate::i18n::tr(
+                "Stop the running job, end its processes and remove incomplete files.",
+            ))
+            .clicked()
+        {
+            self.cancel_current_jobs();
+        }
+    }
+
+    /// Ask the active capture, backup or restore worker to stop. The progress
+    /// registry terminates every process the job launched and returns its
+    /// name/PID so the log and status line can show exactly what was stopped.
+    fn cancel_current_jobs(&mut self) {
+        let jobs: &[&str] = match self.current {
+            Feature::CaptureBackup => &["capture", "backup"],
+            Feature::Restore => &["restore"],
+            _ => &[],
+        };
+        let active: Vec<&str> = jobs
+            .iter()
+            .copied()
+            .filter(|job| progress::is_active(job))
+            .collect();
+        if active.is_empty() {
+            return;
+        }
+        let mut stopped = Vec::new();
+        for job in active {
+            stopped.extend(progress::cancel(job));
+        }
+        let feature = self.current;
+        if stopped.is_empty() {
+            self.write_log_for(
+                feature,
+                crate::i18n::tr("Cancellation requested. No external processes were running."),
+            );
+        } else {
+            self.write_log_for(
+                feature,
+                &crate::i18n::trf(
+                    "Cancellation requested. Stopping {} external process(es)...",
+                    &[&stopped.len().to_string()],
+                ),
+            );
+            for process in &stopped {
+                self.write_log_for(
+                    feature,
+                    &crate::i18n::trf(
+                        "Stopped process: {} (PID {})",
+                        &[&process.name, &process.pid.to_string()],
+                    ),
+                );
+            }
+        }
+        let status = if stopped.is_empty() {
+            crate::i18n::tr("Cancelling...").to_string()
+        } else {
+            crate::i18n::trf(
+                "Cancelling... stopped {} process(es).",
+                &[&stopped.len().to_string()],
+            )
+        };
+        match feature {
+            Feature::CaptureBackup => {
+                if self.t2_backup {
+                    self.b3_status = status;
+                } else {
+                    self.t2_status = status;
+                }
+            }
+            Feature::Restore => self.imp_status = status,
+            _ => {}
+        }
+    }
+
     /// Single-line status note under the primary action. Long messages (such
     /// as full backup paths) are elided with the complete text on hover, so
     /// the bottom panel and the Refresh button never move.
     fn action_status(&self, ui: &mut egui::Ui, text: String) {
         if !text.is_empty() {
+            let text = crate::i18n::tr_generated(&text);
             ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
@@ -1535,7 +1717,7 @@ impl PusaApp {
                 // synchronous registry scan here used to freeze the whole
                 // window for a second or more on slower PCs.
                 self.list_anim_phase = 3;
-                self.start_app_scan(true);
+                self.start_app_scan(true, true);
             }
         } else if self.list_anim_phase == 2 {
             let n = self.list_anim_new_len.max(1) as f64;
@@ -1628,11 +1810,14 @@ impl PusaApp {
     /// Write one line to a specific feature's log buffer, and to the visible
     /// log panel when that feature is the active tab.
     fn write_log_for(&mut self, feature: Feature, line: &str) {
-        Self::append_log_buf(&mut self.tab_logs[feature.index()], line);
+        // Worker modules produce English diagnostics; localise them for the
+        // buffers on screen while the on-disk log keeps the original text.
+        let display = crate::i18n::tr_generated(line);
+        Self::append_log_buf(&mut self.tab_logs[feature.index()], &display);
         if feature == self.current {
-            Self::append_log_buf(&mut self.log_text, line);
+            Self::append_log_buf(&mut self.log_text, &display);
             if !self.animations {
-                Self::append_log_buf(&mut self.log_display, line);
+                Self::append_log_buf(&mut self.log_display, &display);
             }
         }
         core::file_log(line);
@@ -1660,7 +1845,7 @@ impl PusaApp {
     /// Write an error to the log panel and show the matching message box, so
     /// problems stay visible after the dialog is dismissed.
     fn log_error_for(&mut self, feature: Feature, title: &str, text: &str) {
-        self.write_log_for(feature, &format!("ERROR: {}", text));
+        self.write_log_for(feature, &crate::i18n::trf("ERROR: {}", &[text]));
         error_dialog(title, text);
     }
 
@@ -1739,10 +1924,9 @@ impl PusaApp {
                 UpdateState::Available(release) => {
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new(format!(
+                            egui::RichText::new(crate::i18n::trf(
                                 "PUSA {} is available (installed: v{}).",
-                                release.version,
-                                env!("CARGO_PKG_VERSION")
+                                &[release.version.as_str(), env!("CARGO_PKG_VERSION")],
                             ))
                             .strong(),
                         );
@@ -1751,12 +1935,12 @@ impl PusaApp {
                                 ui,
                                 true,
                                 Some(true),
-                                egui::Button::new("Download & install"),
+                                egui::Button::new(crate::i18n::tr("Download & install")),
                             )
-                            .on_hover_text(
+                            .on_hover_text(crate::i18n::tr(
                                 "Download the new setup and install it over this copy. \
                                  Your settings and captured backups are kept.",
-                            )
+                            ))
                             .clicked()
                             {
                                 download = true;
@@ -1765,18 +1949,30 @@ impl PusaApp {
                             ui,
                             true,
                             Some(true),
-                            egui::Button::new("Open release page"),
+                            egui::Button::new(crate::i18n::tr("Open release page")),
                         )
                         .clicked()
                         {
                             notes = true;
                         }
-                        if animated_button(ui, true, None, egui::Button::new("Release notes"))
-                            .clicked()
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new(crate::i18n::tr("Release notes")),
+                        )
+                        .clicked()
                         {
                             notes = true;
                         }
-                        if animated_button(ui, true, None, egui::Button::new("Later")).clicked() {
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new(crate::i18n::tr("Later")),
+                        )
+                        .clicked()
+                        {
                             hide = true;
                         }
                     });
@@ -1784,13 +1980,16 @@ impl PusaApp {
                 UpdateState::Downloading(release) => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!("Downloading PUSA {}...", release.version));
+                        ui.label(crate::i18n::trf(
+                            "Downloading PUSA {}...",
+                            &[release.version.as_str()],
+                        ));
                     });
                 }
                 UpdateState::Installing => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Starting the updater...");
+                        ui.label(crate::i18n::tr("Starting the updater..."));
                     });
                 }
                 _ => {}
@@ -1807,7 +2006,7 @@ impl PusaApp {
                 _ => update::releases_url(),
             };
             if let Err(e) = shell_open::open_url(&url) {
-                error_dialog("Cannot open the release page", &e);
+                error_dialog(crate::i18n::tr("Cannot open the release page"), &e);
             }
         }
         if hide {
@@ -1824,11 +2023,11 @@ impl PusaApp {
         ui.add_space(6.0);
         let section = ui
             .scope(|ui| {
-                ui.label(egui::RichText::new("Updates").strong());
+                ui.label(egui::RichText::new(crate::i18n::tr("Updates")).strong());
                 ui.label(
-                    egui::RichText::new(format!(
+                    egui::RichText::new(crate::i18n::trf(
                         "Installed version: v{}",
-                        env!("CARGO_PKG_VERSION")
+                        &[env!("CARGO_PKG_VERSION")],
                     ))
                     .small()
                     .color(ui.visuals().weak_text_color()),
@@ -1836,19 +2035,19 @@ impl PusaApp {
                 if ui
             .checkbox(
                 &mut self.auto_check_updates,
-                "Check for updates automatically at startup",
+                crate::i18n::tr("Check for updates automatically at startup"),
             )
-            .on_hover_text(
+            .on_hover_text(crate::i18n::tr(
                 "When a newer release is found at startup, PUSA asks whether to download and \
                  install it now. Nothing is installed without your confirmation.",
-            )
+            ))
             .changed()
         {
             *changed = true;
         }
                 ui.label(
                     egui::RichText::new(
-                        "When automatic checks are off you can still check manually below.",
+                        crate::i18n::tr("When automatic checks are off you can still check manually below."),
                     )
                     .small()
                     .color(ui.visuals().weak_text_color()),
@@ -1861,20 +2060,23 @@ impl PusaApp {
                     UpdateState::Checking => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Checking GitHub for updates...");
+                            ui.label(crate::i18n::tr("Checking GitHub for updates..."));
                         });
                     }
                     UpdateState::Idle => {
-                        ui.label("PUSA is up to date.");
-                        if animated_button(ui, true, None, egui::Button::new("Check for updates"))
+                        ui.label(crate::i18n::tr("PUSA is up to date."));
+                        if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Check for updates")))
                             .clicked()
                         {
                             check = true;
                         }
                     }
                     UpdateState::Failed(e) => {
-                        ui.label(format!("Could not check for updates: {}", e));
-                        if animated_button(ui, true, None, egui::Button::new("Check again"))
+                        ui.label(crate::i18n::trf(
+                            "Could not check for updates: {}",
+                            &[e.as_str()],
+                        ));
+                        if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Check again")))
                             .clicked()
                         {
                             check = true;
@@ -1882,13 +2084,16 @@ impl PusaApp {
                     }
                     UpdateState::Available(release) => {
                         ui.label(
-                            egui::RichText::new(format!("PUSA {} is available.", release.version))
-                                .strong(),
+                            egui::RichText::new(crate::i18n::trf(
+                                "PUSA {} is available.",
+                                &[release.version.as_str()],
+                            ))
+                            .strong(),
                         );
                         ui.label(
                     egui::RichText::new(
-                        "Download & install updates this copy in place; no need to uninstall \
-                         the old version first. Settings and backups are kept.",
+                        crate::i18n::tr("Download & install updates this copy in place; no need to uninstall \
+                         the old version first. Settings and backups are kept."),
                     )
                     .small()
                     .color(ui.visuals().weak_text_color()),
@@ -1899,19 +2104,19 @@ impl PusaApp {
                                     ui,
                                     true,
                                     Some(true),
-                                    egui::Button::new("Download & install"),
+                                    egui::Button::new(crate::i18n::tr("Download & install")),
                                 )
                                 .clicked()
                                 {
                                     download = true;
                                 }
                             }
-                            if animated_button(ui, true, None, egui::Button::new("Release notes"))
+                            if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Release notes")))
                                 .clicked()
                             {
                                 notes = true;
                             }
-                            if animated_button(ui, true, None, egui::Button::new("Check again"))
+                            if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Check again")))
                                 .clicked()
                             {
                                 check = true;
@@ -1921,13 +2126,16 @@ impl PusaApp {
                     UpdateState::Downloading(release) => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(format!("Downloading PUSA {}...", release.version));
+                            ui.label(crate::i18n::trf(
+                                "Downloading PUSA {}...",
+                                &[release.version.as_str()],
+                            ));
                         });
                     }
                     UpdateState::Installing => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Starting the updater...");
+                            ui.label(crate::i18n::tr("Starting the updater..."));
                         });
                     }
                 }
@@ -1943,7 +2151,7 @@ impl PusaApp {
                         _ => update::releases_url(),
                     };
                     if let Err(e) = shell_open::open_url(&url) {
-                        error_dialog("Cannot open the release page", &e);
+                        error_dialog(crate::i18n::tr("Cannot open the release page"), &e);
                     }
                 }
             })
@@ -1969,7 +2177,7 @@ impl PusaApp {
             self.log_wipe = false;
             self.list_anim_start = None;
             self.list_anim_phase = 0;
-            self.start_app_scan(true);
+            self.start_app_scan(true, true);
             return;
         }
         self.log_wipe = true;
@@ -1981,8 +2189,10 @@ impl PusaApp {
     }
 
     /// Start a registry sweep on a worker thread. `scan_id` makes sure that a
-    /// slow, older scan cannot replace the results of a newer one.
-    fn start_app_scan(&mut self, refresh: bool) {
+    /// slow, older scan cannot replace the results of a newer one. `log_result`
+    /// is false when the scan only refreshes the shared base list for another
+    /// tab, so that tab's refresh never adds duplicate lines to the capture log.
+    fn start_app_scan(&mut self, refresh: bool, log_result: bool) {
         self.scan_id = self.scan_id.wrapping_add(1);
         let scan_id = self.scan_id;
         self.apps_loading = true;
@@ -1992,6 +2202,7 @@ impl PusaApp {
             let _ = tx.send(Msg::Apps {
                 scan_id,
                 refresh,
+                log_result,
                 result,
             });
         });
@@ -2004,7 +2215,7 @@ impl PusaApp {
         }
         self.leftovers_loading = true;
         self.leftovers_selected.clear();
-        self.leftover_status = "Scanning registry keys and AppData...".to_string();
+        self.leftover_status = crate::i18n::tr("Scanning registry keys and AppData...").to_string();
         let tx = self.tx.clone();
         let log = self.log_sink_for(Feature::Leftovers);
         std::thread::spawn(move || {
@@ -2018,7 +2229,7 @@ impl PusaApp {
             return;
         }
         self.autoruns_loading = true;
-        self.autoruns_status = "Scanning Windows autostart entries...".to_string();
+        self.autoruns_status = crate::i18n::tr("Scanning Windows autostart entries...").to_string();
         let tx = self.tx.clone();
         let log = self.log_sink_for(Feature::Autoruns);
         std::thread::spawn(move || {
@@ -2036,13 +2247,14 @@ impl PusaApp {
                     .iter()
                     .filter(|entry| entry.risk == AutorunRisk::Trusted)
                     .count();
-                log(&format!(
-                    "Scanned {} autostart entr{}: {} Windows component(s), {} possibly malicious, {} with malicious indicators.",
-                    entries.len(),
-                    if entries.len() == 1 { "y" } else { "ies" },
-                    trusted,
-                    review,
-                    high
+                log(&crate::i18n::trf(
+                    "Scanned {} autostart entries: {} Windows component(s), {} possibly malicious, {} with malicious indicators.",
+                    &[
+                        &entries.len().to_string(),
+                        &trusted.to_string(),
+                        &review.to_string(),
+                        &high.to_string(),
+                    ],
                 ));
             }
             let _ = tx.send(Msg::Autoruns { result });
@@ -2077,7 +2289,7 @@ impl PusaApp {
         );
         self.write_log_for(
             Feature::Protection,
-            "Real-time protection enabled: monitoring processes, core Windows modules and startup entries.",
+            crate::i18n::tr("Real-time protection enabled: monitoring processes, core Windows modules and startup entries."),
         );
     }
 
@@ -2087,7 +2299,10 @@ impl PusaApp {
         }
         self.prot_monitor_stop.store(true, Ordering::Relaxed);
         self.prot_monitor_on = false;
-        self.write_log_for(Feature::Protection, "Real-time protection turned off.");
+        self.write_log_for(
+            Feature::Protection,
+            crate::i18n::tr("Real-time protection turned off."),
+        );
     }
 
     fn toggle_monitor(&mut self) {
@@ -2106,8 +2321,10 @@ impl PusaApp {
         if roots.is_empty() {
             self.log_error_for(
                 Feature::Protection,
-                "Nothing to scan",
-                "No scannable folders were found. Use Scan folder to pick a location.",
+                crate::i18n::tr("Nothing to scan"),
+                crate::i18n::tr(
+                    "No scannable folders were found. Use Scan folder to pick a location.",
+                ),
             );
             return;
         }
@@ -2116,18 +2333,21 @@ impl PusaApp {
         self.prot_scan_counter.store(0, Ordering::Relaxed);
         self.prot_findings.clear();
         self.prot_selected.clear();
-        self.prot_status = format!("Scanning {} location(s)...", roots.len());
+        self.prot_status = crate::i18n::trf(
+            "Scanning {} location(s)...",
+            &[roots.len().to_string().as_str()],
+        );
         self.write_log_for(
             Feature::Protection,
-            &format!(
+            &crate::i18n::trf(
                 "==== Protection scan started: {} location(s) ====",
-                roots.len()
+                &[&roots.len().to_string()],
             ),
         );
         for root in &roots {
             self.write_log_for(
                 Feature::Protection,
-                &format!("Scanning: {}", root.display()),
+                &crate::i18n::trf("Scanning: {}", &[&root.display().to_string()]),
             );
         }
         let tx = self.tx.clone();
@@ -2157,37 +2377,46 @@ impl PusaApp {
                 .unwrap_or((
                     Severity::Medium,
                     30,
-                    vec!["Manually selected for quarantine by the user.".to_string()],
+                    vec![
+                        crate::i18n::tr("Manually selected for quarantine by the user.")
+                            .to_string(),
+                    ],
                 ));
             match protection::quarantine_file(&path, severity, score, &reasons) {
                 Ok(entry) => {
                     self.write_log_for(
                         Feature::Protection,
-                        &format!(
+                        &crate::i18n::trf(
                             "QUARANTINED: {} (id {}, score {})",
-                            path.display(),
-                            entry.id,
-                            score
+                            &[
+                                &path.display().to_string(),
+                                &entry.id.to_string(),
+                                &score.to_string(),
+                            ],
                         ),
                     );
                     self.prot_findings.retain(|finding| finding.path != path);
                     self.prot_selected.remove(&path);
-                    self.prot_status = format!(
+                    self.prot_status = crate::i18n::trf(
                         "Quarantined {}",
-                        path.file_name()
+                        &[&path
+                            .file_name()
                             .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string())
+                            .unwrap_or_else(|| path.display().to_string())],
                     );
                 }
                 Err(e) => {
-                    self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                    self.write_log_for(
+                        Feature::Protection,
+                        &crate::i18n::trf("ERROR: {}", &[&e.to_string()]),
+                    );
                     failed.push(e);
                 }
             }
         }
         self.prot_quarantine = protection::list_quarantine();
         if let Some(first) = failed.into_iter().next() {
-            error_dialog("Quarantine failed", &first);
+            error_dialog(crate::i18n::tr("Quarantine failed"), &first);
         }
     }
 
@@ -2200,30 +2429,38 @@ impl PusaApp {
                 Ok(outcome) => {
                     self.write_log_for(
                         Feature::Protection,
-                        &format!(
+                        &crate::i18n::trf(
                             "PERMANENTLY REMOVED: {} ({})",
-                            path.display(),
-                            outcome.message()
+                            &[
+                                &path.display().to_string(),
+                                crate::i18n::tr(outcome.message()),
+                            ],
                         ),
                     );
                     self.prot_findings.retain(|finding| finding.path != path);
                     self.prot_selected.remove(&path);
-                    self.prot_status = format!(
+                    self.prot_status = crate::i18n::trf(
                         "{} {}",
-                        path.file_name()
-                            .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string()),
-                        outcome.message()
+                        &[
+                            &path
+                                .file_name()
+                                .map(|name| name.to_string_lossy().to_string())
+                                .unwrap_or_else(|| path.display().to_string()),
+                            crate::i18n::tr(outcome.message()),
+                        ],
                     );
                 }
                 Err(e) => {
-                    self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                    self.write_log_for(
+                        Feature::Protection,
+                        &crate::i18n::trf("ERROR: {}", &[&e.to_string()]),
+                    );
                     failed.push(e);
                 }
             }
         }
         if let Some(first) = failed.into_iter().next() {
-            error_dialog("Delete failed", &first);
+            error_dialog(crate::i18n::tr("Delete failed"), &first);
         }
     }
 
@@ -2240,16 +2477,19 @@ impl PusaApp {
             Ok(()) => {
                 self.write_log_for(
                     Feature::Protection,
-                    &format!(
+                    &crate::i18n::trf(
                         "RESTORED FROM QUARANTINE: {} -> {}",
-                        entry.name, entry.original
+                        &[&entry.name, &entry.original],
                     ),
                 );
-                self.prot_status = format!("Restored {}", entry.name);
+                self.prot_status = crate::i18n::trf("Restored {}", &[entry.name.as_str()]);
             }
             Err(e) => {
-                self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
-                error_dialog("Restore failed", &e);
+                self.write_log_for(
+                    Feature::Protection,
+                    &crate::i18n::trf("ERROR: {}", &[&e.to_string()]),
+                );
+                error_dialog(crate::i18n::tr("Restore failed"), &e);
             }
         }
         self.prot_quarantine = protection::list_quarantine();
@@ -2268,17 +2508,20 @@ impl PusaApp {
             Ok(outcome) => {
                 self.write_log_for(
                     Feature::Protection,
-                    &format!(
+                    &crate::i18n::trf(
                         "DELETED QUARANTINED COPY: {} ({})",
-                        entry.name,
-                        outcome.message()
+                        &[&entry.name, crate::i18n::tr(outcome.message())],
                     ),
                 );
-                self.prot_status = format!("Deleted quarantined copy of {}", entry.name);
+                self.prot_status =
+                    crate::i18n::trf("Deleted quarantined copy of {}", &[entry.name.as_str()]);
             }
             Err(e) => {
-                self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
-                error_dialog("Delete failed", &e);
+                self.write_log_for(
+                    Feature::Protection,
+                    &crate::i18n::trf("ERROR: {}", &[&e.to_string()]),
+                );
+                error_dialog(crate::i18n::tr("Delete failed"), &e);
             }
         }
         self.prot_quarantine = protection::list_quarantine();
@@ -2292,49 +2535,49 @@ impl PusaApp {
         let mut steps: Vec<HintStep> = Vec::new();
         steps.push(HintStep {
             key: HintKey::TabStrip,
-            title: "Welcome to PUSA",
+            title: crate::i18n::tr("Welcome to PUSA"),
             body:
-                "This strip holds every workspace tab. Click a numbered tab to switch tools; \
-                   your current tab, its own log and its selections are kept while you move around."
+                crate::i18n::tr_template("This strip holds every workspace tab. Click a numbered tab to switch tools; \
+                   your current tab, its own log and its selections are kept while you move around.")
                     .to_string(),
         });
         for feature in self.visible_features() {
             let (title, body) = match feature {
                 Feature::CaptureBackup => (
-                    "Capture & Back up",
-                    "This is the first tab on a fresh install. Pick an installed application and \
+                    crate::i18n::tr("Capture & Back up"),
+                    crate::i18n::tr_template("This is the first tab on a fresh install. Pick an installed application and \
                      press Capture & build setup to package its files, registry keys and AppData. \
-                     Switch to Backup to create a .psbu backup of one or more applications.",
+                     Switch to Backup to create a .psbu backup of one or more applications."),
                 ),
                 Feature::Protection => (
-                    "Protection",
-                    "Offline malware protection. Quick scan uses heuristics on files (packing, \
+                    crate::i18n::tr("Protection"),
+                    crate::i18n::tr_template("Offline malware protection. Quick scan uses heuristics on files (packing, \
                      entropy, suspicious imports, scripts, keylogger APIs). Real-time protection \
                      monitors processes, core Windows modules and startup entries, and can block \
                      and quarantine threats automatically. Findings can be quarantined or deleted, \
-                     with step-by-step remediation guidance below.",
+                     with step-by-step remediation guidance below."),
                 ),
                 Feature::Restore => (
-                    "Restore from a backup",
-                    "Open a .psbu backup made on this or another PC (or drop it on the window) and \
-                     install the selected applications, AppData folders and registry keys.",
+                    crate::i18n::tr("Restore from a backup"),
+                    crate::i18n::tr_template("Open a .psbu backup made on this or another PC (or drop it on the window) and \
+                     install the selected applications, AppData folders and registry keys."),
                 ),
                 Feature::Leftovers => (
-                    "Registry & AppData",
-                    "Audit registry keys and AppData folders that belong to installed applications \
+                    crate::i18n::tr("Registry & AppData"),
+                    crate::i18n::tr_template("Audit registry keys and AppData folders that belong to installed applications \
                      and to programs you already uninstalled. Windows and driver entries are \
-                     protected and cannot be cleaned.",
+                     protected and cannot be cleaned."),
                 ),
                 Feature::Autoruns => (
-                    "Autoruns",
-                    "Lists Run/RunOnce keys, Startup folders, scheduled tasks, services and drivers, \
+                    crate::i18n::tr("Autoruns"),
+                    crate::i18n::tr_template("Lists Run/RunOnce keys, Startup folders, scheduled tasks, services and drivers, \
                      and marks entries with suspicious indicators. Click a row for details and \
-                     removal guidance.",
+                     removal guidance."),
                 ),
                 Feature::UnpackPma => (
-                    "UnpackPMA",
-                    "This tab now sits at the end of the strip. Use it to unpack a setup/installer \
-                     and repack it as a standalone setup.",
+                    crate::i18n::tr("UnpackPMA"),
+                    crate::i18n::tr_template("This tab now sits at the end of the strip. Use it to unpack a setup/installer \
+                     and repack it as a standalone setup."),
                 ),
             };
             steps.push(HintStep {
@@ -2345,154 +2588,187 @@ impl PusaApp {
         }
         steps.push(HintStep {
             key: HintKey::Content,
-            title: "Tab workspace",
-            body: "The workspace changes with the selected tab. Headings stay at the top, lists \
-                   fill the middle, and the Action column lives in the bottom panel."
-                .to_string(),
+            title: crate::i18n::tr("Tab workspace"),
+            body: crate::i18n::tr_template(
+                "The workspace changes with the selected tab. Headings stay at the top, lists \
+                   fill the middle, and the Action column lives in the bottom panel.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::ClearLog,
-            title: "Clear log",
-            body: "Empties only the log panel for the current tab. The log file on disk keeps its \
-                   full history."
-                .to_string(),
+            title: crate::i18n::tr("Clear log"),
+            body: crate::i18n::tr_template(
+                "Empties only the log panel for the current tab. The log file on disk keeps its \
+                   full history.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::Refresh,
-            title: "Refresh",
-            body: "Rescans the data shown on the current tab and clears its selection. On \
-                   Protection it reloads the quarantine list."
-                .to_string(),
+            title: crate::i18n::tr("Refresh"),
+            body: crate::i18n::tr_template(
+                "Rescans the data shown on the current tab and clears its selection. On \
+                   Protection it reloads the quarantine list.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::PrimaryAction,
-            title: "Main action",
-            body:
+            title: crate::i18n::tr("Main action"),
+            body: crate::i18n::tr_template(
                 "The highlighted button performs the main action of the current tab, for example \
                    Capture & build setup, Create backup or Quarantine selected. The green status \
-                   line below it reports the latest result."
-                    .to_string(),
+                   line below it reports the latest result.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::LogPanel,
-            title: "Log panel",
-            body: "Every tab keeps its own log. Background progress bars and errors appear here, \
-                   and you can drag the panel's top edge to resize it."
-                .to_string(),
+            title: crate::i18n::tr("Log panel"),
+            body: crate::i18n::tr_template(
+                "Every tab keeps its own log. Background progress bars and errors appear here, \
+                   and you can drag the panel's top edge to resize it.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::SettingsButton,
-            title: "Settings",
-            body: "Settings holds appearance, performance, tab order, protection, update and hint \
-                   options. Everything is saved as soon as you change it."
-                .to_string(),
+            title: crate::i18n::tr("Settings"),
+            body: crate::i18n::tr_template(
+                "Settings holds appearance, performance, tab order, protection, update and hint \
+                   options. Everything is saved as soon as you change it.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::SettingsAppearance,
-            title: "Settings: Appearance",
-            body: "Choose a theme. The change is applied immediately and remembered for the next \
-                   launch."
-                .to_string(),
+            title: crate::i18n::tr("Settings: Appearance"),
+            body: crate::i18n::tr_template(
+                "Choose a theme. The change is applied immediately and remembered for the next \
+                   launch.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::SettingsPerformance,
-            title: "Settings: Performance",
-            body: "Turn animations off on older PCs: screens open instantly and the log updates \
-                   without the typing effect."
-                .to_string(),
+            title: crate::i18n::tr("Settings: Performance"),
+            body: crate::i18n::tr(
+                "Turn animations off on older PCs: screens open instantly and the log updates \
+                   without the typing effect.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::SettingsTabs,
-            title: "Settings: Tabs",
-            body:
+            title: crate::i18n::tr("Settings: Tabs"),
+            body: crate::i18n::tr_template(
                 "Reorder tabs with the arrows, hide tabs with Show, and optionally order tabs by \
                    how often you press their main action. Usage counts apply from the next launch \
                    so tabs never move while you work. Reset restores the default order with \
-                   Capture & Back up first and UnpackPMA last."
-                    .to_string(),
+                   Capture & Back up first and UnpackPMA last.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::SettingsProtection,
-            title: "Settings: Protection",
-            body: "Turn real-time protection and automatic blocking on or off. The monitor starts \
+            title: crate::i18n::tr("Settings: Protection"),
+            body: crate::i18n::tr_template(
+                "Turn real-time protection and automatic blocking on or off. The monitor starts \
                    with PUSA when enabled, and only touches suspicious sources outside Windows \
-                   and Program Files."
-                .to_string(),
+                   and Program Files.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::SettingsUpdates,
-            title: "Settings: Updates",
-            body: "PUSA can check GitHub automatically at startup and ask whether to update. You \
+            title: crate::i18n::tr("Settings: Updates"),
+            body: crate::i18n::tr_template(
+                "PUSA can check GitHub automatically at startup and ask whether to update. You \
                    can also check manually here at any time; settings and backups are kept during \
-                   an in-place update."
-                .to_string(),
+                   an in-place update.",
+            )
+            .to_string(),
         });
         steps.push(HintStep {
             key: HintKey::SettingsHints,
-            title: "Settings: Guided hints",
-            body:
+            title: crate::i18n::tr("Settings: Guided hints"),
+            body: crate::i18n::tr_template(
                 "This tour runs only on first launch. Clear Show guided hints to turn hints off, \
-                   or press Replay guided hints to see it again."
-                    .to_string(),
+                   or press Replay guided hints to see it again.",
+            )
+            .to_string(),
         });
         if self.visible_features().contains(&Feature::Protection) {
             steps.push(HintStep {
                 key: HintKey::ProtectionMonitor,
-                title: "Protection: Real-time monitor",
-                body: "Watch running processes for core Windows processes launching command or \
+                title: crate::i18n::tr("Protection: Real-time monitor"),
+                body: crate::i18n::tr_template(
+                    "Watch running processes for core Windows processes launching command or \
                        script hosts, suspicious modules loaded into explorer.exe/lsass.exe and \
                        similar processes (injection or keylogger hooks), and new Run/RunOnce or \
                        Startup-folder entries. Automatic blocking quarantines the source and \
-                       removes the persistence entry."
-                    .to_string(),
+                       removes the persistence entry.",
+                )
+                .to_string(),
             });
             steps.push(HintStep {
                 key: HintKey::ProtectionQuickScan,
-                title: "Protection: Quick scan",
-                body: "Scans Downloads, Desktop, Documents, Temp, per-user programs and Startup \
-                       folders with offline heuristics. Nothing is uploaded."
-                    .to_string(),
+                title: crate::i18n::tr("Protection: Quick scan"),
+                body: crate::i18n::tr_template(
+                    "Scans Downloads, Desktop, Documents, Temp, per-user programs and Startup \
+                       folders with offline heuristics. Nothing is uploaded.",
+                )
+                .to_string(),
             });
             steps.push(HintStep {
                 key: HintKey::ProtectionScanFolder,
-                title: "Protection: Scan folder",
-                body: "Run the same heuristic analysis on any folder or drive you choose."
-                    .to_string(),
+                title: crate::i18n::tr("Protection: Scan folder"),
+                body: crate::i18n::tr_template(
+                    "Run the same heuristic analysis on any folder or drive you choose.",
+                )
+                .to_string(),
             });
             steps.push(HintStep {
                 key: HintKey::ProtectionFindings,
-                title: "Protection: Scan results",
-                body:
+                title: crate::i18n::tr("Protection: Scan results"),
+                body: crate::i18n::tr_template(
                     "Suspicious files are listed with a severity, score and reasons. Select rows \
                        to quarantine (reversible) or delete them (permanent). Hover a file name to \
-                       read every indicator behind its score."
-                        .to_string(),
+                       read every indicator behind its score.",
+                )
+                .to_string(),
             });
             steps.push(HintStep {
                 key: HintKey::ProtectionAlerts,
-                title: "Protection: Real-time alerts",
-                body:
+                title: crate::i18n::tr("Protection: Real-time alerts"),
+                body: crate::i18n::tr_template(
                     "Alerts show what the monitor detected while PUSA was running. BLOCKED means \
                        the source was stopped, quarantined, scheduled for deletion on restart, or \
-                       removed from startup."
-                        .to_string(),
+                       removed from startup.",
+                )
+                .to_string(),
             });
             steps.push(HintStep {
                 key: HintKey::ProtectionQuarantine,
-                title: "Protection: Quarantine",
-                body: "Quarantine keeps a suspicious file safely with its original path and \
+                title: crate::i18n::tr("Protection: Quarantine"),
+                body: crate::i18n::tr_template(
+                    "Quarantine keeps a suspicious file safely with its original path and \
                        indicators. Restore puts it back; Delete permanently removes the stored \
-                       copy. Quarantined files are never executed."
-                    .to_string(),
+                       copy. Quarantined files are never executed.",
+                )
+                .to_string(),
             });
             steps.push(HintStep {
                 key: HintKey::ProtectionGuidance,
-                title: "Protection: Remediation guidance",
-                body: "Step-by-step advice if something was found: disconnect from the internet, \
+                title: crate::i18n::tr("Protection: Remediation guidance"),
+                body: crate::i18n::tr_template(
+                    "Step-by-step advice if something was found: disconnect from the internet, \
                        quarantine or delete the file, restart and rescan, check startup entries, \
                        run a full Microsoft Defender scan, and what to do when a file cannot be \
-                       deleted."
-                    .to_string(),
+                       deleted.",
+                )
+                .to_string(),
             });
         }
         steps
@@ -2640,7 +2916,7 @@ impl PusaApp {
                                     ui,
                                     true,
                                     None,
-                                    egui::Button::new("Back").small(),
+                                    egui::Button::new(crate::i18n::tr("Back")).small(),
                                 )
                                 .clicked()
                             {
@@ -2650,13 +2926,17 @@ impl PusaApp {
                                 ui,
                                 true,
                                 None,
-                                egui::Button::new("Skip tour").small(),
+                                egui::Button::new(crate::i18n::tr("Skip tour")).small(),
                             )
                             .clicked()
                             {
                                 skip = true;
                             }
-                            let next_label = if index + 1 < total { "Next" } else { "Finish" };
+                            let next_label = if index + 1 < total {
+                                crate::i18n::tr("Next")
+                            } else {
+                                crate::i18n::tr("Finish")
+                            };
                             if primary_button(ui, true, next_label).clicked() {
                                 next = true;
                             }
@@ -2689,12 +2969,15 @@ impl PusaApp {
             return;
         }
         self.leftover_busy = true;
-        self.leftover_status = format!("Cleaning {} leftover item(s)...", selected.len());
+        self.leftover_status = crate::i18n::trf(
+            "Cleaning {} leftover item(s)...",
+            &[&selected.len().to_string()],
+        );
         self.write_log_for(
             Feature::Leftovers,
-            &format!(
+            &crate::i18n::trf(
                 "==== Cleanup started: {} leftover item(s) ====",
-                selected.len()
+                &[&selected.len().to_string()],
             ),
         );
         let tx = self.tx.clone();
@@ -2705,13 +2988,19 @@ impl PusaApp {
         });
     }
 
-    fn set_apps(&mut self, apps: Vec<AppInfo>) {
+    fn set_apps(&mut self, apps: Vec<AppInfo>, log_result: bool) {
         self.apps = apps;
         // Icons are keyed by application, not by row index, so they survive a
         // refresh without being extracted and uploaded again.
         self.selected = None;
         self.b3_selected.clear();
         self.rebuild_filter();
+        if !log_result {
+            // A background scan for another tab refreshes the shared list but
+            // must not keep appending identical "Loaded ..." lines to the
+            // Capture & Back up log every time that other tab refreshes.
+            return;
+        }
         let total = self.apps.len();
         let installed = self
             .apps
@@ -2720,11 +3009,13 @@ impl PusaApp {
             .count();
         self.write_log_for(
             Feature::CaptureBackup,
-            &format!(
+            &crate::i18n::trf(
                 "Loaded {} application(s): {} installed, {} system component(s).",
-                total,
-                installed,
-                total - installed
+                &[
+                    &total.to_string(),
+                    &installed.to_string(),
+                    &(total - installed).to_string(),
+                ],
             ),
         );
     }
@@ -2750,9 +3041,11 @@ impl PusaApp {
         self.selected = Some(idx);
         let a = self.apps[idx].clone();
         self.t2_app = a.name.clone();
-        // Captured setups go to the Desktop by default. Browse... can still
-        // choose another folder for the current capture.
-        self.t2_out = desktop_dir();
+        // Captured setups go to the Desktop by default every time, unless the
+        // user manually typed or browsed to an output folder.
+        if !self.t2_out_manual {
+            self.t2_out = desktop_dir();
+        }
         let folder = capture::guess_install_folder(&a);
         self.t2_folder = folder.clone();
         let low = folder.to_lowercase();
@@ -2826,7 +3119,10 @@ impl PusaApp {
     fn run_repack(&mut self) {
         let packed = self.t1_in.trim().to_string();
         if packed.is_empty() || !Path::new(&packed).is_file() {
-            self.log_error("Error", "Choose a valid setup file first.");
+            self.log_error(
+                crate::i18n::tr("Error"),
+                crate::i18n::tr("Choose a valid setup file first."),
+            );
             return;
         }
         let app = if self.t1_app.trim().is_empty() {
@@ -2840,8 +3136,8 @@ impl PusaApp {
         self.remember_output_dir(&out_text);
         core::ensure_dir(&out_dir);
         self.t1_busy = true;
-        self.t1_status = "Working...".to_string();
-        self.write_log("==== Repack job started ====");
+        self.t1_status = crate::i18n::tr("Working...").to_string();
+        self.write_log(crate::i18n::tr("==== Repack job started ===="));
 
         let log = self.log_sink_for(Feature::UnpackPma);
         let tx = self.tx.clone();
@@ -2851,11 +3147,16 @@ impl PusaApp {
             let packed = PathBuf::from(packed);
             let result =
                 unpack::repack_packed_installer(&packed, &out_exe, Some(&app), &scope, &log);
+            let result = if progress::cancelled() {
+                Err(progress::CANCELLED.to_string())
+            } else {
+                result
+            };
             progress::finish("repack");
             let open = result.as_ref().ok().map(PathBuf::from);
             let _ = tx.send(Msg::Done {
                 feature: Feature::UnpackPma,
-                error_title: "Repack failed",
+                error_title: crate::i18n::tr("Repack failed"),
                 result,
                 open,
             });
@@ -2864,7 +3165,10 @@ impl PusaApp {
 
     fn run_capture(&mut self) {
         let Some(idx) = self.selected else {
-            self.log_error("Error", "Select an installed application first.");
+            self.log_error(
+                crate::i18n::tr("Error"),
+                crate::i18n::tr("Select an installed application first."),
+            );
             return;
         };
         let a = self.apps[idx].clone();
@@ -2899,7 +3203,10 @@ impl PusaApp {
         let scope = self.t2_scope.clone();
 
         self.t2_busy = true;
-        self.write_log(&format!("==== Capture job started: {} ====", app));
+        self.write_log(&crate::i18n::trf(
+            "==== Capture job started: {} ====",
+            &[&app],
+        ));
 
         let log = self.log_sink_for(Feature::CaptureBackup);
         let tx = self.tx.clone();
@@ -2923,11 +3230,16 @@ impl PusaApp {
                 install_folder,
                 use_reg,
             );
+            let result = if progress::cancelled() {
+                Err(progress::CANCELLED.to_string())
+            } else {
+                result
+            };
             progress::finish("capture");
             let open = result.as_ref().ok().map(PathBuf::from);
             let _ = tx.send(Msg::Done {
                 feature: Feature::CaptureBackup,
-                error_title: "Capture failed",
+                error_title: crate::i18n::tr("Capture failed"),
                 result,
                 open,
             });
@@ -2947,11 +3259,11 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                self.headline(ui, "Protection");
+                self.headline(ui, crate::i18n::tr("Protection"));
                 ui.label(
-                    "Offline malware protection: heuristic file scanning, real-time behavioural \
+                    crate::i18n::tr("Offline malware protection: heuristic file scanning, real-time behavioural \
                      monitoring and quarantine. PUSA does not upload files or rely on cloud \
-                     signatures; every result explains the local indicators behind it.",
+                     signatures; every result explains the local indicators behind it."),
                 );
                 ui.add_space(4.0);
 
@@ -2964,28 +3276,31 @@ impl PusaApp {
                         let (color, text) = if self.prot_monitor_on {
                             (
                                 egui::Color32::from_rgb(0, 150, 80),
-                                "Real-time protection: ON",
+                                crate::i18n::tr("Real-time protection: ON"),
                             )
                         } else {
-                            (ui.visuals().weak_text_color(), "Real-time protection: OFF")
+                            (ui.visuals().weak_text_color(), crate::i18n::tr("Real-time protection: OFF"))
                         };
                         ui.label(egui::RichText::new(text).strong().color(color));
                         let label = if self.prot_monitor_on {
-                            "Turn off"
+                            crate::i18n::tr("Turn off")
                         } else {
-                            "Turn on"
+                            crate::i18n::tr("Turn on")
                         };
                         if animated_button(ui, true, None, egui::Button::new(label)).clicked() {
                             toggle_monitor = true;
                         }
                         ui.add_space(8.0);
-                        ui.label(format!("Alerts this session: {}", self.prot_alerts.len()));
+                        ui.label(crate::i18n::trf(
+                            "Alerts this session: {}",
+                            &[self.prot_alerts.len().to_string().as_str()],
+                        ));
                     });
                     ui.horizontal(|ui| {
                         if ui
                             .checkbox(
                                 &mut self.prot_auto_block,
-                                "Block & quarantine threats automatically",
+                                crate::i18n::tr("Block & quarantine threats automatically"),
                             )
                             .changed()
                         {
@@ -2993,8 +3308,8 @@ impl PusaApp {
                         }
                         ui.label(
                             egui::RichText::new(
-                                "Only High/Medium findings outside Windows and Program Files are \
-                                 touched.",
+                                crate::i18n::tr("Only High/Medium findings outside Windows and Program Files are \
+                                 touched."),
                             )
                             .small()
                             .color(ui.visuals().weak_text_color()),
@@ -3002,10 +3317,10 @@ impl PusaApp {
                     });
                     ui.label(
                         egui::RichText::new(
-                            "Watches for core Windows processes launching command/script hosts, \
+                            crate::i18n::tr("Watches for core Windows processes launching command/script hosts, \
                              suspicious modules loaded into explorer.exe/lsass.exe/etc. (code \
                              injection, keylogger hooks) and new Run/RunOnce or Startup-folder \
-                             entries.",
+                             entries."),
                         )
                         .small()
                         .color(ui.visuals().weak_text_color()),
@@ -3031,15 +3346,15 @@ impl PusaApp {
                         ui,
                         !self.prot_scanning,
                         None,
-                        egui::Button::new("Quick scan"),
+                        egui::Button::new(crate::i18n::tr("Quick scan")),
                     );
                     self.hint_rects
                         .insert(HintKey::ProtectionQuickScan, quick.rect);
                     if quick
-                        .on_hover_text(
+                        .on_hover_text(crate::i18n::tr(
                             "Scan Downloads, Desktop, Documents, Temp, per-user programs and \
-                             Startup folders with offline heuristics.",
-                        )
+                             Startup folders with offline heuristics. Nothing is uploaded.",
+                        ))
                         .clicked()
                     {
                         quick_scan = true;
@@ -3048,27 +3363,27 @@ impl PusaApp {
                         ui,
                         !self.prot_scanning,
                         None,
-                        egui::Button::new("Scan folder..."),
+                        egui::Button::new(crate::i18n::tr("Scan folder...")),
                     );
                     self.hint_rects
                         .insert(HintKey::ProtectionScanFolder, folder.rect);
                     if folder
                         .on_hover_text(
-                            "Pick any folder or drive to scan with the offline heuristics.",
+                            crate::i18n::tr("Pick any folder or drive to scan with the offline heuristics."),
                         )
                         .clicked()
                     {
                         pick_folder = true;
                     }
                     if self.prot_scanning {
-                        if animated_button(ui, true, None, egui::Button::new("Stop scan")).clicked()
+                        if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Stop scan"))).clicked()
                         {
                             stop_scan = true;
                         }
                         ui.spinner();
-                        ui.label(format!(
+                        ui.label(crate::i18n::trf(
                             "{} file(s) scanned",
-                            self.prot_scan_counter.load(Ordering::Relaxed)
+                            &[self.prot_scan_counter.load(Ordering::Relaxed).to_string().as_str()],
                         ));
                     } else {
                         let high = self
@@ -3076,11 +3391,13 @@ impl PusaApp {
                             .iter()
                             .filter(|finding| finding.severity == Severity::High)
                             .count();
-                        ui.label(format!(
+                        ui.label(crate::i18n::trf(
                             "{} finding(s) · {} high risk · {} quarantined",
-                            self.prot_findings.len(),
-                            high,
-                            self.prot_quarantine.len()
+                            &[
+                                self.prot_findings.len().to_string().as_str(),
+                                high.to_string().as_str(),
+                                self.prot_quarantine.len().to_string().as_str(),
+                            ],
                         ));
                     }
                 });
@@ -3090,7 +3407,7 @@ impl PusaApp {
                 }
                 if pick_folder {
                     let mut dialog =
-                        rfd::FileDialog::new().set_title("Choose a folder to scan for malware");
+                        rfd::FileDialog::new().set_title(crate::i18n::tr("Choose a folder to scan for malware"));
                     if let Some(dir) = self.picker_dir() {
                         dialog = dialog.set_directory(dir);
                     }
@@ -3101,7 +3418,7 @@ impl PusaApp {
                 }
                 if stop_scan {
                     self.prot_cancel.store(true, Ordering::Relaxed);
-                    self.prot_status = "Stopping scan...".to_string();
+                    self.prot_status = crate::i18n::tr("Stopping scan...").to_string();
                 }
                 if !self.prot_status.is_empty() {
                     ui.label(
@@ -3139,9 +3456,9 @@ impl PusaApp {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!(
+                                    egui::RichText::new(crate::i18n::trf(
                                         "Scan results ({})",
-                                        self.prot_findings.len()
+                                        &[self.prot_findings.len().to_string().as_str()],
                                     ))
                                     .strong()
                                     .color(heading),
@@ -3151,7 +3468,7 @@ impl PusaApp {
                                         ui,
                                         true,
                                         None,
-                                        egui::Button::new("Select all").small(),
+                                        egui::Button::new(crate::i18n::tr("Select all")).small(),
                                     )
                                     .clicked()
                                     {
@@ -3161,7 +3478,7 @@ impl PusaApp {
                                         ui,
                                         !self.prot_selected.is_empty(),
                                         None,
-                                        egui::Button::new("Clear").small(),
+                                        egui::Button::new(crate::i18n::tr("Clear")).small(),
                                     )
                                     .clicked()
                                     {
@@ -3172,16 +3489,16 @@ impl PusaApp {
                                         ui,
                                         selected_count > 0 && !self.prot_scanning,
                                         None,
-                                        egui::Button::new(format!(
+                                        egui::Button::new(crate::i18n::trf(
                                             "Quarantine selected ({})",
-                                            selected_count
+                                            &[selected_count.to_string().as_str()],
                                         ))
                                         .small(),
                                     )
-                                    .on_hover_text(
+                                    .on_hover_text(crate::i18n::tr(
                                         "Move the selected files into the quarantine folder. \
                                          Quarantine is reversible.",
-                                    )
+                                    ))
                                     .clicked()
                                     {
                                         quarantine_selected =
@@ -3191,16 +3508,16 @@ impl PusaApp {
                                         ui,
                                         selected_count > 0 && !self.prot_scanning,
                                         None,
-                                        egui::Button::new(format!(
+                                        egui::Button::new(crate::i18n::trf(
                                             "Delete selected ({})",
-                                            selected_count
+                                            &[selected_count.to_string().as_str()],
                                         ))
                                         .small(),
                                     )
-                                    .on_hover_text(
+                                    .on_hover_text(crate::i18n::tr(
                                         "Permanently delete the selected files. Locked files are \
                                          scheduled for deletion at the next restart.",
-                                    )
+                                    ))
                                     .clicked()
                                     {
                                         delete_selected =
@@ -3211,11 +3528,15 @@ impl PusaApp {
                             if self.prot_findings.is_empty() {
                                 ui.label(
                                     egui::RichText::new(if self.prot_scanning {
-                                        "Scanning... suspicious files will appear here as they \
-                                         are found."
+                                        crate::i18n::tr(
+                                            "Scanning... suspicious files will appear here as they \
+                                             are found.",
+                                        )
                                     } else {
-                                        "No suspicious files detected yet. Run a Quick scan, or \
-                                         choose a folder to analyse."
+                                        crate::i18n::tr(
+                                            "No suspicious files detected yet. Run a Quick scan, or \
+                                             choose a folder to analyse.",
+                                        )
                                     })
                                     .small()
                                     .color(weak),
@@ -3240,7 +3561,7 @@ impl PusaApp {
                                                     }
                                                 }
                                                 ui.label(
-                                                    egui::RichText::new(finding.severity.short())
+                                                    egui::RichText::new(crate::i18n::tr(finding.severity.short()))
                                                         .strong()
                                                         .color(severity_color(
                                                             finding.severity,
@@ -3249,9 +3570,9 @@ impl PusaApp {
                                                 );
                                                 ui.add_sized(
                                                     [46.0, 18.0],
-                                                    egui::Label::new(format!(
+                                                    egui::Label::new(crate::i18n::trf(
                                                         "{} pts",
-                                                        finding.score
+                                                        &[finding.score.to_string().as_str()],
                                                     )),
                                                 );
                                                 let name = finding
@@ -3261,6 +3582,16 @@ impl PusaApp {
                                                     .unwrap_or_else(|| {
                                                         finding.path.display().to_string()
                                                     });
+                                                let kind =
+                                                    crate::i18n::tr_generated(&finding.kind);
+                                                let reasons = finding
+                                                    .reasons
+                                                    .iter()
+                                                    .map(|reason| {
+                                                        crate::i18n::tr_generated(reason)
+                                                    })
+                                                    .collect::<Vec<_>>()
+                                                    .join("\n- ");
                                                 ui.add_sized(
                                                     [220.0, 18.0],
                                                     egui::Label::new(
@@ -3268,22 +3599,23 @@ impl PusaApp {
                                                     )
                                                     .truncate(),
                                                 )
-                                                .on_hover_text(format!(
-                                                    "{}\n{} bytes · {}\nFingerprint: {}\n\n\
-                                                     Indicators:\n- {}",
-                                                    finding.path.display(),
-                                                    finding.size,
-                                                    finding.kind,
-                                                    finding.hash,
-                                                    finding.reasons.join("\n- ")
+                                                .on_hover_text(crate::i18n::trf(
+                                                    "{}\n{} bytes · {}\nFingerprint: {}\n\nIndicators:\n- {}",
+                                                    &[
+                                                        &finding.path.display().to_string(),
+                                                        &finding.size.to_string(),
+                                                        &kind,
+                                                        &finding.hash,
+                                                        &reasons,
+                                                    ],
                                                 ));
                                                 if animated_button(
                                                     ui,
                                                     true,
                                                     None,
-                                                    egui::Button::new("Quarantine").small(),
+                                                    egui::Button::new(crate::i18n::tr("Quarantine")).small(),
                                                 )
-                                                .on_hover_text("Move this file to quarantine.")
+                                                .on_hover_text(crate::i18n::tr("Move this file to quarantine."))
                                                 .clicked()
                                                 {
                                                     row_quarantine = Some(finding.path.clone());
@@ -3292,12 +3624,12 @@ impl PusaApp {
                                                     ui,
                                                     true,
                                                     None,
-                                                    egui::Button::new("Delete").small(),
+                                                    egui::Button::new(crate::i18n::tr("Delete")).small(),
                                                 )
-                                                .on_hover_text(
+                                                .on_hover_text(crate::i18n::tr(
                                                     "Permanently delete this file (asks for \
                                                      confirmation).",
-                                                )
+                                                ))
                                                 .clicked()
                                                 {
                                                     row_delete = Some(finding.path.clone());
@@ -3306,13 +3638,13 @@ impl PusaApp {
                                                     ui,
                                                     self.prot_inspecting.is_none(),
                                                     None,
-                                                    egui::Button::new("Inspect...").small(),
+                                                    egui::Button::new(crate::i18n::tr("Inspect...")).small(),
                                                 )
-                                                .on_hover_text(
+                                                .on_hover_text(crate::i18n::tr(
                                                     "Explain this file in detail. PUSA asks \
                                                      for your permission before running the \
                                                      detailed inspection.",
-                                                )
+                                                ))
                                                 .clicked()
                                                 {
                                                     row_inspect = Some(finding.path.clone());
@@ -3321,9 +3653,9 @@ impl PusaApp {
                                                     ui,
                                                     true,
                                                     None,
-                                                    egui::Button::new("Folder").small(),
+                                                    egui::Button::new(crate::i18n::tr("Folder")).small(),
                                                 )
-                                                .on_hover_text("Open the containing folder")
+                                                .on_hover_text(crate::i18n::tr("Open the containing folder"))
                                                 .clicked()
                                                 {
                                                     row_open = Some(finding.path.clone());
@@ -3334,7 +3666,7 @@ impl PusaApp {
                                                     egui::Label::new(
                                                         egui::RichText::new(format!(
                                                             "     {}",
-                                                            first
+                                                            crate::i18n::tr_generated(first)
                                                         ))
                                                         .small()
                                                         .color(weak),
@@ -3356,9 +3688,9 @@ impl PusaApp {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!(
+                                    egui::RichText::new(crate::i18n::trf(
                                         "Real-time alerts ({})",
-                                        self.prot_alerts.len()
+                                        &[self.prot_alerts.len().to_string().as_str()],
                                     ))
                                     .strong()
                                     .color(heading),
@@ -3367,7 +3699,7 @@ impl PusaApp {
                                     ui,
                                     !self.prot_alerts.is_empty(),
                                     None,
-                                    egui::Button::new("Clear alerts").small(),
+                                    egui::Button::new(crate::i18n::tr("Clear alerts")).small(),
                                 )
                                 .clicked()
                                 {
@@ -3377,11 +3709,15 @@ impl PusaApp {
                             if self.prot_alerts.is_empty() {
                                 ui.label(
                                     egui::RichText::new(if self.prot_monitor_on {
-                                        "Monitoring is active. No suspicious behaviour detected in \
-                                         this session."
+                                        crate::i18n::tr(
+                                            "Monitoring is active. No suspicious behaviour detected in \
+                                             this session.",
+                                        )
                                     } else {
-                                        "Real-time protection is off. Turn it on to monitor \
-                                         processes, injected modules and startup changes."
+                                        crate::i18n::tr(
+                                            "Real-time protection is off. Turn it on to monitor \
+                                             processes, injected modules and startup changes.",
+                                        )
                                     })
                                     .small()
                                     .color(weak),
@@ -3395,7 +3731,7 @@ impl PusaApp {
                                         for alert in self.prot_alerts.iter().rev().take(60) {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(alert.severity.short())
+                                                    egui::RichText::new(crate::i18n::tr(alert.severity.short()))
                                                         .strong()
                                                         .color(severity_color(
                                                             alert.severity,
@@ -3403,16 +3739,19 @@ impl PusaApp {
                                                         )),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new(alert.kind.label())
+                                                    egui::RichText::new(crate::i18n::tr(alert.kind.label()))
                                                         .small()
                                                         .color(weak),
                                                 );
                                                 ui.label(
-                                                    egui::RichText::new(&alert.title).strong(),
+                                                    egui::RichText::new(
+                                                        crate::i18n::tr_generated(&alert.title),
+                                                    )
+                                                    .strong(),
                                                 );
                                                 if alert.blocked {
                                                     ui.label(
-                                                        egui::RichText::new("BLOCKED")
+                                                        egui::RichText::new(crate::i18n::tr("BLOCKED"))
                                                             .small()
                                                             .strong()
                                                             .color(egui::Color32::from_rgb(
@@ -3422,17 +3761,20 @@ impl PusaApp {
                                                 }
                                             });
                                             ui.label(
-                                                egui::RichText::new(format!(
+                                                egui::RichText::new(crate::i18n::trf(
                                                     "{} · {}",
-                                                    alert.when, alert.detail
+                                                    &[
+                                                        &alert.when,
+                                                        &crate::i18n::tr_generated(&alert.detail),
+                                                    ],
                                                 ))
                                                 .small(),
                                             );
                                             if let Some(source) = &alert.source {
                                                 ui.label(
-                                                    egui::RichText::new(format!(
+                                                    egui::RichText::new(crate::i18n::trf(
                                                         "Source: {}",
-                                                        source.display()
+                                                        &[&source.display().to_string()],
                                                     ))
                                                     .small()
                                                     .color(weak),
@@ -3440,9 +3782,11 @@ impl PusaApp {
                                             }
                                             if alert.blocked && !alert.blocked_note.is_empty() {
                                                 ui.label(
-                                                    egui::RichText::new(format!(
+                                                    egui::RichText::new(crate::i18n::trf(
                                                         "Action: {}",
-                                                        alert.blocked_note
+                                                        &[&crate::i18n::tr_generated(
+                                                            &alert.blocked_note
+                                                        )],
                                                     ))
                                                     .small()
                                                     .color(egui::Color32::from_rgb(0, 150, 80)),
@@ -3463,25 +3807,25 @@ impl PusaApp {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new(format!(
+                                    egui::RichText::new(crate::i18n::trf(
                                         "Quarantine ({})",
-                                        self.prot_quarantine.len()
+                                        &[self.prot_quarantine.len().to_string().as_str()],
                                     ))
                                     .strong()
                                     .color(heading),
                                 );
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(crate::i18n::tr(
                                         "Quarantined files are stored with a .quarantine \
                                          extension and are never executed.",
-                                    )
+                                    ))
                                     .small()
                                     .color(weak),
                                 );
                             });
                             if self.prot_quarantine.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("Quarantine is empty.")
+                                    egui::RichText::new(crate::i18n::tr("Quarantine is empty."))
                                         .small()
                                         .color(weak),
                                 );
@@ -3494,7 +3838,7 @@ impl PusaApp {
                                         for entry in &self.prot_quarantine {
                                             ui.horizontal(|ui| {
                                                 ui.label(
-                                                    egui::RichText::new(entry.severity.short())
+                                                    egui::RichText::new(crate::i18n::tr(entry.severity.short()))
                                                         .strong()
                                                         .color(severity_color(
                                                             entry.severity,
@@ -3508,13 +3852,14 @@ impl PusaApp {
                                                     )
                                                     .truncate(),
                                                 )
-                                                .on_hover_text(format!(
-                                                    "Original path: {}\nQuarantined: {}\n\
-                                                     Fingerprint: {}\nIndicators:\n- {}",
-                                                    entry.original,
-                                                    entry.quarantined_at,
-                                                    entry.hash,
-                                                    entry.reasons.join("\n- ")
+                                                .on_hover_text(crate::i18n::trf(
+                                                    "Original path: {}\nQuarantined: {}\nFingerprint: {}\nIndicators:\n- {}",
+                                                    &[
+                                                        &entry.original,
+                                                        &entry.quarantined_at,
+                                                        &entry.hash,
+                                                        &entry.reasons.join("\n- "),
+                                                    ],
                                                 ));
                                                 ui.label(
                                                     egui::RichText::new(&entry.quarantined_at)
@@ -3525,10 +3870,10 @@ impl PusaApp {
                                                     ui,
                                                     true,
                                                     None,
-                                                    egui::Button::new("Restore").small(),
+                                                    egui::Button::new(crate::i18n::tr("Restore")).small(),
                                                 )
                                                 .on_hover_text(
-                                                    "Put the file back at its original path",
+                                                    crate::i18n::tr("Put the file back at its original path"),
                                                 )
                                                 .clicked()
                                                 {
@@ -3538,9 +3883,9 @@ impl PusaApp {
                                                     ui,
                                                     true,
                                                     None,
-                                                    egui::Button::new("Delete permanently").small(),
+                                                    egui::Button::new(crate::i18n::tr("Delete permanently")).small(),
                                                 )
-                                                .on_hover_text("Remove the stored copy forever")
+                                                .on_hover_text(crate::i18n::tr("Remove the stored copy forever"))
                                                 .clicked()
                                                 {
                                                     delete_q_id = Some(entry.id.clone());
@@ -3557,7 +3902,7 @@ impl PusaApp {
                         // ---- Remediation guidance ----
                         let guidance = egui::CollapsingHeader::new(
                             egui::RichText::new(
-                                "Remediation guidance: what to do if something was found",
+                                crate::i18n::tr("Remediation guidance: what to do if something was found"),
                             )
                             .strong()
                             .color(heading),
@@ -3568,7 +3913,11 @@ impl PusaApp {
                         )
                         .show(ui, |ui| {
                             for (index, line) in REMEDIATION_STEPS.iter().enumerate() {
-                                ui.label(format!("{}. {}", index + 1, line));
+                                ui.label(format!(
+                                    "{}. {}",
+                                    index + 1,
+                                    crate::i18n::tr_template(line)
+                                ));
                                 ui.add_space(2.0);
                             }
                         });
@@ -3613,7 +3962,7 @@ impl PusaApp {
                 if let Some(path) = row_open {
                     let folder = path.parent().unwrap_or(&path).to_path_buf();
                     if let Err(e) = shell_open::open_explorer(&folder) {
-                        self.write_log_for(Feature::Protection, &format!("ERROR: {}", e));
+                        self.write_log_for(Feature::Protection, &crate::i18n::trf("ERROR: {}", &[&e.to_string()]));
                     }
                 }
                 if !quarantine_selected.is_empty() {
@@ -3653,15 +4002,15 @@ impl PusaApp {
                 egui::Modal::new(egui::Id::unique("protection_delete_confirm")).show(ctx, |ui| {
                     ui.set_width(480.0);
                     ui.label(
-                        egui::RichText::new("Delete selected files permanently?")
+                        egui::RichText::new(crate::i18n::tr("Delete selected files permanently?"))
                             .size(18.0)
                             .strong()
                             .color(theme::heading_color(self.theme)),
                     );
                     ui.add_space(6.0);
-                    ui.label(format!(
+                    ui.label(crate::i18n::trf(
                         "This permanently removes {} file(s):",
-                        pending.len()
+                        &[pending.len().to_string().as_str()],
                     ));
                     for path in pending.iter().take(6) {
                         ui.label(
@@ -3672,22 +4021,38 @@ impl PusaApp {
                     }
                     if pending.len() > 6 {
                         ui.label(
-                            egui::RichText::new(format!("... and {} more", pending.len() - 6))
-                                .small(),
+                            egui::RichText::new(crate::i18n::trf(
+                                "... and {} more",
+                                &[(pending.len() - 6).to_string().as_str()],
+                            ))
+                            .small(),
                         );
                     }
                     ui.add_space(6.0);
-                    ui.label(
+                    ui.label(crate::i18n::tr(
                         "Permanent deletion cannot be undone. Use Quarantine instead if you are \
                          not sure. Files that are in use are scheduled for deletion at the next \
                          Windows restart.",
-                    );
+                    ));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new(crate::i18n::tr("Cancel")),
+                        )
+                        .clicked()
+                        {
                             close = true;
                         }
-                        if primary_button(ui, !pending.is_empty(), "Delete permanently").clicked() {
+                        if primary_button(
+                            ui,
+                            !pending.is_empty(),
+                            crate::i18n::tr("Delete permanently"),
+                        )
+                        .clicked()
+                        {
                             confirm = true;
                         }
                     });
@@ -3716,25 +4081,37 @@ impl PusaApp {
                 .show(ctx, |ui| {
                     ui.set_width(460.0);
                     ui.label(
-                        egui::RichText::new("Delete quarantined copy permanently?")
-                            .size(18.0)
-                            .strong()
-                            .color(theme::heading_color(self.theme)),
+                        egui::RichText::new(crate::i18n::tr(
+                            "Delete quarantined copy permanently?",
+                        ))
+                        .size(18.0)
+                        .strong()
+                        .color(theme::heading_color(self.theme)),
                     );
                     ui.add_space(6.0);
                     if let Some(entry) = &entry {
-                        ui.label(format!(
+                        ui.label(crate::i18n::trf(
                             "{} (original path: {})",
-                            entry.name, entry.original
+                            &[&entry.name, &entry.original],
                         ));
                     }
-                    ui.label("This cannot be undone. The file will not be restored.");
+                    ui.label(crate::i18n::tr(
+                        "This cannot be undone. The file will not be restored.",
+                    ));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new(crate::i18n::tr("Cancel")),
+                        )
+                        .clicked()
+                        {
                             close = true;
                         }
-                        if primary_button(ui, true, "Delete permanently").clicked() {
+                        if primary_button(ui, true, crate::i18n::tr("Delete permanently")).clicked()
+                        {
                             confirm = true;
                         }
                     });
@@ -3762,19 +4139,29 @@ impl PusaApp {
                 egui::Modal::new(egui::Id::unique("protection_inspect_consent")).show(ctx, |ui| {
                     ui.set_width(540.0);
                     ui.label(
-                        egui::RichText::new("Inspect this file in detail?")
+                        egui::RichText::new(crate::i18n::tr("Inspect this file in detail?"))
                             .size(18.0)
                             .strong()
                             .color(theme::heading_color(self.theme)),
                     );
                     ui.add_space(6.0);
-                    ui.label("PUSA will read this file locally and build a report with:");
+                    ui.label(crate::i18n::tr(
+                        "PUSA will read this file locally and build a report with:",
+                    ));
                     for line in [
-                        "File metadata, attributes and SHA-256/FNV fingerprints",
-                        "Version information and local Authenticode signature status",
-                        "PE sections, imports and embedded command strings (for executables)",
-                        "Script lines that match the offline heuristics (for scripts)",
-                        "The indicators behind the current finding and what they mean",
+                        crate::i18n::tr("File metadata, attributes and SHA-256/FNV fingerprints"),
+                        crate::i18n::tr(
+                            "Version information and local Authenticode signature status",
+                        ),
+                        crate::i18n::tr(
+                            "PE sections, imports and embedded command strings (for executables)",
+                        ),
+                        crate::i18n::tr(
+                            "Script lines that match the offline heuristics (for scripts)",
+                        ),
+                        crate::i18n::tr(
+                            "The indicators behind the current finding and what they mean",
+                        ),
                     ] {
                         ui.label(format!("  - {}", line));
                     }
@@ -3785,16 +4172,23 @@ impl PusaApp {
                             .monospace(),
                     );
                     ui.add_space(4.0);
-                    ui.label(
+                    ui.label(crate::i18n::tr(
                         "Inspection runs only because you allow it. It does not execute or \
                          modify the file and does not send any data anywhere.",
-                    );
+                    ));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new(crate::i18n::tr("Cancel")),
+                        )
+                        .clicked()
+                        {
                             close = true;
                         }
-                        if primary_button(ui, true, "Allow inspection").clicked() {
+                        if primary_button(ui, true, crate::i18n::tr("Allow inspection")).clicked() {
                             allow = true;
                         }
                     });
@@ -3806,15 +4200,19 @@ impl PusaApp {
                 self.prot_inspect_request = None;
                 if self.prot_inspecting.is_none() {
                     self.prot_inspecting = Some(path.clone());
-                    self.prot_status = format!(
+                    self.prot_status = crate::i18n::trf(
                         "Inspecting {}...",
-                        path.file_name()
+                        &[&path
+                            .file_name()
                             .map(|name| name.to_string_lossy().to_string())
-                            .unwrap_or_else(|| path.display().to_string())
+                            .unwrap_or_else(|| path.display().to_string())],
                     );
                     self.write_log_for(
                         Feature::Protection,
-                        &format!("User allowed detailed inspection: {}", path.display()),
+                        &crate::i18n::trf(
+                            "User allowed detailed inspection: {}",
+                            &[&path.display().to_string()],
+                        ),
                     );
                     let tx = self.tx.clone();
                     std::thread::spawn(move || {
@@ -3834,78 +4232,100 @@ impl PusaApp {
                 egui::Modal::new(egui::Id::unique("protection_inspect_report")).show(ctx, |ui| {
                     ui.set_width(760.0);
                     ui.label(
-                        egui::RichText::new("Inspection report")
+                        egui::RichText::new(crate::i18n::tr("Inspection report"))
                             .size(18.0)
                             .strong()
                             .color(theme::heading_color(theme_id)),
                     );
                     ui.label(egui::RichText::new(&report.name).strong());
                     ui.add_space(4.0);
-                    ui.label(egui::RichText::new(&report.summary).strong());
+                    ui.label(
+                        egui::RichText::new(crate::i18n::tr_generated(&report.summary)).strong(),
+                    );
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("protection_inspect_body")
                         .max_height(460.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("File").strong());
+                            ui.label(egui::RichText::new(crate::i18n::tr("File")).strong());
                             ui.label(
                                 egui::RichText::new(report.path.display().to_string())
                                     .small()
                                     .monospace(),
                             );
-                            ui.label(format!(
+                            ui.label(crate::i18n::trf(
                                 "Type: {}   Size: {} ({} bytes)",
-                                report.kind,
-                                core::human_size(report.size),
-                                report.size
+                                &[
+                                    &crate::i18n::tr_generated(&report.kind),
+                                    &core::human_size(report.size),
+                                    &report.size.to_string(),
+                                ],
                             ));
-                            ui.label(format!(
+                            ui.label(crate::i18n::trf(
                                 "Created: {}   Modified: {}",
-                                report.created, report.modified
+                                &[&report.created, &report.modified],
                             ));
-                            ui.label(format!(
-                                "Attributes: {}",
-                                if report.attributes.is_empty() {
-                                    "None".to_string()
-                                } else {
-                                    report.attributes.join(", ")
-                                }
-                            ));
+                            let attributes = if report.attributes.is_empty() {
+                                crate::i18n::tr("None").to_string()
+                            } else {
+                                report
+                                    .attributes
+                                    .iter()
+                                    .map(|attribute| crate::i18n::tr_generated(attribute))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            };
+                            ui.label(crate::i18n::trf("Attributes: {}", &[&attributes]));
                             ui.add_space(6.0);
 
-                            ui.label(egui::RichText::new("Version and signature").strong());
+                            ui.label(
+                                egui::RichText::new(crate::i18n::tr("Version and signature"))
+                                    .strong(),
+                            );
                             let has_version = !report.description.is_empty()
                                 || !report.product.is_empty()
                                 || !report.company.is_empty()
                                 || !report.version.is_empty();
                             if has_version {
                                 if !report.description.is_empty() {
-                                    ui.label(format!("Description: {}", report.description));
+                                    ui.label(crate::i18n::trf(
+                                        "Description: {}",
+                                        &[&report.description],
+                                    ));
                                 }
                                 if !report.product.is_empty() {
-                                    ui.label(format!("Product: {}", report.product));
+                                    ui.label(crate::i18n::trf("Product: {}", &[&report.product]));
                                 }
                                 if !report.company.is_empty() {
-                                    ui.label(format!("Company: {}", report.company));
+                                    ui.label(crate::i18n::trf("Company: {}", &[&report.company]));
                                 }
                                 if !report.version.is_empty() {
-                                    ui.label(format!("Version: {}", report.version));
+                                    ui.label(crate::i18n::trf("Version: {}", &[&report.version]));
                                 }
                             } else {
                                 ui.label(
-                                    egui::RichText::new("No version resource in this file.")
-                                        .small(),
+                                    egui::RichText::new(crate::i18n::tr(
+                                        "No version resource in this file.",
+                                    ))
+                                    .small(),
                                 );
                             }
-                            ui.label(format!("Signature: {}", report.signature));
-                            ui.label(format!(
+                            ui.label(crate::i18n::trf(
+                                "Signature: {}",
+                                &[&crate::i18n::tr_generated(&report.signature)],
+                            ));
+                            ui.label(crate::i18n::trf(
                                 "Windows-owned location: {}",
-                                if report.windows_owned { "Yes" } else { "No" }
+                                &[if report.windows_owned {
+                                    crate::i18n::tr("Yes")
+                                } else {
+                                    crate::i18n::tr("No")
+                                }],
                             ));
                             ui.add_space(6.0);
 
-                            ui.label(egui::RichText::new("Hashes").strong());
+                            ui.label(egui::RichText::new(crate::i18n::tr("Hashes")).strong());
                             ui.label(
                                 egui::RichText::new(format!("SHA-256: {}", report.sha256))
                                     .small()
@@ -3918,44 +4338,50 @@ impl PusaApp {
                             );
                             ui.add_space(6.0);
 
-                            ui.label(egui::RichText::new("Indicators").strong());
+                            ui.label(egui::RichText::new(crate::i18n::tr("Indicators")).strong());
                             for reason in &report.indicators {
-                                ui.label(format!("  - {}", reason));
+                                ui.label(format!("  - {}", crate::i18n::tr_generated(reason)));
                             }
                             ui.add_space(6.0);
 
                             if !report.structure.is_empty() {
-                                ui.label(egui::RichText::new("Structure").strong());
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::tr("Structure")).strong(),
+                                );
                                 for line in &report.structure {
-                                    ui.label(format!("  - {}", line));
+                                    ui.label(format!("  - {}", crate::i18n::tr_generated(line)));
                                 }
                                 ui.add_space(6.0);
                             }
                             if !report.sections.is_empty() {
-                                ui.label(egui::RichText::new("PE sections").strong());
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::tr("PE sections")).strong(),
+                                );
                                 for section in &report.sections {
                                     let mut flags = Vec::new();
                                     if section.executable {
-                                        flags.push("execute");
+                                        flags.push(crate::i18n::tr("execute"));
                                     }
                                     if section.readable {
-                                        flags.push("read");
+                                        flags.push(crate::i18n::tr("read"));
                                     }
                                     if section.writable {
-                                        flags.push("write");
+                                        flags.push(crate::i18n::tr("write"));
                                     }
                                     let flag_text = if flags.is_empty() {
-                                        "no access flags".to_string()
+                                        crate::i18n::tr("no access flags").to_string()
                                     } else {
                                         flags.join("+")
                                     };
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "  {}  raw {} bytes  entropy {:.2}  [{}]",
-                                            section.name,
-                                            section.raw_size,
-                                            section.entropy,
-                                            flag_text
+                                        egui::RichText::new(crate::i18n::trf(
+                                            "  {}  raw {} bytes  entropy {}  [{}]",
+                                            &[
+                                                section.name.as_str(),
+                                                &section.raw_size.to_string(),
+                                                &format!("{:.2}", section.entropy),
+                                                flag_text.as_str(),
+                                            ],
                                         ))
                                         .small()
                                         .monospace(),
@@ -3964,7 +4390,9 @@ impl PusaApp {
                                 ui.add_space(6.0);
                             }
                             if !report.import_dlls.is_empty() {
-                                ui.label(egui::RichText::new("Imported DLLs").strong());
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::tr("Imported DLLs")).strong(),
+                                );
                                 ui.label(
                                     egui::RichText::new(report.import_dlls.join(", "))
                                         .small()
@@ -3974,9 +4402,9 @@ impl PusaApp {
                             }
                             if !report.imports.is_empty() {
                                 ui.label(
-                                    egui::RichText::new(format!(
+                                    egui::RichText::new(crate::i18n::trf(
                                         "Imported functions ({})",
-                                        report.imports.len()
+                                        &[report.imports.len().to_string().as_str()],
                                     ))
                                     .strong(),
                                 );
@@ -3990,9 +4418,9 @@ impl PusaApp {
                                 ui.label(egui::RichText::new(preview).small().monospace());
                                 if report.imports.len() > 80 {
                                     ui.label(
-                                        egui::RichText::new(format!(
+                                        egui::RichText::new(crate::i18n::trf(
                                             "... and {} more",
-                                            report.imports.len() - 80
+                                            &[(report.imports.len() - 80).to_string().as_str()],
                                         ))
                                         .small(),
                                     );
@@ -4001,7 +4429,10 @@ impl PusaApp {
                             }
                             if !report.suspicious_strings.is_empty() {
                                 ui.label(
-                                    egui::RichText::new("Interesting embedded strings").strong(),
+                                    egui::RichText::new(crate::i18n::tr(
+                                        "Interesting embedded strings",
+                                    ))
+                                    .strong(),
                                 );
                                 for text in &report.suspicious_strings {
                                     ui.label(
@@ -4013,17 +4444,17 @@ impl PusaApp {
                                 ui.add_space(6.0);
                             }
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(crate::i18n::tr(
                                     "Inspection only reads the file. PUSA did not execute or \
                                      modify it.",
-                                )
+                                ))
                                 .small()
                                 .color(ui.visuals().weak_text_color()),
                             );
                         });
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, true, "Close").clicked() {
+                        if primary_button(ui, true, crate::i18n::tr("Close")).clicked() {
                             close = true;
                         }
                     });
@@ -4056,35 +4487,42 @@ impl PusaApp {
         let modal = egui::Modal::new(egui::Id::unique("update_prompt")).show(ctx, |ui| {
             ui.set_width(440.0);
             ui.label(
-                egui::RichText::new("Update available")
+                egui::RichText::new(crate::i18n::tr("Update available"))
                     .size(18.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
             ui.add_space(6.0);
-            ui.label(format!(
+            ui.label(crate::i18n::trf(
                 "PUSA {} is available. You have v{}.",
-                version,
-                env!("CARGO_PKG_VERSION")
+                &[&version, env!("CARGO_PKG_VERSION")],
             ));
-            ui.label(
+            ui.label(crate::i18n::tr(
                 "Do you want to download and install the update now? PUSA installs over this \
                  copy; your settings, quarantine and backups are kept.",
-            );
+            ));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if can_install {
-                    if primary_button(ui, true, "Update now").clicked() {
+                    if primary_button(ui, true, crate::i18n::tr("Update now")).clicked() {
                         update_now = true;
                     }
-                } else if primary_button(ui, true, "Open release page").clicked() {
+                } else if primary_button(ui, true, crate::i18n::tr("Open release page")).clicked() {
                     notes = true;
                 }
-                if animated_button(ui, true, None, egui::Button::new("Later")).clicked() {
+                if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Later")))
+                    .clicked()
+                {
                     later = true;
                 }
                 if can_install
-                    && animated_button(ui, true, None, egui::Button::new("Release notes")).clicked()
+                    && animated_button(
+                        ui,
+                        true,
+                        None,
+                        egui::Button::new(crate::i18n::tr("Release notes")),
+                    )
+                    .clicked()
                 {
                     notes = true;
                 }
@@ -4100,7 +4538,7 @@ impl PusaApp {
             self.update_prompt_open = false;
         } else if notes {
             if let Err(e) = shell_open::open_url(&html_url) {
-                error_dialog("Cannot open the release page", &e);
+                error_dialog(crate::i18n::tr("Cannot open the release page"), &e);
             }
         }
     }
@@ -4116,28 +4554,28 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                self.headline(ui, "Unpack a PickMeApp setup");
-                ui.label(
+                self.headline(ui, crate::i18n::tr("Unpack a PickMeApp setup"));
+                ui.label(crate::i18n::tr(
                     "Step 1: choose the PickMeApp-packed setup, then rebuild its payload as a \
              standalone installer.",
-                );
+                ));
                 ui.add_space(8.0);
                 self.section_frame().show(ui, |ui| {
-                    ui.label(egui::RichText::new("Setup source").strong());
+                    ui.label(egui::RichText::new(crate::i18n::tr("Setup source")).strong());
                     ui.horizontal(|ui| {
                         if animated_button(
                             ui,
                             true,
                             None,
-                            egui::Button::new("Choose a PickMeApp setup file..."),
+                            egui::Button::new(crate::i18n::tr("Choose a PickMeApp setup file...")),
                         )
                         .clicked()
                         {
                             let mut dialog = rfd::FileDialog::new()
-                                .set_title("Pick the PickMeApp-packed setup file")
-                                .add_filter("PickMeApp setup", &["exe"])
-                                .add_filter("Executable", &["exe"])
-                                .add_filter("All files", &["*"]);
+                                .set_title(crate::i18n::tr("Pick the PickMeApp-packed setup file"))
+                                .add_filter(crate::i18n::tr("PickMeApp setup"), &["exe"])
+                                .add_filter(crate::i18n::tr("Executable"), &["exe"])
+                                .add_filter(crate::i18n::tr("All files"), &["*"]);
                             if let Some(dir) = self.picker_dir() {
                                 dialog = dialog.set_directory(dir);
                             }
@@ -4155,27 +4593,33 @@ impl PusaApp {
                     });
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label("App name:");
+                        ui.label(crate::i18n::tr("App name:"));
                         ui.add(egui::TextEdit::singleline(&mut self.t1_app).desired_width(200.0));
                         ui.add_space(12.0);
-                        ui.label("Install scope:");
+                        ui.label(crate::i18n::tr("Install scope:"));
                         ui.radio_value(
                             &mut self.t1_scope,
                             "user".to_string(),
-                            "Per-user (no admin)",
+                            crate::i18n::tr("Per-user (no admin)"),
                         );
                         ui.radio_value(
                             &mut self.t1_scope,
                             "admin".to_string(),
-                            "All users (admin)",
+                            crate::i18n::tr("All users (admin)"),
                         );
                     });
                     ui.separator();
-                    ui.label(egui::RichText::new("Output").strong());
+                    ui.label(egui::RichText::new(crate::i18n::tr("Output")).strong());
                     ui.horizontal(|ui| {
-                        ui.label("Output setup file:");
+                        ui.label(crate::i18n::tr("Output setup file:"));
                         ui.add(egui::TextEdit::singleline(&mut self.t1_out).desired_width(420.0));
-                        if animated_button(ui, true, None, egui::Button::new("Browse...")).clicked()
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new(crate::i18n::tr("Browse...")),
+                        )
+                        .clicked()
                         {
                             let mut dialog = rfd::FileDialog::new();
                             if let Some(dir) = self.picker_dir() {
@@ -4200,11 +4644,11 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                self.headline(ui, "Capture & back up applications");
-                ui.label(
+                self.headline(ui, crate::i18n::tr("Capture & back up applications"));
+                ui.label(crate::i18n::tr(
                     "Build a standalone setup for one installed application, or package \
                      applications into a single .psbu backup file.",
-                );
+                ));
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     if animated_button(
@@ -4213,7 +4657,8 @@ impl PusaApp {
                         Some(!self.t2_backup),
                         egui::Button::selectable(
                             !self.t2_backup,
-                            egui::RichText::new("  Capture an installed app  ").strong(),
+                            egui::RichText::new(crate::i18n::tr("  Capture an installed app  "))
+                                .strong(),
                         ),
                     )
                     .clicked()
@@ -4226,7 +4671,8 @@ impl PusaApp {
                         Some(self.t2_backup),
                         egui::Button::selectable(
                             self.t2_backup,
-                            egui::RichText::new("  Back up apps to one file  ").strong(),
+                            egui::RichText::new(crate::i18n::tr("  Back up apps to one file  "))
+                                .strong(),
                         ),
                     )
                     .clicked()
@@ -4254,14 +4700,19 @@ impl PusaApp {
             .show(ui, |ui| {
                 self.section_frame().show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("Search:");
+                        ui.label(crate::i18n::tr("Search:"));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.search)
                                 .desired_width(300.0)
-                                .hint_text("name or publisher"),
+                                .hint_text(crate::i18n::tr("name or publisher")),
                         );
-                        if animated_button(ui, true, None, egui::Button::new("Refresh app list"))
-                            .clicked()
+                        if animated_button(
+                            ui,
+                            true,
+                            None,
+                            egui::Button::new(crate::i18n::tr("Refresh app list")),
+                        )
+                        .clicked()
                         {
                             let now = ui.input(|i| i.time);
                             self.refresh_apps(now);
@@ -4271,25 +4722,35 @@ impl PusaApp {
                         }
                     });
                     ui.horizontal(|ui| {
-                        ui.label("Show:");
+                        ui.label(crate::i18n::tr("Show:"));
                         let before = self.show_all_apps;
-                        ui.radio_value(&mut self.show_all_apps, false, "Installed applications");
-                        ui.radio_value(&mut self.show_all_apps, true, "All applications")
-                            .on_hover_text(
-                                "Also shows runtimes, SDKs and other system components.",
-                            );
+                        ui.radio_value(
+                            &mut self.show_all_apps,
+                            false,
+                            crate::i18n::tr("Installed applications"),
+                        );
+                        ui.radio_value(
+                            &mut self.show_all_apps,
+                            true,
+                            crate::i18n::tr("All applications"),
+                        )
+                        .on_hover_text(crate::i18n::tr(
+                            "Also shows runtimes, SDKs and other system components.",
+                        ));
                         if self.show_all_apps != before {
                             self.rebuild_filter();
                             if self.show_all_apps {
-                                self.write_log(&format!(
+                                self.write_log(&crate::i18n::trf(
                                     "Showing all applications ({} total).",
-                                    self.apps.len()
+                                    &[&self.apps.len().to_string()],
                                 ));
                             } else {
-                                self.write_log(&format!(
+                                self.write_log(&crate::i18n::trf(
                                     "Showing {} installed application(s) ({} total).",
-                                    self.filtered.len(),
-                                    self.apps.len()
+                                    &[
+                                        &self.filtered.len().to_string(),
+                                        &self.apps.len().to_string(),
+                                    ],
                                 ));
                             }
                         }
@@ -4311,15 +4772,17 @@ impl PusaApp {
                         bottom: 8,
                     }))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new("Installed applications").strong());
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Installed applications")).strong(),
+                        );
                         ui.separator();
                         let row_h = LIST_ROW_HEIGHT;
                         let now = ui.input(|i| i.time);
                         let total = self.filtered.len();
                         if self.apps_loading {
-                            ui.label("Scanning installed applications...");
+                            ui.label(crate::i18n::tr("Scanning installed applications..."));
                         } else if total == 0 {
-                            ui.label("No applications match the filter.");
+                            ui.label(crate::i18n::tr("No applications match the filter."));
                         }
                         // The refresh animation needs every row's own height, so
                         // it draws all rows itself. Idle lists are virtualised:
@@ -4355,7 +4818,12 @@ impl PusaApp {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 self.section_frame().show(ui, |ui| {
-                                    ui.label(egui::RichText::new("Selected application").strong());
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::tr(
+                                            "Selected application",
+                                        ))
+                                        .strong(),
+                                    );
                                     match self.selected {
                                         Some(idx) => {
                                             let a = &self.apps[idx];
@@ -4365,30 +4833,32 @@ impl PusaApp {
                                             }
                                             ui.label(egui::RichText::new(title).strong());
                                             ui.label(
-                                                egui::RichText::new(format!(
+                                                egui::RichText::new(crate::i18n::trf(
                                                     "Publisher: {}\nLocation: {}",
-                                                    if a.publisher.is_empty() {
-                                                        "-"
-                                                    } else {
-                                                        &a.publisher
-                                                    },
-                                                    if a.install_location.is_empty() {
-                                                        "-"
-                                                    } else {
-                                                        &a.install_location
-                                                    }
+                                                    &[
+                                                        if a.publisher.is_empty() {
+                                                            "-"
+                                                        } else {
+                                                            a.publisher.as_str()
+                                                        },
+                                                        if a.install_location.is_empty() {
+                                                            "-"
+                                                        } else {
+                                                            a.install_location.as_str()
+                                                        },
+                                                    ],
                                                 ))
                                                 .color(ui.visuals().weak_text_color()),
                                             );
                                         }
                                         None => {
-                                            ui.label("(none)");
+                                            ui.label(crate::i18n::tr("(none)"));
                                         }
                                     }
                                     ui.separator();
 
                                     ui.horizontal(|ui| {
-                                        ui.label("App folder (auto):");
+                                        ui.label(crate::i18n::tr("App folder (auto):"));
                                         let field_w = (ui.available_width() - 92.0).max(120.0);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.t2_folder)
@@ -4398,7 +4868,7 @@ impl PusaApp {
                                             ui,
                                             true,
                                             None,
-                                            egui::Button::new("Browse..."),
+                                            egui::Button::new(crate::i18n::tr("Browse...")),
                                         )
                                         .clicked()
                                         {
@@ -4415,24 +4885,29 @@ impl PusaApp {
                                     ui.add_space(4.0);
 
                                     self.section_frame().show(ui, |ui| {
-                                        ui.label(egui::RichText::new("Capture options").strong());
+                                        ui.label(
+                                            egui::RichText::new(crate::i18n::tr("Capture options"))
+                                                .strong(),
+                                        );
                                         ui.checkbox(
                                             &mut self.cap_appdata,
-                                            "Also capture AppData (settings)",
+                                            crate::i18n::tr("Also capture AppData (settings)"),
                                         );
                                         ui.checkbox(
                                             &mut self.cap_reg,
-                                            "Auto-detect & capture registry keys",
+                                            crate::i18n::tr("Auto-detect & capture registry keys"),
                                         );
                                         ui.checkbox(
                                             &mut self.cap_shortcuts,
-                                            "Create Desktop & Start-Menu shortcut to main app",
+                                            crate::i18n::tr(
+                                                "Create Desktop & Start-Menu shortcut to main app",
+                                            ),
                                         );
                                         ui.separator();
-                                        ui.label(
+                                        ui.label(crate::i18n::tr(
                                             "Extra registry keys (one per line, e.g. \
                                              HKCU\\Software\\X):",
-                                        );
+                                        ));
                                         ui.add(
                                             egui::TextEdit::multiline(&mut self.extra_keys)
                                                 .desired_rows(2)
@@ -4442,9 +4917,11 @@ impl PusaApp {
                                     });
                                     ui.add_space(4.0);
                                     ui.separator();
-                                    ui.label(egui::RichText::new("Output").strong());
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::tr("Output")).strong(),
+                                    );
                                     ui.horizontal(|ui| {
-                                        ui.label("App display name:");
+                                        ui.label(crate::i18n::tr("App display name:"));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.t2_app)
                                                 .desired_width(180.0),
@@ -4454,26 +4931,29 @@ impl PusaApp {
                                         ui.radio_value(
                                             &mut self.t2_scope,
                                             "user".to_string(),
-                                            "Per-user",
+                                            crate::i18n::tr("Per-user"),
                                         );
                                         ui.radio_value(
                                             &mut self.t2_scope,
                                             "admin".to_string(),
-                                            "All users",
+                                            crate::i18n::tr("All users"),
                                         );
                                     });
                                     ui.horizontal(|ui| {
-                                        ui.label("Output setup file:");
+                                        ui.label(crate::i18n::tr("Output setup file:"));
                                         let field_w = (ui.available_width() - 92.0).max(120.0);
-                                        ui.add(
+                                        let out_response = ui.add(
                                             egui::TextEdit::singleline(&mut self.t2_out)
                                                 .desired_width(field_w),
                                         );
+                                        if out_response.changed() {
+                                            self.t2_out_manual = true;
+                                        }
                                         if animated_button(
                                             ui,
                                             true,
                                             None,
-                                            egui::Button::new("Browse..."),
+                                            egui::Button::new(crate::i18n::tr("Browse...")),
                                         )
                                         .clicked()
                                         {
@@ -4484,6 +4964,7 @@ impl PusaApp {
                                             if let Some(dir) = dialog.pick_folder() {
                                                 self.remember_dir(&dir);
                                                 self.t2_out = dir.to_string_lossy().to_string();
+                                                self.t2_out_manual = true;
                                             }
                                         }
                                     });
@@ -4523,17 +5004,25 @@ impl PusaApp {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let content_top = ui.cursor().min.y;
-                self.headline(ui, "Back up installed applications");
-                ui.label(
+                self.headline(ui, crate::i18n::tr("Back up installed applications"));
+                ui.label(crate::i18n::tr(
                     "Package installed applications into one .psbu file, then restore them on \
                      another PC without an internet connection.",
-                );
+                ));
                 ui.add_space(6.0);
 
                 let candidates = self.backup_candidates();
                 ui.horizontal(|ui| {
-                    ui.radio_value(&mut self.b3_all, true, "All installed applications");
-                    ui.radio_value(&mut self.b3_all, false, "Selected applications");
+                    ui.radio_value(
+                        &mut self.b3_all,
+                        true,
+                        crate::i18n::tr("All installed applications"),
+                    );
+                    ui.radio_value(
+                        &mut self.b3_all,
+                        false,
+                        crate::i18n::tr("Selected applications"),
+                    );
                 });
                 ui.add_space(6.0);
 
@@ -4577,20 +5066,22 @@ impl PusaApp {
                             ui.set_min_height(list_area_h);
                             ui.set_max_height(list_area_h);
                             self.section_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new("Applications").strong());
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::tr("Applications")).strong(),
+                                );
                                 if !self.b3_all {
                                     ui.horizontal(|ui| {
-                                        ui.label("Search:");
+                                        ui.label(crate::i18n::tr("Search:"));
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.b3_search)
                                                 .desired_width(180.0)
-                                                .hint_text("name or publisher"),
+                                                .hint_text(crate::i18n::tr("name or publisher")),
                                         );
                                         if animated_button(
                                             ui,
                                             true,
                                             None,
-                                            egui::Button::new("Select all"),
+                                            egui::Button::new(crate::i18n::tr("Select all")),
                                         )
                                         .clicked()
                                         {
@@ -4600,19 +5091,22 @@ impl PusaApp {
                                             ui,
                                             true,
                                             None,
-                                            egui::Button::new("Select none"),
+                                            egui::Button::new(crate::i18n::tr("Select none")),
                                         )
                                         .clicked()
                                         {
                                             self.b3_selected.clear();
                                         }
-                                        ui.label(format!("{} selected", self.b3_selected.len()));
+                                        ui.label(crate::i18n::trf(
+                                            "{} selected",
+                                            &[&self.b3_selected.len().to_string()],
+                                        ));
                                     });
                                 } else {
                                     ui.label(
-                                        egui::RichText::new(format!(
+                                        egui::RichText::new(crate::i18n::trf(
                                             "All {} installed applications will be included.",
-                                            candidates.len()
+                                            &[&candidates.len().to_string()],
                                         ))
                                         .color(ui.visuals().weak_text_color()),
                                     );
@@ -4625,7 +5119,9 @@ impl PusaApp {
                                     .auto_shrink([false, false])
                                     .show_rows(ui, 22.0, rows.len(), |ui, range| {
                                         if rows.is_empty() {
-                                            ui.label("No applications match the search.");
+                                            ui.label(crate::i18n::tr(
+                                                "No applications match the search.",
+                                            ));
                                             return;
                                         }
                                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -4705,24 +5201,32 @@ impl PusaApp {
                         |ui| {
                             ui.set_min_width(options_w);
                             self.section_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new("Backup contents").strong());
+                                ui.label(
+                                    egui::RichText::new(crate::i18n::tr("Backup contents"))
+                                        .strong(),
+                                );
                                 ui.checkbox(
                                     &mut self.b3_appdata,
-                                    "Include AppData (application settings and user data)",
+                                    crate::i18n::tr(
+                                        "Include AppData (application settings and user data)",
+                                    ),
                                 );
-                                ui.checkbox(&mut self.b3_reg, "Include registry data");
+                                ui.checkbox(
+                                    &mut self.b3_reg,
+                                    crate::i18n::tr("Include registry data"),
+                                );
                                 ui.separator();
                                 ui.label(
-                                    egui::RichText::new(
+                                    egui::RichText::new(crate::i18n::tr(
                                         "AppData stores settings and user data; registry stores \
                                          the keys apps use.",
-                                    )
+                                    ))
                                     .color(ui.visuals().weak_text_color()),
                                 );
                             });
                             ui.add_space(2.0);
                             self.section_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new("Output").strong());
+                                ui.label(egui::RichText::new(crate::i18n::tr("Output")).strong());
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.b3_out).desired_width(
@@ -4733,7 +5237,7 @@ impl PusaApp {
                                         ui,
                                         true,
                                         None,
-                                        egui::Button::new("Browse..."),
+                                        egui::Button::new(crate::i18n::tr("Browse...")),
                                     )
                                     .clicked()
                                     {
@@ -4744,9 +5248,12 @@ impl PusaApp {
                                                 format!("PUSA-backup.{}", backup::BACKUP_EXT)
                                             });
                                         let mut dialog = rfd::FileDialog::new()
-                                            .set_title("Save the PUSA backup file")
+                                            .set_title(crate::i18n::tr("Save the PUSA backup file"))
                                             .set_file_name(file_name)
-                                            .add_filter("PUSA backup", &[backup::BACKUP_EXT]);
+                                            .add_filter(
+                                                crate::i18n::tr("PUSA backup"),
+                                                &[backup::BACKUP_EXT],
+                                            );
                                         if let Some(dir) = self.picker_dir() {
                                             dialog = dialog.set_directory(dir);
                                         }
@@ -4776,10 +5283,10 @@ impl PusaApp {
                     .id_salt("restore_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        self.headline(ui, "Restore from a backup");
+                        self.headline(ui, crate::i18n::tr("Restore from a backup"));
                         ui.label(
-                            "Open a .psbu backup produced by PUSA, choose the applications, and \
-                             install them offline. Double-clicking a .psbu file also opens it here.",
+                            crate::i18n::tr("Open a .psbu backup produced by PUSA, choose the applications, and \
+                             install them offline. Double-clicking a .psbu file also opens it here."),
                         );
                         ui.add_space(6.0);
                         self.drop_zone(ui);
@@ -4789,19 +5296,19 @@ impl PusaApp {
                         ui.add_space(6.0);
 
                         self.section_frame().show(ui, |ui| {
-                            ui.label(egui::RichText::new("Backup file").strong());
+                            ui.label(egui::RichText::new(crate::i18n::tr("Backup file")).strong());
                             ui.horizontal(|ui| {
-                                ui.label("File:");
+                                ui.label(crate::i18n::tr("File:"));
                                 ui.add(
                                     egui::TextEdit::singleline(&mut self.imp_path)
                                         .desired_width(340.0)
-                                        .hint_text("drag & drop a .psbu here"),
+                                        .hint_text(crate::i18n::tr("drag & drop a .psbu here")),
                                 );
                                 if animated_button(
                                     ui,
                                     true,
                                     None,
-                                    egui::Button::new("Choose .psbu file..."),
+                                    egui::Button::new(crate::i18n::tr("Choose .psbu file...")),
                                 )
                                 .clicked()
                                 {
@@ -4810,7 +5317,7 @@ impl PusaApp {
                             });
                             if !self.imp_created.is_empty() {
                                 ui.separator();
-                                ui.label(format!("Backup created: {}", self.imp_created));
+                                ui.label(crate::i18n::trf("Backup created: {}", &[&self.imp_created]));
                             }
                             if !self.imp_apps.is_empty() {
                                 ui.separator();
@@ -4818,19 +5325,19 @@ impl PusaApp {
                                     self.imp_apps.iter().cloned().enumerate().collect();
                                 ui.horizontal(|ui| {
                                     ui.label(
-                                        egui::RichText::new("Applications in this backup").strong(),
+                                        egui::RichText::new(crate::i18n::tr("Applications in this backup")).strong(),
                                     );
-                                    if animated_button(ui, true, None, egui::Button::new("Select all"))
+                                    if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Select all")))
                                         .clicked()
                                     {
                                         self.imp_selected = (0..self.imp_apps.len()).collect();
                                     }
-                                    if animated_button(ui, true, None, egui::Button::new("Select none"))
+                                    if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Select none")))
                                         .clicked()
                                     {
                                         self.imp_selected.clear();
                                     }
-                                    ui.label(format!("{} selected", self.imp_selected.len()));
+                                    ui.label(crate::i18n::trf("{} selected", &[&self.imp_selected.len().to_string()]));
                                 });
                                 egui::ScrollArea::vertical()
                                     .id_salt("restore_app_list")
@@ -4891,12 +5398,12 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                self.headline(ui, "Registry & AppData");
-                ui.label(
+                self.headline(ui, crate::i18n::tr("Registry & AppData"));
+                ui.label(crate::i18n::tr(
                     "Audit the registry keys and AppData folders that belong to installed \
                      applications, and see what was left behind after an application was \
                      uninstalled. Windows and driver entries are protected and cannot be cleaned.",
-                );
+                ));
                 ui.add_space(4.0);
 
                 let leftover_total = leftovers::leftover_count(&self.leftovers);
@@ -4905,7 +5412,7 @@ impl PusaApp {
                         ui,
                         !self.leftovers_loading && leftover_total > 0,
                         None,
-                        egui::Button::new("Select all leftovers"),
+                        egui::Button::new(crate::i18n::tr("Select all leftovers")),
                     )
                     .clicked()
                     {
@@ -4920,7 +5427,7 @@ impl PusaApp {
                         ui,
                         !self.leftovers_selected.is_empty(),
                         None,
-                        egui::Button::new("Clear selection"),
+                        egui::Button::new(crate::i18n::tr("Clear selection")),
                     )
                     .clicked()
                     {
@@ -4928,34 +5435,40 @@ impl PusaApp {
                     }
                     if self.leftovers_loading {
                         ui.spinner();
-                        ui.label("Scanning...");
+                        ui.label(crate::i18n::tr("Scanning..."));
                     } else {
-                        ui.label(format!(
+                        ui.label(crate::i18n::trf(
                             "{} leftover(s)  ·  {} selected",
-                            leftover_total,
-                            self.leftovers_selected.len()
+                            &[
+                                &leftover_total.to_string(),
+                                &self.leftovers_selected.len().to_string(),
+                            ],
                         ));
                     }
                 });
 
                 ui.horizontal(|ui| {
-                    ui.label("Show:");
+                    ui.label(crate::i18n::tr("Show:"));
                     ui.radio_value(
                         &mut self.leftover_filter,
                         TraceFilter::Leftovers,
-                        "Leftovers",
+                        crate::i18n::tr("Leftovers"),
                     );
                     ui.radio_value(
                         &mut self.leftover_filter,
                         TraceFilter::Installed,
-                        "Installed apps",
+                        crate::i18n::tr("Installed apps"),
                     );
-                    ui.radio_value(&mut self.leftover_filter, TraceFilter::All, "All");
+                    ui.radio_value(
+                        &mut self.leftover_filter,
+                        TraceFilter::All,
+                        crate::i18n::tr("All"),
+                    );
                     ui.add_space(8.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.leftover_search)
                             .desired_width(230.0)
-                            .hint_text("filter by name, key or folder"),
+                            .hint_text(crate::i18n::tr("filter by name, key or folder")),
                     );
                 });
                 ui.add_space(4.0);
@@ -5002,9 +5515,9 @@ impl PusaApp {
                     ui.horizontal(|ui| {
                         ui.add_space(22.0);
                         for (width, label) in [
-                            (64.0, "Status"),
-                            (58.0, "Kind"),
-                            (170.0, "Application / key"),
+                            (64.0, crate::i18n::tr("Status")),
+                            (58.0, crate::i18n::tr("Kind")),
+                            (170.0, crate::i18n::tr("Application / key")),
                         ] {
                             table_cell(
                                 ui,
@@ -5013,10 +5526,14 @@ impl PusaApp {
                                 egui::RichText::new(label).small().strong(),
                             );
                         }
-                        ui.label(egui::RichText::new("Location").small().strong());
+                        ui.label(
+                            egui::RichText::new(crate::i18n::tr("Location"))
+                                .small()
+                                .strong(),
+                        );
                     });
                     if rows.is_empty() {
-                        ui.label("No entries match this filter.");
+                        ui.label(crate::i18n::tr("No entries match this filter."));
                         return;
                     }
                     ui.separator();
@@ -5039,7 +5556,7 @@ impl PusaApp {
                         });
                 });
                 for error in open_errors {
-                    self.write_log(&format!("ERROR: {}", error));
+                    self.write_log(&crate::i18n::trf("ERROR: {}", &[&error.to_string()]));
                 }
             });
     }
@@ -5073,7 +5590,7 @@ impl PusaApp {
                         if trace.cleanable
                             && ui
                                 .checkbox(&mut checked, "")
-                                .on_hover_text("Include this item in the cleanup")
+                                .on_hover_text(crate::i18n::tr("Include this item in the cleanup"))
                                 .changed()
                         {
                             if checked {
@@ -5088,7 +5605,7 @@ impl PusaApp {
                     ui,
                     64.0,
                     18.0,
-                    egui::RichText::new(trace.status.label())
+                    egui::RichText::new(crate::i18n::tr(trace.status.label()))
                         .small()
                         .color(status_color),
                 );
@@ -5096,7 +5613,9 @@ impl PusaApp {
                     ui,
                     58.0,
                     18.0,
-                    egui::RichText::new(trace.kind.label()).small().strong(),
+                    egui::RichText::new(crate::i18n::tr(trace.kind.label()))
+                        .small()
+                        .strong(),
                 );
                 table_cell(ui, 170.0, 18.0, egui::RichText::new(&trace.app).strong())
                     .on_hover_text(format!("{}\n{}", trace.app, trace.location));
@@ -5114,11 +5633,13 @@ impl PusaApp {
                 if ui
                     .add_sized(
                         [open_w, 20.0],
-                        egui::Button::new(egui::RichText::new("Open location").small()),
+                        egui::Button::new(
+                            egui::RichText::new(crate::i18n::tr("Open location")).small(),
+                        ),
                     )
                     .on_hover_text(match trace.kind {
-                        TraceKind::AppData => "Open this folder in File Explorer",
-                        TraceKind::Registry => "Open this key in Registry Editor",
+                        TraceKind::AppData => crate::i18n::tr("Open this folder in File Explorer"),
+                        TraceKind::Registry => crate::i18n::tr("Open this key in Registry Editor"),
                     })
                     .clicked()
                 {
@@ -5139,25 +5660,25 @@ impl PusaApp {
                 bottom: 0,
             })
             .show(ui, |ui| {
-                self.headline(ui, "Windows autoruns");
+                self.headline(ui, crate::i18n::tr("Windows autoruns"));
                 ui.label(
-                    "Programs and services Windows starts automatically: Run/RunOnce keys, \
+                    crate::i18n::tr("Programs and services Windows starts automatically: Run/RunOnce keys, \
                      Startup folders, scheduled tasks and auto-start services. This list is \
                      read-only; PUSA does not change or disable these entries. Click any entry \
                      to see what it does, where it points and why it was labelled. Risk labels \
-                     are local heuristic indicators, not an antivirus verdict.",
+                     are local heuristic indicators, not an antivirus verdict."),
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label("Filter:");
+                    ui.label(crate::i18n::tr("Filter:"));
                     ui.add(
                         egui::TextEdit::singleline(&mut self.autoruns_search)
                             .desired_width(280.0)
-                            .hint_text("name, command, task, service or risk"),
+                            .hint_text(crate::i18n::tr("name, command, task, service or risk")),
                     );
                     if self.autoruns_loading {
                         ui.spinner();
-                        ui.label("Scanning...");
+                        ui.label(crate::i18n::tr("Scanning..."));
                     } else {
                         let system_count = self
                             .autoruns
@@ -5174,12 +5695,14 @@ impl PusaApp {
                             .iter()
                             .filter(|entry| entry.risk == AutorunRisk::High)
                             .count();
-                        ui.label(format!(
+                        ui.label(crate::i18n::trf(
                             "{} entries  ·  {} Windows components  ·  {} possibly malicious  ·  {} malicious indicators",
-                            self.autoruns.len(),
-                            system_count,
-                            review_count,
-                            high_count
+                            &[
+                                &self.autoruns.len().to_string(),
+                                &system_count.to_string(),
+                                &review_count.to_string(),
+                                &high_count.to_string(),
+                            ],
                         ));
                     }
                 });
@@ -5203,18 +5726,18 @@ impl PusaApp {
                             ui,
                             150.0,
                             18.0,
-                            egui::RichText::new("Entry").small().strong(),
+                            egui::RichText::new(crate::i18n::tr("Entry")).small().strong(),
                         );
                         table_cell(
                             ui,
                             110.0,
                             18.0,
-                            egui::RichText::new("Type").small().strong(),
+                            egui::RichText::new(crate::i18n::tr("Type")).small().strong(),
                         );
-                        ui.label(egui::RichText::new("Command / location").small().strong());
+                        ui.label(egui::RichText::new(crate::i18n::tr("Command / location")).small().strong());
                     });
                     if rows.is_empty() {
-                        ui.label("No autostart entries match the filter.");
+                        ui.label(crate::i18n::tr("No autostart entries match the filter."));
                         return;
                     }
                     ui.separator();
@@ -5256,14 +5779,14 @@ impl PusaApp {
                                                 {
                                                     entry.name.clone()
                                                 } else {
-                                                    format!(
+                                                    crate::i18n::trf(
                                                         "{}\nTechnical name: {}",
-                                                        entry.name, entry.raw_name
+                                                        &[&entry.name, &entry.raw_name],
                                                     )
                                                 });
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(entry.risk.label())
+                                                        egui::RichText::new(crate::i18n::tr(entry.risk.label()))
                                                             .small()
                                                             .strong()
                                                             .color(autorun_risk_color(
@@ -5272,14 +5795,14 @@ impl PusaApp {
                                                     )
                                                     .truncate(),
                                                 )
-                                                .on_hover_text(entry.risk_reasons.join("\n"));
+                                                .on_hover_text(entry.risk_reasons.iter().map(|reason| crate::i18n::tr_runtime(reason)).collect::<Vec<_>>().join("\n"));
                                             },
                                         );
                                         table_cell(
                                             ui,
                                             110.0,
                                             36.0,
-                                            egui::RichText::new(&entry.kind)
+                                            egui::RichText::new(crate::i18n::tr_runtime(&entry.kind))
                                                 .small()
                                                 .color(ui.visuals().weak_text_color()),
                                         );
@@ -5307,7 +5830,7 @@ impl PusaApp {
                                                             if entry.enabled {
                                                                 ""
                                                             } else {
-                                                                "  ·  disabled"
+                                                                crate::i18n::tr("  ·  disabled")
                                                             }
                                                         ))
                                                         .small()
@@ -5322,11 +5845,11 @@ impl PusaApp {
                                             .add_sized(
                                                 [open_w, 22.0],
                                                 egui::Button::new(
-                                                    egui::RichText::new("Open location").small(),
+                                                    egui::RichText::new(crate::i18n::tr("Open location")).small(),
                                                 ),
                                             )
                                             .on_hover_text(
-                                                "Open this file or its folder in File Explorer",
+                                                crate::i18n::tr("Open this file or its folder in File Explorer"),
                                             )
                                             .clicked()
                                         {
@@ -5349,7 +5872,7 @@ impl PusaApp {
                                     ui.interact(click_rect, row_id, egui::Sense::click())
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                                         .on_hover_text(
-                                            "Click to see what this entry does and why it is labelled",
+                                            crate::i18n::tr("Click to see what this entry does and why it is labelled"),
                                         );
                                 if row_click.hovered() {
                                     ui.painter().rect_stroke(
@@ -5369,7 +5892,7 @@ impl PusaApp {
                         });
                 });
                 for error in open_errors {
-                    self.write_log_for(Feature::Autoruns, &format!("ERROR: {}", error));
+                    self.write_log_for(Feature::Autoruns, &crate::i18n::trf("ERROR: {}", &[&error.to_string()]));
                 }
                 if let Some(index) = open_selected {
                     self.autorun_selected = Some(index);
@@ -5406,9 +5929,12 @@ impl PusaApp {
             if !entry.raw_name.is_empty() && !entry.raw_name.eq_ignore_ascii_case(&entry.name) {
                 ui.add(
                     egui::Label::new(
-                        egui::RichText::new(format!("Technical name: {}", entry.raw_name))
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
+                        egui::RichText::new(crate::i18n::trf(
+                            "Technical name: {}",
+                            &[&entry.raw_name],
+                        ))
+                        .small()
+                        .color(ui.visuals().weak_text_color()),
                     )
                     .wrap(),
                 );
@@ -5416,69 +5942,79 @@ impl PusaApp {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    egui::RichText::new(entry.risk.label())
+                    egui::RichText::new(crate::i18n::tr(entry.risk.label()))
                         .strong()
                         .color(autorun_risk_color(entry.risk, dark)),
                 );
                 ui.label(
-                    egui::RichText::new(format!("- {}", entry.kind))
+                    egui::RichText::new(format!("- {}", crate::i18n::tr_runtime(&entry.kind)))
                         .color(ui.visuals().weak_text_color()),
                 );
                 if !entry.enabled {
                     ui.label(
-                        egui::RichText::new("- disabled").color(ui.visuals().weak_text_color()),
+                        egui::RichText::new(crate::i18n::tr("- disabled"))
+                            .color(ui.visuals().weak_text_color()),
                     );
                 }
             });
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("What it does").strong());
-            ui.label(entry.purpose());
+            ui.label(egui::RichText::new(crate::i18n::tr("What it does")).strong());
+            ui.label(crate::i18n::tr(entry.purpose()));
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Command").strong());
+            ui.label(egui::RichText::new(crate::i18n::tr("Command")).strong());
             ui.add(
                 egui::Label::new(egui::RichText::new(&entry.command).monospace().small()).wrap(),
             );
             ui.add_space(6.0);
-            ui.label(egui::RichText::new("Location").strong());
+            ui.label(egui::RichText::new(crate::i18n::tr("Location")).strong());
             ui.add(
                 egui::Label::new(egui::RichText::new(&entry.location).monospace().small()).wrap(),
             );
             if let Some(target) = entry.target.as_deref().filter(|t| !t.trim().is_empty()) {
                 ui.add_space(6.0);
-                ui.label(egui::RichText::new("Target file").strong());
+                ui.label(egui::RichText::new(crate::i18n::tr("Target file")).strong());
                 ui.add(egui::Label::new(egui::RichText::new(target).monospace().small()).wrap());
             }
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("Why this label").strong());
+            ui.label(egui::RichText::new(crate::i18n::tr("Why this label")).strong());
             if entry.risk_reasons.is_empty() {
-                ui.label("No suspicious indicators were found.");
+                ui.label(crate::i18n::tr("No suspicious indicators were found."));
             } else {
                 for reason in &entry.risk_reasons {
-                    ui.label(format!("- {}", reason));
+                    ui.label(format!("- {}", crate::i18n::tr_runtime(reason)));
                 }
             }
             ui.add_space(8.0);
-            ui.label(egui::RichText::new("What to do").strong());
-            ui.label(entry.risk.recommendation());
+            ui.label(egui::RichText::new(crate::i18n::tr("What to do")).strong());
+            ui.label(crate::i18n::tr(entry.risk.recommendation()));
             ui.add_space(6.0);
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(crate::i18n::tr(
                     "These labels come from local rules (file location, command patterns and \
-                     Windows system paths). They cannot prove a file is malicious or safe; \
-                     check the publisher and digital signature, or scan the file with \
-                     Microsoft Defender, before deleting anything.",
-                )
+                         Windows system paths). They cannot prove a file is malicious or safe; \
+                         check the publisher and digital signature, or scan the file with \
+                         Microsoft Defender, before deleting anything.",
+                ))
                 .small()
                 .color(ui.visuals().weak_text_color()),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if animated_button(ui, true, None, egui::Button::new("Close")).clicked() {
+                if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Close")))
+                    .clicked()
+                {
                     close = true;
                 }
-                if animated_button(ui, true, None, egui::Button::new("Open location")).clicked() {
+                if animated_button(
+                    ui,
+                    true,
+                    None,
+                    egui::Button::new(crate::i18n::tr("Open location")),
+                )
+                .clicked()
+                {
                     open_clicked = true;
                 }
             });
@@ -5488,7 +6024,10 @@ impl PusaApp {
         }
         if open_clicked {
             if let Err(error) = open_autorun_location(&entry) {
-                self.write_log_for(Feature::Autoruns, &format!("ERROR: {}", error));
+                self.write_log_for(
+                    Feature::Autoruns,
+                    &crate::i18n::trf("ERROR: {}", &[&error.to_string()]),
+                );
             }
         }
         if close {
@@ -5517,38 +6056,40 @@ impl PusaApp {
         let modal = egui::Modal::new(egui::Id::unique("leftover_confirm")).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(
-                egui::RichText::new("Clean leftover registry keys and AppData?")
+                egui::RichText::new(crate::i18n::tr("Clean leftover registry keys and AppData?"))
                     .size(18.0)
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
             ui.add_space(6.0);
-            ui.label(format!(
+            ui.label(crate::i18n::trf(
                 "This permanently deletes {} registry key(s) and {} AppData folder(s).",
-                registry, appdata
+                &[&registry.to_string(), &appdata.to_string()],
             ));
-            ui.label(
+            ui.label(crate::i18n::tr(
                 "Close the affected applications first. Keys under HKLM require running PUSA \
                  as administrator; items that cannot be removed are reported in the log.",
-            );
+            ));
             ui.add_space(8.0);
             ui.label(
-                egui::RichText::new(
+                egui::RichText::new(crate::i18n::tr(
                     "Only entries marked Leftover can be deleted. Installed and protected \
                      entries are ignored.",
-                )
+                ))
                 .small()
                 .color(ui.visuals().weak_text_color()),
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Cancel")))
+                    .clicked()
+                {
                     close = true;
                 }
                 if primary_button(
                     ui,
                     !selected.is_empty() && !self.leftover_busy,
-                    "Delete leftovers",
+                    crate::i18n::tr("Delete leftovers"),
                 )
                 .clicked()
                 {
@@ -5582,9 +6123,9 @@ impl PusaApp {
             ui.visuals().weak_text_color()
         };
         let text = if hovered {
-            "Release to open this backup in PUSA"
+            crate::i18n::tr("Release to open this backup in PUSA")
         } else {
-            "Drag & drop a .psbu backup file here"
+            crate::i18n::tr("Drag & drop a .psbu backup file here")
         };
         let (rect, _) =
             ui.allocate_exact_size(egui::vec2(ui.available_width(), 62.0), egui::Sense::hover());
@@ -5617,12 +6158,18 @@ impl PusaApp {
             picked
         };
         if targets.is_empty() {
-            self.log_error("Backup", "Select at least one application to back up.");
+            self.log_error(
+                crate::i18n::tr("Backup"),
+                crate::i18n::tr("Select at least one application to back up."),
+            );
             return;
         }
         let raw = self.b3_out.trim().to_string();
         if raw.is_empty() {
-            self.log_error("Backup", "Choose an output file for the backup.");
+            self.log_error(
+                crate::i18n::tr("Backup"),
+                crate::i18n::tr("Choose an output file for the backup."),
+            );
             return;
         }
         self.remember_output_dir(&raw);
@@ -5630,15 +6177,17 @@ impl PusaApp {
         let requested = backup::ensure_extension(Path::new(raw));
         let out = backup::unique_backup_path(&requested);
         if out != requested {
-            self.write_log(&format!(
+            let requested_name = requested
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let out_name = out
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            self.write_log(&crate::i18n::trf(
                 "A backup named {} already exists; saving this one as {}.",
-                requested
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_default(),
-                out.file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_default()
+                &[&requested_name, &out_name],
             ));
         }
         // Keep the name the user typed in the field. Updating it to `name1`
@@ -5647,10 +6196,13 @@ impl PusaApp {
         let include_appdata = self.b3_appdata;
         let include_registry = self.b3_reg;
         self.b3_busy = true;
-        self.b3_status = format!("Backing up {} application(s)...", apps.len());
-        self.write_log(&format!(
+        self.b3_status = crate::i18n::trf(
+            "Backing up {} application(s)...",
+            &[&apps.len().to_string()],
+        );
+        self.write_log(&crate::i18n::trf(
             "==== Backup started: {} application(s) ====",
-            apps.len()
+            &[&apps.len().to_string()],
         ));
 
         let log = self.log_sink_for(Feature::CaptureBackup);
@@ -5659,6 +6211,11 @@ impl PusaApp {
             progress::begin("backup", "Creating the backup file");
             let result =
                 backup::create_backup(&apps, &out, include_appdata, include_registry, &log);
+            let result = if progress::cancelled() {
+                Err(progress::CANCELLED.to_string())
+            } else {
+                result
+            };
             progress::finish("backup");
             let _ = tx.send(Msg::BackupDone { result });
         });
@@ -5666,9 +6223,9 @@ impl PusaApp {
 
     fn choose_backup_file(&mut self) {
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Choose a PUSA backup file")
-            .add_filter("PUSA backup", &[backup::BACKUP_EXT])
-            .add_filter("All files", &["*"]);
+            .set_title(crate::i18n::tr("Choose a PUSA backup file"))
+            .add_filter(crate::i18n::tr("PUSA backup"), &[backup::BACKUP_EXT])
+            .add_filter(crate::i18n::tr("All files"), &["*"]);
         if let Some(dir) = self.picker_dir() {
             dialog = dialog.set_directory(dir);
         }
@@ -5687,13 +6244,18 @@ impl PusaApp {
                 self.imp_created = manifest.created.clone();
                 self.imp_apps = manifest.apps;
                 self.imp_selected = (0..self.imp_apps.len()).collect();
-                self.imp_status = format!("{} application(s) in this backup.", self.imp_apps.len());
+                self.imp_status = crate::i18n::trf(
+                    "{} application(s) in this backup.",
+                    &[&self.imp_apps.len().to_string()],
+                );
                 self.write_log_for(
                     Feature::Restore,
-                    &format!(
+                    &crate::i18n::trf(
                         "Opened backup {}: {} application(s).",
-                        path.display(),
-                        self.imp_apps.len()
+                        &[
+                            &path.display().to_string(),
+                            &self.imp_apps.len().to_string(),
+                        ],
                     ),
                 );
             }
@@ -5701,8 +6263,11 @@ impl PusaApp {
                 self.imp_created.clear();
                 self.imp_apps.clear();
                 self.imp_selected.clear();
-                self.write_log_for(Feature::Restore, &format!("ERROR reading backup: {}", e));
-                error_dialog("Cannot read backup", &e);
+                self.write_log_for(
+                    Feature::Restore,
+                    &crate::i18n::trf("ERROR reading backup: {}", &[&e]),
+                );
+                error_dialog(crate::i18n::tr("Cannot read backup"), &e);
             }
         }
     }
@@ -5710,7 +6275,10 @@ impl PusaApp {
     fn run_import(&mut self) {
         let path = PathBuf::from(self.imp_path.trim());
         if !path.is_file() {
-            self.log_error("Restore", "Choose a valid backup file first.");
+            self.log_error(
+                crate::i18n::tr("Restore"),
+                crate::i18n::tr("Choose a valid backup file first."),
+            );
             return;
         }
         let selected: Vec<BackupApp> = self
@@ -5721,14 +6289,20 @@ impl PusaApp {
             .map(|(_, app)| app.clone())
             .collect();
         if selected.is_empty() {
-            self.log_error("Restore", "Select at least one application to install.");
+            self.log_error(
+                crate::i18n::tr("Restore"),
+                crate::i18n::tr("Select at least one application to install."),
+            );
             return;
         }
         self.imp_busy = true;
-        self.imp_status = format!("Installing {} application(s)...", selected.len());
-        self.write_log(&format!(
+        self.imp_status = crate::i18n::trf(
+            "Installing {} application(s)...",
+            &[&selected.len().to_string()],
+        );
+        self.write_log(&crate::i18n::trf(
             "==== Restore started: {} application(s) ====",
-            selected.len()
+            &[&selected.len().to_string()],
         ));
 
         let log = self.log_sink_for(Feature::Restore);
@@ -5736,6 +6310,11 @@ impl PusaApp {
         std::thread::spawn(move || {
             progress::begin("restore", "Restoring applications");
             let result = backup::restore_apps(&path, &selected, &log);
+            let result = if progress::cancelled() {
+                Err(progress::CANCELLED.to_string())
+            } else {
+                result
+            };
             progress::finish("restore");
             let _ = tx.send(Msg::ImportDone { result });
         });
@@ -5748,6 +6327,7 @@ impl PusaApp {
                 Msg::Apps {
                     scan_id,
                     refresh,
+                    log_result,
                     result,
                 } => {
                     if scan_id != self.scan_id {
@@ -5757,7 +6337,7 @@ impl PusaApp {
                     self.apps_loading = false;
                     match result {
                         Ok(apps) => {
-                            self.set_apps(apps);
+                            self.set_apps(apps, log_result);
                             if refresh {
                                 if self.animations && self.list_anim_start.is_some() {
                                     // Grow the fresh list now that the data has
@@ -5777,7 +6357,7 @@ impl PusaApp {
                             self.filtered.clear();
                             self.list_anim_start = None;
                             self.list_anim_phase = 0;
-                            self.log_error("Error listing applications", &e);
+                            self.log_error(crate::i18n::tr("Error listing applications"), &e);
                         }
                     }
                 }
@@ -5810,13 +6390,24 @@ impl PusaApp {
                     }
                     match result {
                         Ok(value) => {
-                            self.write_log_for(feature, &format!("DONE: {}", value));
+                            let value = crate::i18n::tr_generated(&value.to_string());
+                            self.write_log_for(feature, &crate::i18n::trf("DONE: {}", &[&value]));
                             if let Some(path) = open {
                                 core::open_in_explorer(&path);
                             }
                         }
+                        Err(e) if e == progress::CANCELLED => {
+                            let cancelled = crate::i18n::tr("Cancelled.");
+                            self.write_log_for(feature, cancelled);
+                            match feature {
+                                Feature::UnpackPma => self.t1_status = cancelled.to_string(),
+                                Feature::CaptureBackup => self.t2_status = cancelled.to_string(),
+                                _ => {}
+                            }
+                        }
                         Err(e) => {
-                            self.write_log_for(feature, &format!("ERROR: {}", e));
+                            let shown = crate::i18n::tr_generated(&e.to_string());
+                            self.write_log_for(feature, &crate::i18n::trf("ERROR: {}", &[&shown]));
                             error_dialog(error_title, &e);
                         }
                     }
@@ -5825,16 +6416,26 @@ impl PusaApp {
                     self.b3_busy = false;
                     match result {
                         Ok(message) => {
+                            let message = crate::i18n::tr_generated(&message);
                             self.b3_status = message.clone();
                             self.write_log_for(
                                 Feature::CaptureBackup,
-                                &format!("DONE: {}", message),
+                                &crate::i18n::trf("DONE: {}", &[&message]),
                             );
+                        }
+                        Err(e) if e == progress::CANCELLED => {
+                            let cancelled = crate::i18n::tr("Cancelled.");
+                            self.b3_status = cancelled.to_string();
+                            self.write_log_for(Feature::CaptureBackup, cancelled);
                         }
                         Err(e) => {
                             self.b3_status.clear();
-                            self.write_log_for(Feature::CaptureBackup, &format!("ERROR: {}", e));
-                            error_dialog("Backup failed", &e);
+                            let shown = crate::i18n::tr_generated(&e.to_string());
+                            self.write_log_for(
+                                Feature::CaptureBackup,
+                                &crate::i18n::trf("ERROR: {}", &[&shown]),
+                            );
+                            error_dialog(crate::i18n::tr("Backup failed"), &e);
                         }
                     }
                 }
@@ -5842,8 +6443,12 @@ impl PusaApp {
                     self.imp_busy = false;
                     match result {
                         Ok(message) => {
+                            let message = crate::i18n::tr_generated(&message);
                             self.imp_status = message.clone();
-                            self.write_log_for(Feature::Restore, &format!("DONE: {}", message));
+                            self.write_log_for(
+                                Feature::Restore,
+                                &crate::i18n::trf("DONE: {}", &[&message]),
+                            );
                             // Restored setups may embed an uninstaller built by
                             // an older PUSA that cannot close a running app.
                             // Refresh them now so Control Panel works straight
@@ -5853,10 +6458,19 @@ impl PusaApp {
                                 crate::maintenance::refresh_uninstallers(&repair_log);
                             });
                         }
+                        Err(e) if e == progress::CANCELLED => {
+                            let cancelled = crate::i18n::tr("Cancelled.");
+                            self.imp_status = cancelled.to_string();
+                            self.write_log_for(Feature::Restore, cancelled);
+                        }
                         Err(e) => {
                             self.imp_status.clear();
-                            self.write_log_for(Feature::Restore, &format!("ERROR: {}", e));
-                            error_dialog("Restore failed", &e);
+                            let shown = crate::i18n::tr_generated(&e.to_string());
+                            self.write_log_for(
+                                Feature::Restore,
+                                &crate::i18n::trf("ERROR: {}", &[&shown]),
+                            );
+                            error_dialog(crate::i18n::tr("Restore failed"), &e);
                         }
                     }
                 }
@@ -5868,15 +6482,22 @@ impl PusaApp {
                             self.leftover_gen = self.leftover_gen.wrapping_add(1);
                             self.leftovers_loaded = true;
                             self.leftovers_selected.clear();
-                            self.leftover_status = format!(
+                            self.leftover_status = crate::i18n::trf(
                                 "{} leftover(s): {} registry key(s), {} AppData folder(s).",
-                                report.leftovers, report.leftover_registry, report.leftover_appdata
+                                &[
+                                    &report.leftovers.to_string(),
+                                    &report.leftover_registry.to_string(),
+                                    &report.leftover_appdata.to_string(),
+                                ],
                             );
                             self.write_log_for(
                                 Feature::Leftovers,
-                                &format!(
+                                &crate::i18n::trf(
                                     "Scanned registry and AppData: {} leftover(s), {} installed item(s) kept.",
-                                    report.leftovers, report.installed
+                                    &[
+                                        &report.leftovers.to_string(),
+                                        &report.installed.to_string(),
+                                    ],
                                 ),
                             );
                         }
@@ -5884,27 +6505,33 @@ impl PusaApp {
                             self.leftover_status.clear();
                             self.write_log_for(
                                 Feature::Leftovers,
-                                &format!("ERROR scanning registry and AppData: {}", e),
+                                &crate::i18n::trf("ERROR scanning registry and AppData: {}", &[&e]),
                             );
-                            error_dialog("Registry & AppData scan failed", &e);
+                            error_dialog(crate::i18n::tr("Registry & AppData scan failed"), &e);
                         }
                     }
                 }
                 Msg::CleanDone { result } => {
                     self.leftover_busy = false;
-                    let message = format!(
+                    let failed_note = if result.failed > 0 {
+                        crate::i18n::trf("; {} could not be removed", &[&result.failed.to_string()])
+                    } else {
+                        String::new()
+                    };
+                    let message = crate::i18n::trf(
                         "Removed {} item(s): {} registry key(s), {} AppData folder(s){}.",
-                        result.removed(),
-                        result.removed_registry,
-                        result.removed_appdata,
-                        if result.failed > 0 {
-                            format!("; {} could not be removed", result.failed)
-                        } else {
-                            String::new()
-                        }
+                        &[
+                            &result.removed().to_string(),
+                            &result.removed_registry.to_string(),
+                            &result.removed_appdata.to_string(),
+                            &failed_note,
+                        ],
                     );
                     self.leftover_status = message.clone();
-                    self.write_log_for(Feature::Leftovers, &format!("DONE: {}", message));
+                    self.write_log_for(
+                        Feature::Leftovers,
+                        &crate::i18n::trf("DONE: {}", &[&message]),
+                    );
                     if result.failed > 0 {
                         let detail = result
                             .failures
@@ -5914,29 +6541,25 @@ impl PusaApp {
                             .collect::<Vec<_>>()
                             .join("\n");
                         error_dialog(
-                            "Some leftovers could not be removed",
-                            &format!(
+                            crate::i18n::tr("Some leftovers could not be removed"),
+                            &crate::i18n::trf(
                                 "{}\n\n{}\n\nClose the applications using these files or run \
                                  PUSA as administrator for keys under HKLM.",
-                                message, detail
+                                &[&message, &detail],
                             ),
                         );
                     }
-                    self.start_app_scan(true);
+                    self.start_app_scan(true, false);
                     self.start_leftover_scan();
                 }
                 Msg::Autoruns { result } => {
                     self.autoruns_loading = false;
                     match result {
                         Ok(entries) => {
-                            self.autoruns_status =
-                                format!("{} autostart entr{} found.", entries.len(), {
-                                    if entries.len() == 1 {
-                                        "y"
-                                    } else {
-                                        "ies"
-                                    }
-                                });
+                            self.autoruns_status = crate::i18n::trf(
+                                "{} autostart entries found.",
+                                &[&entries.len().to_string()],
+                            );
                             self.autoruns = entries;
                             self.autorun_gen = self.autorun_gen.wrapping_add(1);
                             self.autoruns_loaded = true;
@@ -5945,9 +6568,9 @@ impl PusaApp {
                             self.autoruns_status.clear();
                             self.write_log_for(
                                 Feature::Autoruns,
-                                &format!("ERROR scanning autoruns: {}", e),
+                                &crate::i18n::trf("ERROR scanning autoruns: {}", &[&e]),
                             );
-                            error_dialog("Autoruns scan failed", &e);
+                            error_dialog(crate::i18n::tr("Autoruns scan failed"), &e);
                         }
                     }
                 }
@@ -5962,14 +6585,22 @@ impl PusaApp {
                     self.prot_findings = report.findings;
                     self.prot_selected.clear();
                     self.prot_status = if report.cancelled {
-                        format!(
+                        crate::i18n::trf(
                             "Scan stopped after {} file(s): {} suspicious item(s), {} high risk.",
-                            report.scanned, count, high
+                            &[
+                                &report.scanned.to_string(),
+                                &count.to_string(),
+                                &high.to_string(),
+                            ],
                         )
                     } else {
-                        format!(
+                        crate::i18n::trf(
                             "Scan complete: {} file(s) examined, {} suspicious item(s), {} high risk.",
-                            report.scanned, count, high
+                            &[
+                                &report.scanned.to_string(),
+                                &count.to_string(),
+                                &high.to_string(),
+                            ],
                         )
                     };
                 }
@@ -5987,13 +6618,13 @@ impl PusaApp {
                     self.prot_inspecting = None;
                     match result {
                         Ok(report) => {
-                            self.prot_status = format!("Inspection finished: {}.", report.name);
+                            self.prot_status =
+                                crate::i18n::trf("Inspection finished: {}.", &[&report.name]);
                             self.write_log_for(
                                 Feature::Protection,
-                                &format!(
+                                &crate::i18n::trf(
                                     "Inspection report for {}: {}",
-                                    path.display(),
-                                    report.summary
+                                    &[&path.display().to_string(), &report.summary],
                                 ),
                             );
                             self.prot_inspect_report = Some(report);
@@ -6002,9 +6633,12 @@ impl PusaApp {
                             self.prot_status.clear();
                             self.write_log_for(
                                 Feature::Protection,
-                                &format!("ERROR: inspection failed for {}: {}", path.display(), e),
+                                &crate::i18n::trf(
+                                    "ERROR: inspection failed for {}: {}",
+                                    &[&path.display().to_string(), &e],
+                                ),
                             );
-                            error_dialog("Inspection failed", &e);
+                            error_dialog(crate::i18n::tr("Inspection failed"), &e);
                         }
                     }
                 }
@@ -6032,13 +6666,13 @@ impl PusaApp {
                             }
                             Err(e) => {
                                 self.update_state = UpdateState::Available(release);
-                                error_dialog("Update could not be started", &e);
+                                error_dialog(crate::i18n::tr("Update could not be started"), &e);
                             }
                         }
                     }
                     Err(e) => {
                         self.update_state = UpdateState::Available(release);
-                        error_dialog("Update download failed", &e);
+                        error_dialog(crate::i18n::tr("Update download failed"), &e);
                     }
                 },
             }
@@ -6107,7 +6741,9 @@ impl eframe::App for PusaApp {
                 self.load_backup(path);
                 self.switch_feature(Feature::Restore, now);
             } else {
-                self.write_log("Ignored a dropped file: only .psbu backups open in PUSA.");
+                self.write_log(crate::i18n::tr(
+                    "Ignored a dropped file: only .psbu backups open in PUSA.",
+                ));
             }
         }
 
@@ -6172,7 +6808,7 @@ impl eframe::App for PusaApp {
                                                 let log_response =
                                                     self.section_frame().show(ui, |ui| {
                                                         ui.label(
-                                                            egui::RichText::new("Log")
+                                                            egui::RichText::new(crate::i18n::tr("Log"))
                                                                 .strong()
                                                                 .color(theme::heading_color(
                                                                     self.theme,
@@ -6194,15 +6830,18 @@ impl eframe::App for PusaApp {
                                                             let percent = (job.fraction * 100.0)
                                                                 .round()
                                                                 as i32;
+                                                            let text = i18n::progress_text(
+                                                                &i18n::progress_label(&job.label),
+                                                                percent,
+                                                                job.eta_secs,
+                                                                job.fraction < 0.985,
+                                                            );
                                                             ui.add(
                                                                 egui::ProgressBar::new(
                                                                     job.fraction,
                                                                 )
                                                                 .desired_width(ui.available_width())
-                                                                .text(format!(
-                                                                    "{}  {}%",
-                                                                    job.label, percent
-                                                                )),
+                                                                .text(text),
                                                             );
                                                         }
                                                         ui.add_space(if jobs.is_empty() {
@@ -6292,18 +6931,27 @@ impl eframe::App for PusaApp {
                     ui.set_min_width(strip_w);
                     // On a narrow window the long tab captions would run under
                     // Settings, so shorten them instead of wrapping the row.
-                    let compact = strip_w < 820.0;
+                    // The tier depends only on the available width, never on
+                    // hover, and tooltips keep the full caption available.
+                    let tier = if strip_w < 640.0 {
+                        2
+                    } else if strip_w < 900.0 {
+                        1
+                    } else {
+                        0
+                    };
                     // Snapshot the visible order so a click can reorder the
                     // strip in the same frame without borrowing `self` twice.
                     let visible = self.visible_features();
                     let mut clicked_feature = None;
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = if tier > 0 { 5.0 } else { 8.0 };
                         ui.add_space(EDGE_INSET);
                         for (position, feature) in visible.iter().enumerate() {
-                            let label = if compact {
-                                format!(" {}. {} ", position + 1, feature.short_label())
-                            } else {
-                                format!(" {}. {} ", position + 1, feature.label())
+                            let label = match tier {
+                                2 => format!(" {}. {} ", position + 1, feature.mini_label()),
+                                1 => format!(" {}. {} ", position + 1, feature.short_label()),
+                                _ => format!(" {}. {} ", position + 1, feature.label()),
                             };
                             let selected = self.current == *feature;
                             let tab_response = animated_button(
@@ -6314,7 +6962,8 @@ impl eframe::App for PusaApp {
                                     selected,
                                     egui::RichText::new(label).strong(),
                                 ),
-                            );
+                            )
+                            .on_hover_text(feature.label());
                             self.hint_rects
                                 .insert(HintKey::Tab(*feature), tab_response.rect);
                             if tab_response.clicked() {
@@ -6445,12 +7094,10 @@ fn log_job(
                 },
             );
         }
-        let color = if line.contains("ERROR") {
-            error_color
-        } else if line.contains("WARNING") {
-            warning_color
-        } else {
-            normal_color
+        let color = match crate::i18n::log_level(line) {
+            Some(crate::i18n::LogLevel::Error) => error_color,
+            Some(crate::i18n::LogLevel::Warning) => warning_color,
+            None => normal_color,
         };
         job.append(
             line,
@@ -6795,7 +7442,10 @@ fn open_autorun_location(entry: &AutorunEntry) -> Result<(), String> {
             }
         }
     }
-    Err(format!("no file location found for {}", entry.name))
+    Err(crate::i18n::trf(
+        "No file location found for {}",
+        &[&entry.name],
+    ))
 }
 
 /// Launch the downloaded update setup silently with `/S` and install it over
@@ -6804,11 +7454,15 @@ fn open_autorun_location(entry: &AutorunEntry) -> Result<(), String> {
 fn launch_update(setup: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const DETACHED_PROCESS: u32 = 0x0000_0008;
-    let exe = std::env::current_exe()
-        .map_err(|e| format!("cannot locate the running PUSA executable: {}", e))?;
+    let exe = std::env::current_exe().map_err(|e| {
+        crate::i18n::trf(
+            "Cannot locate the running PUSA executable: {}",
+            &[&e.to_string()],
+        )
+    })?;
     let dir = exe
         .parent()
-        .ok_or_else(|| "cannot determine the PUSA install folder".to_string())?;
+        .ok_or_else(|| crate::i18n::tr("Cannot determine the PUSA install folder").to_string())?;
     std::process::Command::new(setup)
         .arg("/S")
         .arg(format!("/D={}", dir.display()))
@@ -6816,7 +7470,12 @@ fn launch_update(setup: &Path) -> Result<(), String> {
         .creation_flags(DETACHED_PROCESS)
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("cannot start {}: {}", setup.display(), e))
+        .map_err(|e| {
+            crate::i18n::trf(
+                "Cannot start {}: {}",
+                &[&setup.display().to_string(), &e.to_string()],
+            )
+        })
 }
 
 fn desktop_dir() -> String {
@@ -7053,9 +7712,10 @@ mod tests {
 }
 
 fn error_dialog(title: &str, text: &str) {
+    let text = crate::i18n::tr_generated(text);
     let _ = rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title(title)
-        .set_description(text)
+        .set_description(&text)
         .show();
 }

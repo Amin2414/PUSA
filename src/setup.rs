@@ -274,6 +274,17 @@ fn manifest_from(opts: &SetupOptions, admin: bool) -> Manifest {
 }
 
 fn zip_dir(src: &Path, dst: &Path) -> Result<u64, String> {
+    let result = zip_dir_inner(src, dst);
+    if result.is_err() {
+        // Never leave a truncated archive behind when packing fails or is
+        // cancelled.
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+fn zip_dir_inner(src: &Path, dst: &Path) -> Result<u64, String> {
+    progress::check()?;
     let file = File::create(dst).map_err(|e| format!("Cannot create {}: {}", dst.display(), e))?;
     let mut writer = zip::ZipWriter::new(BufWriter::new(file));
     let options = zip::write::SimpleFileOptions::default()
@@ -291,6 +302,7 @@ fn zip_dir(src: &Path, dst: &Path) -> Result<u64, String> {
     let mut done = 0usize;
     let mut buffer = Vec::new();
     for path in entries {
+        progress::check()?;
         let rel = match path.strip_prefix(src) {
             Ok(r) if !r.as_os_str().is_empty() => r,
             _ => continue,
@@ -311,6 +323,7 @@ fn zip_dir(src: &Path, dst: &Path) -> Result<u64, String> {
             input
                 .read_to_end(&mut buffer)
                 .map_err(|e| format!("Cannot read {}: {}", path.display(), e))?;
+            progress::check()?;
             writer
                 .write_all(&buffer)
                 .map_err(|e| format!("Cannot write {} to payload: {}", path.display(), e))?;
@@ -343,6 +356,7 @@ fn stage_msi(msi: &MsiProduct, log: &Log) -> Result<PathBuf, String> {
     }
     let stage = core::workflow_dir("capture").join(scratch_name("_msi_payload"));
     let _ = fs::remove_dir_all(&stage);
+    progress::check()?;
     let msi_dir = stage.join("msi");
     core::ensure_dir(&msi_dir);
     fs::copy(&src, msi_dir.join("app.msi")).map_err(|e| format!("copy MSI: {}", e))?;
@@ -403,19 +417,44 @@ pub fn build_setup(opts: SetupOptions, log: &Log) -> Result<String, String> {
     if out_exe.as_os_str().is_empty() {
         return Err("output installer path is empty".to_string());
     }
+    let work = core::workflow_dir("capture");
+    let zip_path = work.join(format!("{}.zip", scratch_name("_payload")));
+    let mut created_out = false;
+    let result = build_setup_inner(opts, log, &out_exe, &work, &zip_path, &mut created_out);
+    let _ = fs::remove_file(&zip_path);
+    if result.is_err() {
+        if created_out {
+            let _ = fs::remove_file(&out_exe);
+        }
+        if progress::cancelled() {
+            return Err(progress::CANCELLED.to_string());
+        }
+    }
+    result
+}
+
+fn build_setup_inner(
+    opts: SetupOptions,
+    log: &Log,
+    out_exe: &Path,
+    work: &Path,
+    zip_path: &Path,
+    created_out: &mut bool,
+) -> Result<String, String> {
+    progress::check()?;
+    let out_exe = out_exe.to_path_buf();
     let admin = needs_admin(&opts);
     if admin && !opts.scope.eq_ignore_ascii_case("admin") {
         log("Installer will request administrator rights for OS integration.");
     }
 
-    let work = core::workflow_dir("capture");
-    let stub = stub_with_icon(&work, log);
-    let zip_path = work.join(format!("{}.zip", scratch_name("_payload")));
+    let stub = stub_with_icon(work, log);
+    progress::check()?;
     let zip_len = if let Some(msi) = &opts.msi {
         let stage = stage_msi(msi, log)?;
-        let len = zip_dir(&stage, &zip_path)?;
+        let packed = zip_dir(&stage, zip_path);
         let _ = fs::remove_dir_all(&stage);
-        len
+        packed?
     } else {
         let payload = opts
             .payload_dir
@@ -428,8 +467,9 @@ pub fn build_setup(opts: SetupOptions, log: &Log) -> Result<String, String> {
             "Packing payload ({} files)...",
             core::file_count(payload)
         ));
-        zip_dir(payload, &zip_path)?
+        zip_dir(payload, zip_path)?
     };
+    progress::check()?;
 
     let manifest = manifest_from(&opts, admin);
     let json = serde_json::to_vec_pretty(&manifest)
@@ -445,13 +485,24 @@ pub fn build_setup(opts: SetupOptions, log: &Log) -> Result<String, String> {
         File::create(&out_exe)
             .map_err(|e| format!("Cannot create {}: {}", out_exe.display(), e))?,
     );
+    *created_out = true;
     out.write_all(&stub)
         .and_then(|_| out.write_all(&json))
         .map_err(|e| format!("Cannot write installer: {}", e))?;
     let mut payload =
-        File::open(&zip_path).map_err(|e| format!("Cannot reopen staged payload: {}", e))?;
-    std::io::copy(&mut payload, &mut out)
-        .map_err(|e| format!("Cannot append payload to installer: {}", e))?;
+        File::open(zip_path).map_err(|e| format!("Cannot reopen staged payload: {}", e))?;
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        progress::check()?;
+        let read = payload
+            .read(&mut buffer)
+            .map_err(|e| format!("Cannot read staged payload: {}", e))?;
+        if read == 0 {
+            break;
+        }
+        out.write_all(&buffer[..read])
+            .map_err(|e| format!("Cannot append payload to installer: {}", e))?;
+    }
     let trailer = Trailer {
         stub_len: stub.len() as u64,
         manifest_len: json.len() as u64,
@@ -466,7 +517,7 @@ pub fn build_setup(opts: SetupOptions, log: &Log) -> Result<String, String> {
     out.flush()
         .map_err(|e| format!("Cannot finish installer: {}", e))?;
 
-    let _ = fs::remove_file(&zip_path);
+    let _ = fs::remove_file(zip_path);
     log(&format!(
         "Installer created: {} ({})",
         out_exe.display(),
@@ -480,6 +531,7 @@ pub fn stage_payload(src: &Path, dst: &Path, log: Option<&Log>) -> Result<(), St
     let _ = fs::remove_dir_all(dst);
     core::ensure_dir(dst);
     for entry in walkdir::WalkDir::new(src).into_iter().flatten() {
+        progress::check()?;
         let rel = match entry.path().strip_prefix(src) {
             Ok(r) => r,
             Err(_) => continue,

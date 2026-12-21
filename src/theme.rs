@@ -180,13 +180,13 @@ fn visuals(theme: ThemeKind) -> Visuals {
 
     v.widgets.hovered.bg_fill = p.widget_hover;
     v.widgets.hovered.weak_bg_fill = p.widget_hover;
-    v.widgets.hovered.bg_stroke = Stroke::new(line + 0.2, p.accent);
-    v.widgets.hovered.fg_stroke = Stroke::new(1.5, p.text);
+    v.widgets.hovered.bg_stroke = Stroke::new(line, p.accent);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
 
     v.widgets.active.bg_fill = p.widget_active;
     v.widgets.active.weak_bg_fill = p.widget_active;
-    v.widgets.active.bg_stroke = Stroke::new(line + 0.2, p.accent);
-    v.widgets.active.fg_stroke = Stroke::new(1.5, p.text);
+    v.widgets.active.bg_stroke = Stroke::new(line, p.accent);
+    v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
 
     v.widgets.open.bg_fill = p.widget_hover;
     v.widgets.open.weak_bg_fill = p.widget_hover;

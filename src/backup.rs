@@ -87,6 +87,9 @@ pub fn create_backup(
     if apps.is_empty() {
         return Err("No applications selected for backup.".to_string());
     }
+    if let Err(e) = progress::check() {
+        return Err(e);
+    }
     progress::set(0.01, "Preparing the backup file");
 
     let work = core::workflow_dir("backup");
@@ -113,6 +116,12 @@ pub fn create_backup(
     let total_apps = apps.len().max(1);
 
     for (index, app) in apps.iter().enumerate() {
+        if progress::cancelled() {
+            drop(zip);
+            let _ = fs::remove_file(&out_file);
+            let _ = fs::remove_dir_all(&exe_dir);
+            return Err(progress::CANCELLED.to_string());
+        }
         log(&format!("Backing up {}...", app.name));
         let base = index as f32 / total_apps as f32;
         let span = 1.0 / total_apps as f32;
@@ -147,9 +156,15 @@ pub fn create_backup(
             )
         });
         if let Err(e) = captured {
+            let _ = fs::remove_file(&out_exe);
+            if progress::cancelled() || e == progress::CANCELLED {
+                drop(zip);
+                let _ = fs::remove_file(&out_file);
+                let _ = fs::remove_dir_all(&exe_dir);
+                return Err(progress::CANCELLED.to_string());
+            }
             log(&format!("WARNING: could not back up {}: {}", app.name, e));
             failed.push(format!("{}: {}", app.name, e));
-            let _ = fs::remove_file(&out_exe);
             continue;
         }
 
@@ -159,12 +174,18 @@ pub fn create_backup(
             format!("Adding {} to the backup file", app.name),
         );
         if let Err(e) = add_entry(&mut zip, &entry, &out_exe, stored) {
+            let _ = fs::remove_file(&out_exe);
+            if progress::cancelled() || e == progress::CANCELLED {
+                drop(zip);
+                let _ = fs::remove_file(&out_file);
+                let _ = fs::remove_dir_all(&exe_dir);
+                return Err(progress::CANCELLED.to_string());
+            }
             log(&format!(
                 "WARNING: could not add {} to backup: {}",
                 app.name, e
             ));
             failed.push(format!("{}: {}", app.name, e));
-            let _ = fs::remove_file(&out_exe);
             continue;
         }
         let _ = fs::remove_file(&out_exe);
@@ -191,15 +212,27 @@ pub fn create_backup(
         return Err(message);
     }
 
+    if progress::cancelled() {
+        drop(zip);
+        let _ = fs::remove_file(&out_file);
+        let _ = fs::remove_dir_all(&exe_dir);
+        return Err(progress::CANCELLED.to_string());
+    }
     let json = serde_json::to_vec_pretty(&manifest)
         .map_err(|e| format!("Cannot serialise backup manifest: {}", e))?;
     progress::set(0.99, "Writing the backup manifest");
-    zip.start_file(MANIFEST_ENTRY, packed)
-        .map_err(|e| format!("Cannot write backup manifest: {}", e))?;
-    zip.write_all(&json)
-        .map_err(|e| format!("Cannot write backup manifest: {}", e))?;
-    zip.finish()
-        .map_err(|e| format!("Cannot finish backup: {}", e))?;
+    if let Err(e) = write_manifest(&mut zip, &json, packed) {
+        drop(zip);
+        let _ = fs::remove_file(&out_file);
+        let _ = fs::remove_dir_all(&exe_dir);
+        return Err(e);
+    }
+    if let Err(e) = zip.finish() {
+        let _ = fs::remove_file(&out_file);
+        let _ = fs::remove_dir_all(&exe_dir);
+        return Err(format!("Cannot finish backup: {}", e));
+    }
+    let _ = fs::remove_dir_all(&exe_dir);
 
     let size = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
     log(&format!(
@@ -221,18 +254,50 @@ pub fn create_backup(
     ))
 }
 
+fn write_manifest(
+    zip: &mut ZipWriter<File>,
+    json: &[u8],
+    options: SimpleFileOptions,
+) -> Result<(), String> {
+    progress::check()?;
+    zip.start_file(MANIFEST_ENTRY, options)
+        .map_err(|e| format!("Cannot write backup manifest: {}", e))?;
+    zip.write_all(json)
+        .map_err(|e| format!("Cannot write backup manifest: {}", e))?;
+    Ok(())
+}
+
+/// Copy `reader` to `writer` in chunks, bailing out at a cancellation
+/// checkpoint so stopping a large backup or restore does not have to wait for
+/// the whole payload to be copied.
+fn copy_chunked<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> Result<(), String> {
+    let mut buffer = vec![0u8; 256 * 1024];
+    loop {
+        progress::check()?;
+        let read = reader
+            .read(&mut buffer)
+            .map_err(|e| format!("cannot read data: {}", e))?;
+        if read == 0 {
+            return Ok(());
+        }
+        writer
+            .write_all(&buffer[..read])
+            .map_err(|e| format!("cannot write data: {}", e))?;
+    }
+}
+
 fn add_entry(
     zip: &mut ZipWriter<File>,
     entry: &str,
     source: &Path,
     options: SimpleFileOptions,
 ) -> Result<(), String> {
+    progress::check()?;
     zip.start_file(entry, options)
         .map_err(|e| format!("cannot start backup entry {}: {}", entry, e))?;
     let mut file = File::open(source)
         .map_err(|e| format!("cannot read captured setup {}: {}", source.display(), e))?;
-    std::io::copy(&mut file, zip)
-        .map_err(|e| format!("cannot write backup entry {}: {}", entry, e))?;
+    copy_chunked(&mut file, zip)?;
     Ok(())
 }
 
@@ -290,6 +355,7 @@ pub fn restore_apps(path: &Path, apps: &[BackupApp], log: &Log) -> Result<String
     if apps.is_empty() {
         return Err("No applications selected for restore.".to_string());
     }
+    progress::check()?;
     let file = File::open(path).map_err(|e| format!("Cannot open {}: {}", path.display(), e))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|e| format!("Cannot read backup {}: {}", path.display(), e))?;
@@ -303,14 +369,20 @@ pub fn restore_apps(path: &Path, apps: &[BackupApp], log: &Log) -> Result<String
     let total_apps = apps.len().max(1);
 
     for (index, app) in apps.iter().enumerate() {
+        if let Err(e) = progress::check() {
+            let _ = fs::remove_dir_all(&temp);
+            return Err(e);
+        }
         log(&format!("Installing {}...", app.name));
         let exe = temp.join(format!("app-{:04}.exe", index + 1));
         let base = index as f32 / total_apps as f32;
         let span = 1.0 / total_apps as f32;
         let outcome: Result<(), String> =
             progress::scope(format!("Restoring {}", app.name), base, span, || {
+                progress::check()?;
                 progress::set(0.1, "Extracting the embedded setup");
                 extract_entry(&mut archive, &app.entry, &exe)?;
+                progress::check()?;
                 // Backups made by older PUSA versions carry setups whose
                 // uninstaller cannot close a running app. Swap in the current
                 // stub before the setup runs so the installed entry is fixed.
@@ -322,17 +394,25 @@ pub fn restore_apps(path: &Path, apps: &[BackupApp], log: &Log) -> Result<String
                         app.name, e
                     )),
                 }
+                progress::check()?;
                 progress::set(0.4, format!("Installing {}", app.name));
                 run_setup(&exe)?;
                 progress::set(0.95, "Cleaning up");
                 Ok(())
             });
+        let cancelled =
+            progress::cancelled() || matches!(&outcome, Err(e) if e == progress::CANCELLED);
         match outcome {
             Ok(()) => {
                 log(&format!("{} installed.", app.name));
                 installed.push(app.name.clone());
             }
             Err(e) => {
+                let _ = fs::remove_file(&exe);
+                if cancelled {
+                    let _ = fs::remove_dir_all(&temp);
+                    return Err(progress::CANCELLED.to_string());
+                }
                 log(&format!("ERROR: {}: {}", app.name, e));
                 failed.push(format!("{}: {}", app.name, e));
             }
@@ -369,14 +449,20 @@ fn extract_entry(
         .map_err(|_| format!("backup entry {} is missing", entry_name))?;
     let mut out =
         File::create(target).map_err(|e| format!("cannot create {}: {}", target.display(), e))?;
-    std::io::copy(&mut entry, &mut out)
-        .map_err(|e| format!("cannot extract {}: {}", entry_name, e))?;
-    out.flush()
-        .map_err(|e| format!("cannot write {}: {}", target.display(), e))?;
+    let result = copy_chunked(&mut entry, &mut out).and_then(|()| {
+        out.flush()
+            .map_err(|e| format!("cannot write {}: {}", target.display(), e))
+    });
+    if let Err(e) = result {
+        drop(out);
+        let _ = fs::remove_file(target);
+        return Err(e);
+    }
     Ok(())
 }
 
 fn run_setup(exe: &Path) -> Result<(), String> {
+    progress::check()?;
     let mut command = std::process::Command::new(exe);
     command.arg("/S");
     #[cfg(windows)]
@@ -385,9 +471,21 @@ fn run_setup(exe: &Path) -> Result<(), String> {
         // CREATE_NO_WINDOW keeps the embedded setup from flashing a console.
         command.creation_flags(0x0800_0000);
     }
-    let status = command
-        .status()
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("cannot start {}: {}", exe.display(), e))?;
+    let pid = child.id();
+    let name = exe
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "setup.exe".to_string());
+    progress::register_process(pid, name);
+    let status = child.wait();
+    progress::unregister_process(pid);
+    if progress::cancelled() {
+        return Err(progress::CANCELLED.to_string());
+    }
+    let status = status.map_err(|e| format!("cannot wait for {}: {}", exe.display(), e))?;
     if status.success() {
         Ok(())
     } else {

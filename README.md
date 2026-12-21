@@ -27,7 +27,10 @@ in the default tab order. **UnpackPMA** is hidden until enabled under
 
 The interface defaults to English and can be switched to Azerbaijani in
 **Settings > Appearance > Language**. The language setting covers the whole
-interface, dialogs, log and status messages, and the guided hints.
+interface, dialogs, log and status messages, and the guided hints; switching it
+also refreshes the log so old-language lines are not left behind. On Windows the
+interface uses the Segoe UI font, with egui's bundled fonts as fallback for
+symbols, emoji or when Segoe UI is unavailable.
 
 The generated setups are fully Rust-native: the GUI embeds a small
 `pusa-installer` stub at build time and appends a JSON manifest plus a ZIP
@@ -617,8 +620,8 @@ cargo test
   the Azerbaijani language preference with fallback for unknown values, custom
   order persistence and round-tripping the protection, update-check and hint
   preferences.
-- Localization tests verify Azerbaijani interface and guided-hint translations,
-  formatted status templates and localized log-level colouring.
+- Localization tests verify Azerbaijani interface, tab labels and guided-hint
+  translations, formatted status templates and localized log-level colouring.
 - Progress tests cover estimated remaining time, per-job cancellation and child
   process cleanup.
 

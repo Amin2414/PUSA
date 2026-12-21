@@ -107,7 +107,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Capture" => "Çək",
         "Capture & Back up" => "Çək və ehtiyat nüsxəsi",
         "Capture & back up applications" => "Tətbiqləri çək və ehtiyat nüsxəsini yarat",
-        "Capture & build setup" => "Tətbiqi çək və quraşdırıcı yarat",
+        "Capture & build setup" => "Ehtiyyat nüsxəsini çıxart",
         "Capture options" => "Çəkmə seçimləri",
         "Check again" => "Yenidən yoxla",
         "Check for updates" => "Yeniləmələri yoxla",
@@ -179,7 +179,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Offline malware protection: heuristic file scanning, real-time behavioural monitoring and quarantine. PUSA does not upload files or rely on cloud signatures; every result explains the local indicators behind it." => "Oflayn zərərli proqram qorunması: evristik fayl skanı, real vaxtda davranış izləməsi və karantin. PUSA fayl göndərmir və bulud imzalarından istifadə etmir; hər nəticə arxasındakı yerli göstəriciləri izah edir.",
         "Only High/Medium findings outside Windows and Program Files are touched." => "Yalnız Windows və Program Files xaricindəki Yüksək/Orta tapıntılara toxunulur.",
         "Open a .psbu backup produced by PUSA, choose the applications, and install them offline. Double-clicking a .psbu file also opens it here." => "PUSA ilə yaradılmış .psbu ehtiyat nüsxəsini açın, tətbiqləri seçin və oflayn quraşdırın. .psbu faylına iki dəfə klikləməklə də burada açılır.",
-        "Open location" => "Yeri aç",
+        "Open location" => "Yerini aç",
         "Open release page" => "Buraxılış səhifəsini aç",
         "Open the containing folder" => "Faylın qovluğunu aç",
         "Open this file or its folder in File Explorer" => "Bu faylı və ya qovluğunu File Explorer-da aç",
@@ -198,14 +198,14 @@ pub fn tr(en: &'static str) -> &'static str {
         "Performance" => "Sürət",
         "Pick any folder or drive to scan with the offline heuristics." => "Oflayn evristika ilə skan etmək üçün istənilən qovluq və ya diski seçin.",
         "Programs and services Windows starts automatically: Run/RunOnce keys, Startup folders, scheduled tasks and auto-start services. This list is read-only; PUSA does not change or disable these entries. Click any entry to see what it does, where it points and why it was labelled. Risk labels are local heuristic indicators, not an antivirus verdict." => "Windows-un avtomatik başlatdığı proqram və xidmətlər: Run/RunOnce açarları, Startup qovluqları, planlaşdırılmış tapşırıqlar və avtomatik başlayan xidmətlər. Bu siyahı yalnız oxunur; PUSA bu qeydləri dəyişmir və ya söndürmür. Hər qeydə klikləyərək nə etdiyini, hara işarə etdiyini və niyə belə işarələndiyini görün. Risk etiketləri yerli evristik göstəricilərdir, antivirus hökmü deyil.",
-        "Protection" => "Qorunma",
-        "Protection: Quarantine" => "Qorunma: Karantin",
-        "Protection: Quick scan" => "Qorunma: Sürətli skan",
-        "Protection: Real-time alerts" => "Qorunma: Real vaxt xəbərdarlıqları",
-        "Protection: Real-time monitor" => "Qorunma: Real vaxt monitoru",
-        "Protection: Remediation guidance" => "Qorunma: Təmizləmə təlimatı",
-        "Protection: Scan folder" => "Qorunma: Qovluq skanı",
-        "Protection: Scan results" => "Qorunma: Skan nəticələri",
+        "Protection" => "Təhlükəsizlik",
+        "Protection: Quarantine" => "Təhlükəsizlik: Karantin",
+        "Protection: Quick scan" => "Təhlükəsizlik: Sürətli skan",
+        "Protection: Real-time alerts" => "Təhlükəsizlik: Real vaxt xəbərdarlıqları",
+        "Protection: Real-time monitor" => "Təhlükəsizlik: Real vaxt monitoru",
+        "Protection: Remediation guidance" => "Təhlükəsizlik: Təmizləmə təlimatı",
+        "Protection: Scan folder" => "Təhlükəsizlik: Qovluq skanı",
+        "Protection: Scan results" => "Təhlükəsizlik: Skan nəticələri",
         "Put the file back at its original path" => "Faylı əvvəlki yerinə qaytar",
         "Quarantine" => "Karantinə al",
         "Quarantine is empty." => "Karantin boşdur.",
@@ -243,7 +243,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Settings: Appearance" => "Tənzimləmələr: Görünüş",
         "Settings: Guided hints" => "Tənzimləmələr: Bələdçi ipucları",
         "Settings: Performance" => "Tənzimləmələr: Sürət",
-        "Settings: Protection" => "Tənzimləmələr: Qorunma",
+        "Settings: Protection" => "Tənzimləmələr: Təhlükəsizlik",
         "Settings: Tabs" => "Tənzimləmələr: Tablar",
         "Settings: Updates" => "Tənzimləmələr: Yeniləmələr",
         "Setup source" => "Quraşdırıcı mənbəyi",
@@ -364,7 +364,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "DONE: {}" => "HAZIR: {}",
         "Scanned {} autostart entries: {} Windows component(s), {} possibly malicious, {} with malicious indicators." => "{} avtostart qeydi skan edildi: {} Windows komponenti, {} şübhəli ola bilər, {} zərərli göstəricili.",
         "Real-time protection enabled: monitoring processes, core Windows modules and startup entries." => "Real vaxtda qorunma aktivləşdirildi: proseslər, əsas Windows modulları və avtostart qeydləri izlənir.",
-        "==== Protection scan started: {} location(s) ====" => "==== Qorunma skanı başladı: {} yer ====",
+        "==== Protection scan started: {} location(s) ====" => "==== Təhlükəsizlik skanı başladı: {} yer ====",
         "Scanning: {}" => "Skan edilir: {}",
         "Manually selected for quarantine by the user." => "İstifadəçi tərəfindən əl ilə karantin üçün seçilib.",
         "QUARANTINED: {} (id {}, score {})" => "KARANTİNƏ ALINDI: {} (id {}, bal {})",
@@ -472,10 +472,10 @@ pub fn tr(en: &'static str) -> &'static str {
         "Suspicious process" => "Şübhəli proses",
         "Startup change" => "Avtostart dəyişikliyi",
         "LOW" => "AŞAĞI",
-        "MEDIUM" => "ORTA",
+        "MEDIUM" => "Belə də",
         "HIGH" => "YÜKSƏK",
         "Disconnect this PC from the internet (Wi-Fi and cable) so malware cannot download more payloads, receive commands or send stolen data." => "Bu kompüteri internetdən ayırın (Wi-Fi və kabel) ki, zərərli proqram əlavə yüklər endirə, əmr ala və oğurlanmış məlumat göndərə bilməsin.",
-        "Quarantine or delete every High-risk finding on the Protection tab. Quarantine is reversible; Delete removes the file permanently. Files in use are scheduled for deletion at the next restart." => "Qorunma tabındakı bütün Yüksək riskli tapıntıları karantinə alın və ya silin. Karantin geri qaytarıla bilər; Sil faylı həmişəlik silir. İstifadədə olan fayllar növbəti yenidən başlatmada silinmək üçün planlaşdırılır.",
+        "Quarantine or delete every High-risk finding on the Protection tab. Quarantine is reversible; Delete removes the file permanently. Files in use are scheduled for deletion at the next restart." => "Təhlükəsizlik tabındakı bütün Yüksək riskli tapıntıları karantinə alın və ya silin. Karantin geri qaytarıla bilər; Sil faylı həmişəlik silir. İstifadədə olan fayllar növbəti yenidən başlatmada silinmək üçün planlaşdırılır.",
         "Restart Windows, then run a Quick scan again. A file scheduled for deletion disappears at boot; if a finding comes back, something is recreating it, so also remove the matching entry on the Autoruns tab." => "Windows-u yenidən başladın və Sürətli skanı təkrar aparın. Silinmək üçün planlaşdırılmış fayl açılışda yox olur; tapıntı yenidən görünürsə, onu nəsə yenidən yaradır, ona görə də Avtostartlar tabındakı uyğun qeydi də silin.",
         "Review the Autoruns tab (Run/RunOnce, Startup folder, scheduled tasks, services) and remove entries you did not create. Real-time alerts with automatic blocking already remove the source when possible." => "Avtostartlar tabını (Run/RunOnce, Startup qovluğu, planlaşdırılmış tapşırıqlar, xidmətlər) nəzərdən keçirin və özünüz yaratmadığınız qeydləri silin. Avtomatik bloklamalı real vaxt xəbərdarlıqları mümkün olduqda mənbəyi artıq silir.",
         "Run a full scan with Microsoft Defender (Windows Security > Virus & threat protection > Scan options > Full scan). PUSA complements Defender with local heuristics; it does not replace it." => "Microsoft Defender ilə tam skan aparın (Windows Security > Virus & threat protection > Scan options > Full scan). PUSA Defender-i yerli evristika ilə tamamlayır, onu əvəz etmir.",
@@ -526,15 +526,15 @@ pub fn tr_template(en: &'static str) -> &'static str {
         "PUSA can check GitHub automatically at startup and ask whether to update. You can also check manually here at any time; settings and backups are kept during an in-place update." => "PUSA başlanğıcda GitHub-u avtomatik yoxlaya və yenilənmə barədə soruşa bilər. İstənilən vaxt buradan əl ilə də yoxlaya bilərsiniz; yerində yeniləmə zamanı parametrlər və ehtiyat nüsxələri saxlanılır.",
         "Quarantine keeps a suspicious file safely with its original path and indicators. Restore puts it back; Delete permanently removes the stored copy. Quarantined files are never executed." => "Karantin şübhəli faylı ilkin yolu və göstəriciləri ilə təhlükəsiz saxlayır. Bərpa et onu yerinə qaytarır; Həmişəlik sil saxlanılan nüsxəni birdəfəlik silir. Karantindəki fayllar heç vaxt icra olunmur.",
         "Reorder tabs with the arrows, hide tabs with Show, and optionally order tabs by how often you press their main action. Usage counts apply from the next launch so tabs never move while you work. Reset restores the default order with Capture & Back up first and UnpackPMA last." => "Tabları oxlarla sıralayın, Show ilə gizlədin və istəsəniz əsas əməliyyatın basılma tezliyinə görə düzün. İstifadə sayı növbəti açılışdan tətbiq olunur ki, iş zamanı tablar tərpənməsin. Reset standart sıranı bərpa edir: əvvəldə Capture & Back up, sonda UnpackPMA.",
-        "Rescans the data shown on the current tab and clears its selection. On Protection it reloads the quarantine list." => "Cari tabda göstərilən məlumatı yenidən skan edir və seçimi təmizləyir. Qorunma tabında karantin siyahısını yeniləyir.",
+        "Rescans the data shown on the current tab and clears its selection. On Protection it reloads the quarantine list." => "Cari tabda göstərilən məlumatı yenidən skan edir və seçimi təmizləyir. Təhlükəsizlik tabında karantin siyahısını yeniləyir.",
         "Run the same heuristic analysis on any folder or drive you choose." => "Seçdiyiniz istənilən qovluq və ya diskdə eyni evristik analizi aparın.",
         "Scans Downloads, Desktop, Documents, Temp, per-user programs and Startup folders with offline heuristics. Nothing is uploaded." => "Downloads, Desktop, Documents, Temp, istifadəçi proqramları və Startup qovluqlarını oflayn evristika ilə skan edir. Heç nə göndərilmir.",
         "Settings holds appearance, performance, tab order, protection, update and hint options. Everything is saved as soon as you change it." => "Tənzimləmələrdə görünüş, sürət, tab sırası, qorunma, yeniləmə və ipucu seçimləri var. Dəyişiklik dərhal yadda saxlanılır.",
         "Step-by-step advice if something was found: disconnect from the internet, quarantine or delete the file, restart and rescan, check startup entries, run a full Microsoft Defender scan, and what to do when a file cannot be deleted." => "Bir şey tapılarsa addım-addım məsləhət: interneti kəs, faylı karantinə al və ya sil, yenidən başlat və təkrar skan et, avtostart qeydlərini yoxla, Microsoft Defender ilə tam skan apar və fayl silinmədikdə nə etməli olduğunu öyrən.",
         "Suspicious files are listed with a severity, score and reasons. Select rows to quarantine (reversible) or delete them (permanent). Hover a file name to read every indicator behind its score." => "Şübhəli fayllar ciddilik dərəcəsi, bal və səbəblərlə göstərilir. Sətirləri seçib karantinə alın (geri qaytarıla bilər) və ya silin (həmişəlik). Balın arxasındakı bütün göstəriciləri oxumaq üçün fayl adının üzərinə gətirin.",
-        "The highlighted button performs the main action of the current tab, for example Capture & build setup, Create backup or Quarantine selected. The green status line below it reports the latest result." => "Vurğulanmış düymə cari tabın əsas əməliyyatını yerinə yetirir, məsələn Capture & build setup, Create backup və ya Quarantine selected. Altındakı yaşıl sətir son nəticəni göstərir.",
+        "The highlighted button performs the main action of the current tab, for example Capture & build setup, Create backup or Quarantine selected. The green status line below it reports the latest result." => "Vurğulanmış düymə cari tabın əsas əməliyyatını yerinə yetirir, məsələn Ehtiyyat nüsxəsini çıxart, Ehtiyat nüsxəsi yarat və ya Seçilmişləri karantinə al. Altındakı yaşıl sətir son nəticəni göstərir.",
         "The workspace changes with the selected tab. Headings stay at the top, lists fill the middle, and the Action column lives in the bottom panel." => "İş sahəsi seçilmiş taba görə dəyişir. Başlıqlar yuxarıda qalır, siyahılar ortanı doldurur, Əməliyyat sütunu isə aşağı paneldədir.",
-        "This is the first tab on a fresh install. Pick an installed application and press Capture & build setup to package its files, registry keys and AppData. Switch to Backup to create a .psbu backup of one or more applications." => "Bu, təmiz quraşdırmada ilk tabdır. Quraşdırılmış tətbiqi seçin və onun fayllarını, registry açarlarını və AppData-nı paketləmək üçün Capture & build setup düyməsini basın. Bir və ya bir neçə tətbiqin .psbu ehtiyat nüsxəsini yaratmaq üçün Ehtiyat nüsxəsi rejiminə keçin.",
+        "This is the first tab on a fresh install. Pick an installed application and press Capture & build setup to package its files, registry keys and AppData. Switch to Backup to create a .psbu backup of one or more applications." => "Bu, təmiz quraşdırmada ilk tabdır. Quraşdırılmış tətbiqi seçin və onun fayllarını, registry açarlarını və AppData-nı paketləmək üçün Ehtiyyat nüsxəsini çıxart düyməsinə bas. Bir və ya bir neçə tətbiqin .psbu ehtiyat nüsxəsini yaratmaq üçün Ehtiyat nüsxəsi rejiminə keçin.",
         "This strip holds every workspace tab. Click a numbered tab to switch tools; your current tab, its own log and its selections are kept while you move around." => "Bu zolaqda bütün iş sahəsi tabları var. Alət dəyişmək üçün nömrəli taba klikləyin; keçid edərkən cari tab, onun jurnalı və seçimləri saxlanılır.",
         "This tab now sits at the end of the strip. Use it to unpack a setup/installer and repack it as a standalone setup." => "Bu tab indi zolağın sonundadır. Quraşdırıcını açmaq və müstəqil quraşdırıcı kimi yenidən paketləmək üçün istifadə edin.",
         "This tour runs only on first launch. Clear Show guided hints to turn hints off, or press Replay guided hints to see it again." => "Bu tur yalnız ilk açılışda işləyir. İpucları söndürmək üçün Show guided hints işarəsini götürün və ya yenidən görmək üçün Replay guided hints düyməsini basın.",
@@ -801,10 +801,10 @@ fn generated_exact(en: &str) -> Option<&'static str> {
         "No applications selected for restore." => "Bərpa üçün tətbiq seçilməyib.",
         // Log lines.
         "Protection: real-time behavioural monitor started." => {
-            "Qorunma: real vaxt davranış monitoru işə başladı."
+            "Təhlükəsizlik: real vaxt davranış monitoru işə başladı."
         }
         "Protection: real-time behavioural monitor stopped." => {
-            "Qorunma: real vaxt davranış monitoru dayandı."
+            "Təhlükəsizlik: real vaxt davranış monitoru dayandı."
         }
         "Checking that the cached MSI is self-contained (this takes a moment)..." => {
             "Keşlənmiş MSI-ın özünü təmin etdiyi yoxlanılır (bir az çəkir)..."
@@ -1319,20 +1319,20 @@ fn generated_pattern(en: &str) -> Option<String> {
     if let Some(rest) = en.strip_prefix("Protection: startup baseline recorded (") {
         if let Some(count) = rest.strip_suffix(" entries).") {
             return Some(format!(
-                "Qorunma: başlanğıc vəziyyəti qeydə alındı ({} qeyd).",
+                "Təhlükəsizlik: başlanğıc vəziyyəti qeydə alındı ({} qeyd).",
                 count
             ));
         }
     }
     if let Some(rest) = en.strip_prefix("Protection: scanned ") {
         if let Some(count) = rest.strip_suffix(" files...") {
-            return Some(format!("Qorunma: {} fayl skan edildi...", count));
+            return Some(format!("Təhlükəsizlik: {} fayl skan edildi...", count));
         }
     }
     if let Some(rest) = en.strip_prefix("Protection: scan limit of ") {
         if let Some(count) = rest.split_once(" files reached;").map(|(c, _)| c) {
             return Some(format!(
-                "Qorunma: {} fayl həddinə çatıldı; tam əhatə üçün skanı kiçik qovluğa yönəldin.",
+                "Təhlükəsizlik: {} fayl həddinə çatıldı; tam əhatə üçün skanı kiçik qovluğa yönəldin.",
                 count
             ));
         }
@@ -1603,6 +1603,11 @@ pub fn progress_text(label: &str, percent: i32, eta_secs: Option<f64>, estimatin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Tests share the global interface language, so serialise the ones that
+    /// switch it instead of letting parallel tests reset each other mid-check.
+    static LANGUAGE_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn language_keys_round_trip() {
@@ -1615,12 +1620,27 @@ mod tests {
 
     #[test]
     fn azerbaijani_translates_tab_labels_and_hints() {
+        let _guard = LANGUAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_active(Lang::English);
         assert_eq!(tr("Settings"), "Settings");
         set_active(Lang::Azerbaijani);
         assert_eq!(tr("Settings"), "Tənzimləmələr");
         assert_eq!(tr("Capture & Back up"), "Çək və ehtiyat nüsxəsi");
-        assert_eq!(tr("Protection"), "Qorunma");
+        assert_eq!(tr("Capture & build setup"), "Ehtiyyat nüsxəsini çıxart");
+        assert_eq!(tr("Open location"), "Yerini aç");
+        assert_eq!(tr("Protection"), "Təhlükəsizlik");
+        assert_eq!(tr("MEDIUM"), "Belə də");
+        assert_eq!(
+            trf(
+                "Loaded {} application(s): {} installed, {} system component(s).",
+                &["166", "27", "139"]
+            ),
+            "166 tətbiq yükləndi: 27 quraşdırılmış, 139 sistem komponenti."
+        );
+        assert!(tr_template(
+            "This is the first tab on a fresh install. Pick an installed application and press Capture & build setup to package its files, registry keys and AppData. Switch to Backup to create a .psbu backup of one or more applications."
+        )
+        .contains("Ehtiyyat nüsxəsini çıxart düyməsinə bas"));
         assert_eq!(tr(this_missing_key()), this_missing_key());
         set_active(Lang::English);
     }
@@ -1631,6 +1651,7 @@ mod tests {
 
     #[test]
     fn progress_text_includes_eta() {
+        let _guard = LANGUAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_active(Lang::English);
         let text = progress_text("Backing up Files", 50, Some(65.0), true);
         assert!(text.contains("50%"));
@@ -1643,6 +1664,7 @@ mod tests {
 
     #[test]
     fn generated_worker_strings_translate() {
+        let _guard = LANGUAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_active(Lang::Azerbaijani);
         assert_eq!(
             tr_generated("No applications selected for backup."),
@@ -1678,6 +1700,7 @@ mod tests {
 
     #[test]
     fn formatted_templates_translate_each_placeholder() {
+        let _guard = LANGUAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         set_active(Lang::Azerbaijani);
         let text = trf("Stopped process: {} (PID {})", &["setup.exe", "4242"]);
         assert_eq!(text, "Dayandırılan proses: setup.exe (PID 4242)");

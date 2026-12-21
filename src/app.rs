@@ -444,11 +444,48 @@ fn tagged_log(tx: &Sender<Msg>, feature: Feature) -> Log {
     })
 }
 
+/// Use Windows' Segoe UI as the primary interface font while keeping egui's
+/// bundled fallbacks for symbols and emoji. If the font cannot be read, the
+/// default fonts stay in place.
+fn install_segoe_ui_fonts(ctx: &egui::Context) {
+    let mut candidates = Vec::new();
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        candidates.push(PathBuf::from(windir).join("Fonts").join("segoeui.ttf"));
+    }
+    candidates.push(PathBuf::from(r"C:\Windows\Fonts\segoeui.ttf"));
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("Microsoft")
+                .join("Windows")
+                .join("Fonts")
+                .join("segoeui.ttf"),
+        );
+    }
+    let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) else {
+        return;
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "segoe-ui".to_owned(),
+        Arc::new(egui::FontData::from_owned(bytes)),
+    );
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, "segoe-ui".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 impl PusaApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup_file: Option<PathBuf>) -> Self {
         let preferences = settings::load();
         i18n::set_active(preferences.language);
         let theme = preferences.theme;
+        install_segoe_ui_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, theme);
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(6.0, 6.0);
@@ -699,6 +736,40 @@ impl PusaApp {
         app
     }
 
+    /// Log buffers hold already-rendered text, so after a language change the
+    /// old-language lines are replaced with a fresh buffer for the new
+    /// language. The installed-app count is emitted again immediately so the
+    /// Capture & Back up log never stays in the previous language.
+    fn refresh_logs_for_language(&mut self) {
+        for buffer in &mut self.tab_logs {
+            buffer.clear();
+        }
+        self.log_text.clear();
+        self.log_display.clear();
+        self.log_wipe = false;
+        self.log_galley = None;
+        if self.apps.is_empty() {
+            return;
+        }
+        let total = self.apps.len();
+        let installed = self
+            .apps
+            .iter()
+            .filter(|a| !a.system_component && !is_system_dependency(a))
+            .count();
+        self.write_log_for(
+            Feature::CaptureBackup,
+            &crate::i18n::trf(
+                "Loaded {} application(s): {} installed, {} system component(s).",
+                &[
+                    &total.to_string(),
+                    &installed.to_string(),
+                    &(total - installed).to_string(),
+                ],
+            ),
+        );
+    }
+
     /// A log sink that tags every line with the feature it belongs to. Worker
     /// threads use this so their output lands in the right tab's log buffer.
     fn log_sink_for(&self, feature: Feature) -> Log {
@@ -877,6 +948,7 @@ impl PusaApp {
                                                 if response.clicked() && !selected {
                                                     self.language = option;
                                                     i18n::set_active(option);
+                                                    self.refresh_logs_for_language();
                                                     changed = true;
                                                 }
                                             }

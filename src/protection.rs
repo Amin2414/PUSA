@@ -3065,33 +3065,43 @@ fn check_autoruns<F: Fn(Alert)>(
             }
         }
         let command_assessment = assess_text_detailed(&item.command.to_ascii_lowercase());
-        if !target_is_windows {
-            score += command_assessment.score;
-            reasons.extend(command_assessment.reasons.clone());
-            let f = &command_assessment.flags;
-            if f.encoded_ps
-                || f.remote_download
-                || f.defender_tamper
-                || f.shadow_delete
-                || f.credential_theft
-                || f.ransom
-            {
-                severity = Severity::High;
-            } else if (f.dynamic_exec && f.obfuscated) || (f.keylogger && f.network) {
-                severity = severity.max(Severity::Medium);
-            }
+        score += command_assessment.score;
+        reasons.extend(command_assessment.reasons.clone());
+        let command_flags = &command_assessment.flags;
+        let hostile_command = command_flags.encoded_ps
+            || command_flags.remote_download
+            || command_flags.defender_tamper
+            || command_flags.shadow_delete
+            || command_flags.credential_theft
+            || command_flags.ransom;
+        if hostile_command {
+            severity = Severity::High;
+        } else if !target_is_windows
+            && ((command_flags.dynamic_exec && command_flags.obfuscated)
+                || (command_flags.keylogger && command_flags.network))
+        {
+            severity = severity.max(Severity::Medium);
         }
-        if has_double_extension(&item.command.to_ascii_lowercase()) && !target_is_windows {
+        if has_double_extension(&item.command.to_ascii_lowercase()) {
             score += 25;
             reasons
                 .push("The command uses a double extension to disguise an executable.".to_string());
         }
         if target_is_windows {
-            reasons.push(
-                "The startup target is inside a Windows-owned folder or is a signed Windows component."
-                    .to_string(),
-            );
-            severity = Severity::Low;
+            if hostile_command {
+                reasons.push(
+                    "The executable is a Windows system program, but the startup command itself \
+                     uses clearly hostile behaviour. PUSA only removes the startup entry and \
+                     never modifies the Windows file."
+                        .to_string(),
+                );
+            } else {
+                reasons.push(
+                    "The startup target is inside a Windows-owned folder or is a signed Windows component."
+                        .to_string(),
+                );
+                severity = Severity::Low;
+            }
         } else if severity == Severity::Low && score >= 55 {
             severity = Severity::Medium;
         }
@@ -3100,11 +3110,11 @@ fn check_autoruns<F: Fn(Alert)>(
             .is_some_and(|path| !is_protected_system_path(path));
         let mut blocked = false;
         let mut note = String::new();
-        if auto_block && severity == Severity::High && !target_is_windows {
+        if auto_block && severity == Severity::High {
             let mut quarantine_ok = false;
             let mut persistence_removed = false;
             if let Some(path) = target.as_deref() {
-                if auto_blockable && path.is_file() {
+                if !target_is_windows && auto_blockable && path.is_file() {
                     match quarantine_file(path, severity, score, &reasons) {
                         Ok(entry) => {
                             quarantine_ok = true;

@@ -149,7 +149,10 @@ pub fn tr(en: &'static str) -> &'static str {
         "Imported DLLs" => "İdxal edilmiş DLL-lər",
         "Include AppData (application settings and user data)" => "AppData daxil et (tətbiq parametrləri və istifadəçi məlumatları)",
         "Include registry data" => "Registry məlumatlarını daxil et",
+        "Include related Task Scheduler tasks" => "Əlaqəli Task Scheduler tapşırıqlarını daxil et",
+        "Include scheduled task?" => "Planlaşdırılmış tapşırıq daxil edilsin?",
         "Include this item in the cleanup" => "Bu elementi təmizləməyə daxil et",
+        "Include this task in the capture? The default answer is No." => "Bu tapşırıq çəkməyə daxil edilsin? Susmaya görə cavab Xeyr-dir.",
         "Indicators" => "Göstəricilər",
         "Inspect this file in detail?" => "Bu fayl ətraflı yoxlansın?",
         "Inspect..." => "Yoxla...",
@@ -176,6 +179,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "No entries match this filter." => "Bu filtrlə uyğun qeyd yoxdur.",
         "No suspicious indicators were found." => "Şübhəli göstərici tapılmadı.",
         "No version resource in this file." => "Bu faylda versiya resursu yoxdur.",
+        "Off by default. PUSA asks before including a task it cannot confidently link to the app." => "Susmaya görə söndürülüb. PUSA tətbiqlə əlaqəsini dəqiq müəyyən edə bilmədiyi tapşırığı daxil etməzdən əvvəl soruşur.",
         "Offline malware protection: heuristic file scanning, real-time behavioural monitoring and quarantine. PUSA does not upload files or rely on cloud signatures; every result explains the local indicators behind it." => "Oflayn zərərli proqram qorunması: evristik fayl skanı, real vaxtda davranış izləməsi və karantin. PUSA fayl göndərmir və bulud imzalarından istifadə etmir; hər nəticə arxasındakı yerli göstəriciləri izah edir.",
         "Only High/Medium findings outside Windows and Program Files are touched." => "Yalnız Windows və Program Files xaricindəki Yüksək/Orta tapıntılara toxunulur.",
         "Open a .psbu backup produced by PUSA, choose the applications, and install them offline. Double-clicking a .psbu file also opens it here." => "PUSA ilə yaradılmış .psbu ehtiyat nüsxəsini açın, tətbiqləri seçin və oflayn quraşdırın. .psbu faylına iki dəfə klikləməklə də burada açılır.",
@@ -262,6 +266,7 @@ pub fn tr(en: &'static str) -> &'static str {
         "Tab workspace" => "Tab iş sahəsi",
         "Tabs" => "Tablar",
         "Target file" => "Hədəf fayl",
+        "Task" => "Tapşırıq",
         "Terminate suspicious processes, quarantine their files and remove malicious startup entries outside Windows and Program Files." => "Şübhəli prosesləri dayandırır, fayllarını karantinə alır və Windows ilə Program Files xaricindəki zərərli avtostart qeydlərini silir.",
         "The indicators behind the current finding and what they mean" => "Cari tapıntının arxasındakı göstəricilər və onların mənası",
         "The most used tab moves to position 1, the second most used to position 2, and so on. Only presses of a tab's main action button count, and the order applies from the next launch so tabs never move while you work." => "Ən çox istifadə olunan tab 1-ci yerə, ikinci ən çox istifadə olunan 2-ci yerə və s. keçir. Yalnız tabın əsas əməliyyat düyməsinin basılması sayılır və yeni sıra növbəti açılışdan tətbiq olunur ki, iş zamanı tablar yerindən tərpənməsin.",
@@ -503,6 +508,7 @@ pub fn tr_template(en: &'static str) -> &'static str {
         "Alerts show what the monitor detected while PUSA was running. BLOCKED means the source was stopped, quarantined, scheduled for deletion on restart, or removed from startup." => "Xəbərdarlıqlar PUSA işləyərkən monitorun nə aşkar etdiyini göstərir. BLOCKED mənbənin dayandırıldığını, karantinə alındığını, yenidən başlatmada silinmək üçün planlaşdırıldığını və ya avtostartdan silindiyini bildirir.",
         "Backing up {} application(s)..." => "{} tətbiqin ehtiyat nüsxəsi yaradılır...",
         "Backup created: {} ({} application(s), {})" => "Ehtiyat nüsxəsi yaradıldı: {} ({} tətbiq, {})",
+        "PUSA is not sure whether this scheduled task belongs to {}." => "PUSA bu planlaşdırılmış tapşırığın {} tətbiqinə aid olub-olmadığına əmin deyil.",
         "Cancellation requested. Stopping {} external process(es)..." => "Ləğv tələb olundu. {} xarici proses dayandırılır...",
         "Cancelling... stopped {} process(es)." => "Ləğv edilir... {} proses dayandırıldı.",
         "Cancellation requested. No external processes were running." => "Ləğv tələb olundu. Xarici proses işləmirdi.",
@@ -519,7 +525,7 @@ pub fn tr_template(en: &'static str) -> &'static str {
         "Audit registry keys and AppData folders that belong to installed applications and to programs you already uninstalled. Windows and driver entries are protected and cannot be cleaned." => "Quraşdırılmış tətbiqlərə və artıq sildiyiniz proqramlara aid registry açarlarını və AppData qovluqlarını yoxlayın. Windows və sürücü qeydləri qorunur və təmizlənə bilməz.",
         "Choose a theme. The change is applied immediately and remembered for the next launch." => "Mövzu seçin. Dəyişiklik dərhal tətbiq olunur və növbəti açılış üçün yadda saxlanılır.",
         "Empties only the log panel for the current tab. The log file on disk keeps its full history." => "Yalnız cari tabın jurnal panelini boşaldır. Diskdəki jurnal faylı bütün tarixçəni saxlayır.",
-        "Every tab keeps its own log. Background progress bars and errors appear here, and you can drag the panel's top edge to resize it." => "Hər tab öz jurnalını saxlayır. Fon proseslərinin gedişatı və xətalar burada görünür, panelin yuxarı kənarını sürükləyərək ölçüsünü dəyişə bilərsiniz.",
+        "Each tab has its own log. Switching tabs clears the previous tab's log so only the active tab's output is shown. Background progress bars and errors appear here, and you can drag the panel's top edge to resize it." => "Hər tabın öz jurnalı var. Tab dəyişdirildikdə əvvəlki tabın jurnalı silinir və yalnız aktiv tabın çıxışı göstərilir. Fon proseslərinin gedişatı və xətalar burada görünür, panelin yuxarı kənarını sürükləyərək ölçüsünü dəyişə bilərsiniz.",
         "Lists Run/RunOnce keys, Startup folders, scheduled tasks, services and drivers, and marks entries with suspicious indicators. Click a row for details and removal guidance." => "Run/RunOnce açarlarını, Startup qovluqlarını, planlaşdırılmış tapşırıqları, xidmətləri və sürücüləri siyahıya alır, şübhəli göstəriciləri olan qeydləri işarələyir. Təfərrüatlar və silmə təlimatı üçün sətrə klikləyin.",
         "Offline malware protection. Quick scan uses heuristics on files (packing, entropy, suspicious imports, scripts, keylogger APIs). Real-time protection monitors processes, core Windows modules and startup entries, and can block and quarantine threats automatically. Findings can be quarantined or deleted, with step-by-step remediation guidance below." => "Oflayn zərərli proqram qorunması. Sürətli skan fayllarda evristikadan istifadə edir (paketləmə, entropiya, şübhəli importlar, skriptlər, keylogger API-ləri). Real vaxtda qorunma prosesləri, əsas Windows modullarını və avtostart qeydlərini izləyir, təhdidləri avtomatik bloklaya və karantinə ala bilər. Tapıntılar karantinə alına və ya silinə bilər, aşağıda addım-addım təmizləmə təlimatı var.",
         "Open a .psbu backup made on this or another PC (or drop it on the window) and install the selected applications, AppData folders and registry keys." => "Bu və ya başqa kompüterdə yaradılmış .psbu ehtiyat nüsxəsini açın (və ya pəncərəyə sürükləyin) və seçilmiş tətbiqləri, AppData qovluqlarını və registry açarlarını quraşdırın.",
@@ -535,7 +541,7 @@ pub fn tr_template(en: &'static str) -> &'static str {
         "The highlighted button performs the main action of the current tab, for example Capture & build setup, Create backup or Quarantine selected. The green status line below it reports the latest result." => "Vurğulanmış düymə cari tabın əsas əməliyyatını yerinə yetirir, məsələn Ehtiyyat nüsxəsini çıxart, Ehtiyat nüsxəsi yarat və ya Seçilmişləri karantinə al. Altındakı yaşıl sətir son nəticəni göstərir.",
         "The workspace changes with the selected tab. Headings stay at the top, lists fill the middle, and the Action column lives in the bottom panel." => "İş sahəsi seçilmiş taba görə dəyişir. Başlıqlar yuxarıda qalır, siyahılar ortanı doldurur, Əməliyyat sütunu isə aşağı paneldədir.",
         "This is the first tab on a fresh install. Pick an installed application and press Capture & build setup to package its files, registry keys and AppData. Switch to Backup to create a .psbu backup of one or more applications." => "Bu, təmiz quraşdırmada ilk tabdır. Quraşdırılmış tətbiqi seçin və onun fayllarını, registry açarlarını və AppData-nı paketləmək üçün Ehtiyyat nüsxəsini çıxart düyməsinə bas. Bir və ya bir neçə tətbiqin .psbu ehtiyat nüsxəsini yaratmaq üçün Ehtiyat nüsxəsi rejiminə keçin.",
-        "This strip holds every workspace tab. Click a numbered tab to switch tools; your current tab, its own log and its selections are kept while you move around." => "Bu zolaqda bütün iş sahəsi tabları var. Alət dəyişmək üçün nömrəli taba klikləyin; keçid edərkən cari tab, onun jurnalı və seçimləri saxlanılır.",
+        "This strip holds every workspace tab. Click a numbered tab to switch tools; your current tab and its selections are kept while you move around." => "Bu zolaqda bütün iş sahəsi tabları var. Alət dəyişmək üçün nömrəli taba klikləyin; keçid edərkən cari tab və onun seçimləri saxlanılır.",
         "This tab now sits at the end of the strip. Use it to unpack a setup/installer and repack it as a standalone setup." => "Bu tab indi zolağın sonundadır. Quraşdırıcını açmaq və müstəqil quraşdırıcı kimi yenidən paketləmək üçün istifadə edin.",
         "This tour runs only on first launch. Clear Show guided hints to turn hints off, or press Replay guided hints to see it again." => "Bu tur yalnız ilk açılışda işləyir. İpucları söndürmək üçün Show guided hints işarəsini götürün və ya yenidən görmək üçün Replay guided hints düyməsini basın.",
         "Turn animations off on older PCs: screens open instantly and the log updates without the typing effect." => "Köhnə kompüterlərdə animasiyaları söndürün: ekranlar dərhal açılır və jurnal yazma effekti olmadan yenilənir.",
@@ -1191,6 +1197,14 @@ fn generated_pattern(en: &str) -> Option<String> {
     if let Some(rest) = en.strip_prefix("WARNING: could not remove ") {
         return Some(format!("XƏBƏRDARLIQ: silinə bilmədi {}", rest));
     }
+    if let Some(rest) = en.strip_prefix("WARNING: could not copy scheduled task ") {
+        if let Some((task, e)) = rest.split_once(": ") {
+            return Some(format!(
+                "XƏBƏRDARLIQ: planlaşdırılmış tapşırıq köçürülə bilmədi {}: {}",
+                task, e
+            ));
+        }
+    }
     if let Some(rest) = en.strip_prefix("WARNING: could not copy ") {
         return Some(format!("XƏBƏRDARLIQ: köçürülə bilmədi {}", rest));
     }
@@ -1346,6 +1360,24 @@ fn generated_pattern(en: &str) -> Option<String> {
         if let Some(count) = rest.strip_suffix(" files)...") {
             return Some(format!("Yük yığılır ({} fayl)...", count));
         }
+    }
+    if let Some(rest) = en.strip_prefix("Scheduled task matched the install folder: ") {
+        return Some(format!(
+            "Planlaşdırılmış tapşırıq quraşdırma qovluğu ilə uyğunlaşdı: {}",
+            rest
+        ));
+    }
+    if let Some(rest) = en.strip_prefix("Including scheduled task: ") {
+        return Some(format!("Planlaşdırılmış tapşırıq daxil edilir: {}", rest));
+    }
+    if let Some(rest) = en.strip_prefix("Skipped uncertain scheduled task: ") {
+        return Some(format!(
+            "Qeyri-müəyyən planlaşdırılmış tapşırıq atlandı: {}",
+            rest
+        ));
+    }
+    if let Some(rest) = en.strip_prefix("Scheduled tasks: ") {
+        return Some(format!("Planlaşdırılmış tapşırıqlar: {}", rest));
     }
     if let Some(rest) = en.strip_prefix("Task Scheduler unavailable: ") {
         return Some(format!("Task Scheduler əlçatan deyil: {}", rest));

@@ -28,7 +28,7 @@ fn backup_roundtrip_restores_an_application_offline() {
 
     let out = root.join("probe.psbu");
     let log: core::Log = Arc::new(|_| {});
-    backup::create_backup(&[app], &out, false, false, &log).expect("backup failed");
+    backup::create_backup(&[app], &out, false, false, false, None, &log).expect("backup failed");
     assert!(out.is_file(), "backup file was not created");
 
     let manifest = backup::read_manifest(&out).expect("backup manifest is unreadable");

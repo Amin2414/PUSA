@@ -1018,12 +1018,82 @@ fn safe_task_file(path: &str, name: &str) -> String {
     file.chars().take(120).collect()
 }
 
-fn collect_tasks(
+/// How confidently a scheduled task can be linked to an application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskRelation {
+    /// The task XML points inside the application's install folder or at its
+    /// main executable, so it definitely belongs to the application.
+    Related,
+    /// The task name, path or XML mentions the application, but its command
+    /// is outside the install folder. PUSA asks the user before including it.
+    Uncertain,
+}
+
+/// Callback asked to confirm a scheduled task whose relation to an
+/// application cannot be proven from its path. Returning `false` (the default
+/// answer) leaves the task out of the capture.
+pub type TaskConfirm<'a> = dyn Fn(&str, &TaskCandidate) -> bool + 'a;
+
+/// One scheduled task found while inspecting an application.
+#[derive(Clone, Debug)]
+pub struct TaskCandidate {
+    pub info: TaskInfo,
+    pub full_path: String,
+    pub xml: String,
+    pub relation: TaskRelation,
+}
+
+impl TaskCandidate {
+    /// Command line shown to the user when PUSA asks whether to include an
+    /// uncertain scheduled task.
+    pub fn command(&self) -> String {
+        let command = xml_text_element(&self.xml, "command").unwrap_or_default();
+        let arguments = xml_text_element(&self.xml, "arguments").unwrap_or_default();
+        match (command.is_empty(), arguments.is_empty()) {
+            (false, false) => format!("{} {}", command, arguments),
+            (false, true) => command,
+            (true, false) => arguments,
+            (true, true) => String::new(),
+        }
+    }
+}
+
+/// Extract the text of the first `<tag>...</tag>` element, case-insensitively.
+fn xml_text_element(xml: &str, tag: &str) -> Option<String> {
+    let low = xml.to_lowercase();
+    let open_prefix = format!("<{}", tag);
+    let mut search_from = 0usize;
+    while let Some(found) = low[search_from..].find(&open_prefix) {
+        let start = search_from + found;
+        let after = start + open_prefix.len();
+        let boundary = low[after..].chars().next();
+        if matches!(boundary, Some(c) if c == '>' || c.is_whitespace() || c == '/') {
+            let open_end = low[after..].find('>').map(|pos| after + pos)?;
+            if low[after..open_end].trim_end().ends_with('/') {
+                return None;
+            }
+            let close = format!("</{}>", tag);
+            let end = low[open_end..].find(&close).map(|pos| open_end + pos)?;
+            let text = xml[open_end + 1..end].trim();
+            if text.is_empty() {
+                return None;
+            }
+            return Some(
+                text.replace("&quot;", "\"")
+                    .replace("&apos;", "'")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&amp;", "&"),
+            );
+        }
+        search_from = after;
+    }
+    None
+}
+
+fn collect_tasks_raw(
     folder: &ITaskFolder,
-    base: &str,
-    dest_dir: &Path,
-    out: &mut Vec<TaskInfo>,
-    log: &Log,
+    out: &mut Vec<(String, String, String, String)>,
     depth: usize,
 ) {
     unsafe {
@@ -1036,20 +1106,16 @@ fn collect_tasks(
                     let Ok(xml) = task.Xml() else {
                         continue;
                     };
-                    let xml_text = xml.to_string();
-                    if !xml_text.to_lowercase().contains(base) {
-                        continue;
-                    }
                     let name = task.Name().map(|n| n.to_string()).unwrap_or_default();
                     if name.is_empty() {
                         continue;
                     }
                     let full_path = task.Path().map(|p| p.to_string()).unwrap_or_default();
-                    let path = task_folder_of(&full_path);
-                    let file = safe_task_file(&path, &name);
-                    if fs::write(dest_dir.join(&file), xml_text.as_bytes()).is_ok() {
-                        out.push(TaskInfo { name, path, file });
+                    if full_path.is_empty() {
+                        continue;
                     }
+                    let path = task_folder_of(&full_path);
+                    out.push((full_path, name, path, xml.to_string()));
                 }
             }
         }
@@ -1060,7 +1126,7 @@ fn collect_tasks(
             if let Ok(count) = folders.Count() {
                 for i in 0..count {
                     if let Ok(sub) = folders.get_Item(&VARIANT::from(i)) {
-                        collect_tasks(&sub, base, dest_dir, out, log, depth + 1);
+                        collect_tasks_raw(&sub, out, depth + 1);
                     }
                 }
             }
@@ -1068,16 +1134,215 @@ fn collect_tasks(
     }
 }
 
-pub fn find_scheduled_tasks(folder: &str, dest_dir: &Path, log: &Log) -> Vec<TaskInfo> {
+const GENERIC_TASK_TOKENS: &[&str] = &[
+    "microsoft",
+    "windows",
+    "update",
+    "updates",
+    "updater",
+    "service",
+    "services",
+    "helper",
+    "launcher",
+    "setup",
+    "install",
+    "installer",
+    "uninstall",
+    "agent",
+    "client",
+    "desktop",
+    "application",
+    "applications",
+    "app",
+    "apps",
+    "system",
+    "manager",
+    "center",
+    "centre",
+    "control",
+    "store",
+    "cloud",
+    "experience",
+    "preview",
+    "runtime",
+    "host",
+    "driver",
+    "drivers",
+    "task",
+    "tasks",
+    "scheduler",
+    "background",
+    "startup",
+    "start",
+    "boot",
+    "auto",
+    "automatic",
+    "user",
+    "users",
+    "program",
+    "programs",
+    "software",
+    "tool",
+    "tools",
+    "suite",
+    "edition",
+    "version",
+    "exe",
+    "dll",
+    "msi",
+    "x64",
+    "x86",
+    "arm64",
+    "64bit",
+    "32bit",
+    "32",
+    "64",
+    "corporation",
+    "corp",
+    "company",
+    "limited",
+    "ltd",
+    "inc",
+    "gmbh",
+    "technologies",
+    "technology",
+    "solutions",
+];
+
+/// Whether `haystack` contains `token`. Short tokens must appear as a whole
+/// word so `code` does not match `encode`; longer application names may match
+/// inside compound task names such as `GoogleUpdateTaskMachine`.
+fn identity_token_in(haystack: &str, token: &str) -> bool {
+    if token.len() >= 6 {
+        return haystack.contains(token);
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(token) {
+        let at = start + pos;
+        let before_ok = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let after = at + token.len();
+        let after_ok = after >= bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = token.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        start = at + step;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Whether `haystack` mentions `path` as a path, not as the prefix of a
+/// different folder name (`C:\Apps\Foo` must not match `C:\Apps\Foobar`).
+fn xml_mentions_path(haystack: &str, path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(path) {
+        let at = start + pos;
+        let after = at + path.len();
+        let next_ok = haystack[after..]
+            .chars()
+            .next()
+            .map(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != '-')
+            .unwrap_or(true);
+        if next_ok {
+            return true;
+        }
+        start = after;
+        if start >= haystack.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Classify one scheduled task against an application.
+///
+/// `Related` is only returned when the task XML references the install folder
+/// or main executable. When the task merely mentions the application name in
+/// its name, path or arguments, it is `Uncertain` so the user can decide.
+fn task_relation(
+    app_names: &[&str],
+    main_exe: Option<&str>,
+    folder: &str,
+    task_name: &str,
+    task_path: &str,
+    xml: &str,
+) -> Option<TaskRelation> {
+    let xml_low = xml.to_lowercase().replace('/', "\\");
+    let folder_norm = core::normalize_path(Path::new(folder))
+        .to_string_lossy()
+        .to_lowercase();
+    let folder_key = folder_norm.trim_end_matches('\\');
+    if folder_key.len() >= 4 && folder_key.contains('\\') && xml_mentions_path(&xml_low, folder_key)
+    {
+        return Some(TaskRelation::Related);
+    }
+    if let Some(exe) = main_exe {
+        let exe_norm = core::normalize_path(Path::new(exe))
+            .to_string_lossy()
+            .to_lowercase();
+        if xml_mentions_path(&xml_low, &exe_norm) {
+            return Some(TaskRelation::Related);
+        }
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    for name in app_names {
+        for token in name
+            .to_lowercase()
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|t| t.len() >= 4 && !GENERIC_TASK_TOKENS.contains(t))
+        {
+            tokens.push(token.to_string());
+        }
+    }
+    if let Some(exe) = main_exe {
+        if let Some(stem) = Path::new(exe).file_stem().and_then(|s| s.to_str()) {
+            let low = stem.to_lowercase();
+            if low.len() >= 4 && !GENERIC_TASK_TOKENS.contains(&low.as_str()) {
+                tokens.push(low);
+            }
+        }
+    }
+    tokens.sort();
+    tokens.dedup();
+    if tokens.is_empty() {
+        return None;
+    }
+    let haystack = format!("{} {} {}", task_name, task_path, xml).to_lowercase();
+    if tokens
+        .iter()
+        .any(|token| identity_token_in(&haystack, token))
+    {
+        return Some(TaskRelation::Uncertain);
+    }
+    None
+}
+
+/// Enumerate scheduled tasks that are related or potentially related to an
+/// application. Strongly related tasks are matched by install path; uncertain
+/// candidates only mention the application by name and need user approval.
+pub fn inspect_scheduled_tasks(
+    app_info: &AppInfo,
+    app_display: &str,
+    folder: &str,
+    main_exe: Option<&str>,
+    log: &Log,
+) -> Vec<TaskCandidate> {
     let folder = core::normalize_path(Path::new(folder))
         .to_string_lossy()
         .to_string();
-    if folder.is_empty() || !dest_dir.is_dir() {
+    if folder.is_empty() {
         return Vec::new();
     }
-    let base = folder.trim_end_matches('\\').to_lowercase();
     com_ready();
-    let mut out = Vec::new();
+    let mut raw = Vec::new();
     unsafe {
         let service: ITaskService =
             match CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER) {
@@ -1093,8 +1358,93 @@ pub fn find_scheduled_tasks(folder: &str, dest_dir: &Path, log: &Log) -> Vec<Tas
             return Vec::new();
         }
         match service.GetFolder(&BSTR::from("\\")) {
-            Ok(root) => collect_tasks(&root, &base, dest_dir, &mut out, log, 0),
+            Ok(root) => collect_tasks_raw(&root, &mut raw, 0),
             Err(e) => log(&format!("Cannot open the task folder: {}", e)),
+        }
+    }
+
+    let app_names = [app_info.name.as_str(), app_display];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (full_path, name, path, xml) in raw {
+        if !seen.insert(full_path.to_lowercase()) {
+            continue;
+        }
+        let Some(relation) = task_relation(&app_names, main_exe, &folder, &name, &path, &xml)
+        else {
+            continue;
+        };
+        let file = safe_task_file(&path, &name);
+        out.push(TaskCandidate {
+            info: TaskInfo { name, path, file },
+            full_path,
+            xml,
+            relation,
+        });
+    }
+    out.sort_by(|a, b| a.full_path.to_lowercase().cmp(&b.full_path.to_lowercase()));
+    out
+}
+
+/// Write the selected tasks' XML files into `dest_dir` and return the
+/// `TaskInfo` list stored in the setup payload. Tasks whose relation is
+/// uncertain are included only when `confirm` agrees; without a callback the
+/// answer defaults to No.
+pub fn stage_scheduled_tasks(
+    candidates: &[TaskCandidate],
+    dest_dir: &Path,
+    app_display: &str,
+    confirm: Option<&TaskConfirm<'_>>,
+    log: &Log,
+) -> Vec<TaskInfo> {
+    if candidates.is_empty() || !dest_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if progress::cancelled() {
+            break;
+        }
+        if !seen.insert(candidate.full_path.to_lowercase()) {
+            continue;
+        }
+        let include = match candidate.relation {
+            TaskRelation::Related => {
+                log(&format!(
+                    "Scheduled task matched the install folder: {}",
+                    candidate.full_path
+                ));
+                true
+            }
+            TaskRelation::Uncertain => {
+                let approved = confirm
+                    .map(|ask| ask(app_display, candidate))
+                    .unwrap_or(false);
+                if approved {
+                    log(&format!(
+                        "Including scheduled task: {}",
+                        candidate.full_path
+                    ));
+                } else {
+                    log(&format!(
+                        "Skipped uncertain scheduled task: {}",
+                        candidate.full_path
+                    ));
+                }
+                approved
+            }
+        };
+        if !include {
+            continue;
+        }
+        let dest = dest_dir.join(&candidate.info.file);
+        match fs::write(&dest, candidate.xml.as_bytes()) {
+            Ok(_) => out.push(candidate.info.clone()),
+            Err(e) => log(&format!(
+                "WARNING: could not copy scheduled task {}: {}",
+                candidate.full_path, e
+            )),
         }
     }
     if !out.is_empty() {
@@ -1946,6 +2296,8 @@ pub fn capture_app(
     log: &Log,
     install_folder: Option<String>,
     capture_registry: bool,
+    include_tasks: bool,
+    confirm_task: Option<&TaskConfirm<'_>>,
 ) -> Result<String, String> {
     let result = capture_app_inner(
         app_info,
@@ -1958,6 +2310,8 @@ pub fn capture_app(
         log,
         install_folder,
         capture_registry,
+        include_tasks,
+        confirm_task,
     );
     if progress::cancelled() {
         // A cancelled capture must not leave a half-written setup or staged
@@ -1981,6 +2335,8 @@ fn capture_app_inner(
     log: &Log,
     install_folder: Option<String>,
     capture_registry: bool,
+    include_tasks: bool,
+    confirm_task: Option<&TaskConfirm<'_>>,
 ) -> Result<String, String> {
     progress::check()?;
     let app = if app_display.trim().is_empty() {
@@ -2198,9 +2554,13 @@ fn capture_app_inner(
             }
             drivers = staged;
         }
-        let tasks_dir = payload.join("_pusa").join("tasks");
-        core::ensure_dir(&tasks_dir);
-        tasks = find_scheduled_tasks(&loc, &tasks_dir, log);
+        if include_tasks {
+            let tasks_dir = payload.join("_pusa").join("tasks");
+            core::ensure_dir(&tasks_dir);
+            let candidates =
+                inspect_scheduled_tasks(app_info, &app, &loc, main_exe.as_deref(), log);
+            tasks = stage_scheduled_tasks(&candidates, &tasks_dir, &app, confirm_task, log);
+        }
         firewall = find_firewall_rules(&loc, log);
         env_vars = find_env_vars(&loc, log);
         if !drivers.is_empty() || !tasks.is_empty() || !firewall.is_empty() || !env_vars.is_empty()
@@ -2419,5 +2779,172 @@ mod tests {
             assert_eq!(deduped[0].name, "PowerToys (Preview) x64");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn task_candidate(
+        name: &str,
+        task_path: &str,
+        xml: &str,
+        relation: TaskRelation,
+    ) -> TaskCandidate {
+        let file = safe_task_file(task_path, name);
+        TaskCandidate {
+            info: TaskInfo {
+                name: name.to_string(),
+                path: task_path.to_string(),
+                file,
+            },
+            full_path: format!("{}{}", task_path, name),
+            xml: xml.to_string(),
+            relation,
+        }
+    }
+
+    #[test]
+    fn task_relation_distinguishes_folder_matches_from_name_guesses() {
+        let folder = r"C:\Apps\Example";
+        let xml_in_folder = r#"<Task><Actions><Exec><Command>C:\Apps\Example\example.exe</Command>
+            <Arguments>--background</Arguments></Exec></Actions></Task>"#;
+        let xml_elsewhere = r#"<Task><Actions><Exec><Command>C:\Program Files\Common Files\updater.exe</Command>
+            </Exec></Actions></Task>"#;
+        assert_eq!(
+            task_relation(
+                &["Example Browser"],
+                Some(r"C:\Apps\Example\example.exe"),
+                folder,
+                "Example Browser Updater",
+                r"\ExampleBrowser",
+                xml_in_folder,
+            ),
+            Some(TaskRelation::Related)
+        );
+        assert_eq!(
+            task_relation(
+                &["Example Browser"],
+                Some(r"C:\Apps\Example\example.exe"),
+                folder,
+                "Example Browser Updater",
+                r"\ExampleBrowser",
+                xml_elsewhere,
+            ),
+            Some(TaskRelation::Uncertain)
+        );
+        assert_eq!(
+            task_relation(
+                &["Example Browser"],
+                Some(r"C:\Apps\Example\example.exe"),
+                folder,
+                "Windows Update",
+                r"\Microsoft\Windows\Update",
+                xml_elsewhere,
+            ),
+            None
+        );
+        // A sibling folder sharing the prefix must not count as a match.
+        let sibling = r#"<Task><Actions><Exec><Command>C:\Apps\ExampleOther\tool.exe</Command>
+            </Exec></Actions></Task>"#;
+        assert_eq!(
+            task_relation(
+                &["Different App"],
+                None,
+                folder,
+                "Other tool",
+                r"\Other",
+                sibling,
+            ),
+            None
+        );
+        // Very broad install folders (for example a drive root) never mark a
+        // task as related on their own.
+        assert_eq!(
+            task_relation(
+                &["Different App"],
+                None,
+                r"C:\",
+                "Other tool",
+                r"\Other",
+                sibling,
+            ),
+            None
+        );
+        // Unicode names with short tokens are handled without splitting a
+        // character boundary.
+        let unicode_xml = r#"<Task><Actions><Exec><Command>C:\Tools\cay.exe</Command>
+            </Exec></Actions></Task>"#;
+        assert_eq!(
+            task_relation(
+                &["Çay Evi"],
+                None,
+                r"C:\Apps\Example",
+                "Çayxana Çay",
+                r"\Ayarlar",
+                unicode_xml,
+            ),
+            Some(TaskRelation::Uncertain)
+        );
+    }
+
+    #[test]
+    fn task_command_is_extracted_from_xml() {
+        let candidate = task_candidate(
+            "Example Updater",
+            r"\ExampleBrowser",
+            r#"<Task><Actions><Exec><Command>"C:\Apps\Example\update.exe"</Command>
+                <Arguments>--silent &amp; --quiet</Arguments></Exec></Actions></Task>"#,
+            TaskRelation::Uncertain,
+        );
+        assert_eq!(
+            candidate.command(),
+            r#""C:\Apps\Example\update.exe" --silent & --quiet"#
+        );
+    }
+
+    #[test]
+    fn staging_tasks_asks_before_including_uncertain_ones() {
+        let root = std::env::temp_dir().join(format!("pusa_tasks_stage_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let related = task_candidate(
+            "Example Sync",
+            r"\ExampleBrowser",
+            r#"<Task><Actions><Exec><Command>C:\Apps\Example\example.exe</Command>
+                </Exec></Actions></Task>"#,
+            TaskRelation::Related,
+        );
+        let uncertain = task_candidate(
+            "Example Update",
+            r"\ExampleBrowser",
+            r#"<Task><Actions><Exec><Command>C:\Program Files\Common Files\upd.exe</Command>
+                </Exec></Actions></Task>"#,
+            TaskRelation::Uncertain,
+        );
+        let candidates = vec![related.clone(), uncertain.clone()];
+        let log: Log = std::sync::Arc::new(|_| {});
+
+        // Without a confirmation callback uncertain tasks default to No.
+        let skipped = stage_scheduled_tasks(&candidates, &root, "Example Browser", None, &log);
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].name, "Example Sync");
+        assert!(root.join(&related.info.file).is_file());
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let seen = std::cell::RefCell::new(Vec::<String>::new());
+        let refuse = |_app: &str, candidate: &TaskCandidate| {
+            seen.borrow_mut().push(candidate.info.name.clone());
+            false
+        };
+        let declined =
+            stage_scheduled_tasks(&candidates, &root, "Example Browser", Some(&refuse), &log);
+        assert_eq!(declined.len(), 1);
+        assert_eq!(seen.borrow().as_slice(), ["Example Update"]);
+        assert!(!root.join(&uncertain.info.file).exists());
+
+        let accept = |_app: &str, _candidate: &TaskCandidate| true;
+        let included =
+            stage_scheduled_tasks(&candidates, &root, "Example Browser", Some(&accept), &log);
+        assert_eq!(included.len(), 2);
+        assert!(root.join(&uncertain.info.file).is_file());
+        let _ = fs::remove_dir_all(&root);
     }
 }

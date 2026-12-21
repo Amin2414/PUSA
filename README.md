@@ -6,7 +6,9 @@ in the default tab order. **UnpackPMA** is hidden until enabled under
 
 1. **Capture & Back up** — capture one installed application as a
    standalone setup, or package all installed applications (or a selection)
-   into one `.psbu` file with optional AppData and registry data.
+   into one `.psbu` file with optional AppData, registry data and related Task
+   Scheduler tasks (tasks are off by default; PUSA asks before including a task
+   it cannot confidently link to the app).
 2. **Restore from a backup** — open a `.psbu` file, choose the applications it
    contains and install them on another PC, offline.
 3. **Registry & AppData** — audit registry keys and AppData folders for
@@ -280,8 +282,10 @@ from the top, while the log erases like a held Backspace key and then types the
 new content in.
 **Clear log** uses the same backspace animation. Content fades and slides in
 when the app opens, and switching tabs slides the new panel into place. The
-installed-app list keeps a fixed width while scrolling and can be widened or
-narrowed by dragging its edge.
+log panel shows only the active tab: switching tabs clears the log of the tab
+being left so its lines do not appear on another tab. The installed-app list
+keeps a fixed width while scrolling and can be widened or narrowed by dragging
+its edge.
 Application icons keep their transparency instead of being drawn on a white
 square. The capture tab can show **Installed applications** (ordinary apps only)
 or **All applications** (including runtimes, SDKs and other system components),
@@ -469,6 +473,8 @@ thread and the log keeps only its newest 800 lines shaped, which keeps
 scrolling smooth on weak hardware. The log panel is per-tab: each workflow keeps
 its own buffer and progress bars, so a Leftovers scan never displays
 installed-application counts and an Autoruns scan never displays capture output.
+Switching tabs discards the log of the tab being left, so old lines never linger
+on another tab; returning to a tab does not restore lines from before the switch.
 Switching to Registry & AppData, pressing **Refresh** and returning to Capture &
 Back up no longer duplicates lines in that tab's log; shared background scans
 are recorded only once.
@@ -499,10 +505,17 @@ The **Capture & Back up** tab has two modes. *Capture an installed app*
 builds one standalone setup. *Back up apps to one file* packages installed
 applications into one `.psbu` file for offline migration to another PC. It can
 back up **all installed applications** or a **selection**, with optional
-**AppData** and **registry** data. Each application is captured with the normal
-capture pipeline and embedded as its own standalone PUSA setup, so services,
-drivers, scheduled tasks, firewall rules, environment variables, shortcuts and
-the Apps & features entry are restored too.
+**AppData**, **registry** and **Task Scheduler task** data. Each application is
+captured with the normal capture pipeline and embedded as its own standalone
+PUSA setup, so services, drivers, scheduled tasks, firewall rules, environment
+variables, shortcuts and the Apps & features entry are restored too.
+
+**Include related Task Scheduler tasks** is available for both capture and
+backup and is unchecked by default. When enabled, PUSA matches task XML that
+points into the app's install folder or at its main executable automatically.
+A task that only mentions the app by name or path is uncertain: PUSA asks about
+it with **No** as the default answer, and dismissing the prompt leaves the task
+out of the capture.
 
 The **Restore from a backup** tab opens such a file, lists the applications it
 contains (with `[admin]`, `[AppData]` and `[registry]` tags) and installs the

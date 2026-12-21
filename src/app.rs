@@ -82,6 +82,11 @@ enum Msg {
         path: PathBuf,
         result: Result<protection::InspectionReport, String>,
     },
+    TaskPrompt {
+        app: String,
+        candidate: capture::TaskCandidate,
+        reply: Sender<bool>,
+    },
     UpdateChecked {
         result: Result<Option<update::Release>, String>,
         auto: bool,
@@ -259,6 +264,14 @@ struct HintStep {
 /// per point and rounded wrap width.
 type LogGalley = Option<((usize, ThemeKind, u32, i32), Arc<egui::Galley>)>;
 
+/// A scheduled task the capture worker is waiting to hear about. The modal
+/// answers No by default, so dismissing it never adds an unconfirmed task.
+struct PendingTaskPrompt {
+    app: String,
+    candidate: capture::TaskCandidate,
+    reply: Sender<bool>,
+}
+
 pub struct PusaApp {
     current: Feature,
     /// Manual tab order. Hidden tabs stay in this list so showing them again
@@ -348,6 +361,7 @@ pub struct PusaApp {
     cap_appdata: bool,
     cap_reg: bool,
     cap_shortcuts: bool,
+    cap_tasks: bool,
     extra_keys: String,
     t2_busy: bool,
     t2_status: String,
@@ -359,6 +373,7 @@ pub struct PusaApp {
     b3_search: String,
     b3_appdata: bool,
     b3_reg: bool,
+    b3_tasks: bool,
     b3_out: String,
     b3_busy: bool,
     b3_status: String,
@@ -430,6 +445,7 @@ pub struct PusaApp {
     list_anim_phase_start: f64,
     list_anim_old_len: usize,
     list_anim_new_len: usize,
+    task_prompt: Option<PendingTaskPrompt>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
 }
@@ -442,6 +458,51 @@ fn tagged_log(tx: &Sender<Msg>, feature: Feature) -> Log {
             line: line.to_string(),
         });
     })
+}
+
+/// Ask the UI about a scheduled task whose relation to the app is uncertain.
+/// The worker blocks until the modal answers, and treats cancellation or a
+/// closed channel as No.
+fn task_confirmer(tx: Sender<Msg>) -> impl Fn(&str, &capture::TaskCandidate) -> bool {
+    move |app: &str, candidate: &capture::TaskCandidate| {
+        if progress::cancelled() {
+            return false;
+        }
+        let (reply_tx, reply_rx) = channel::<bool>();
+        if tx
+            .send(Msg::TaskPrompt {
+                app: app.to_string(),
+                candidate: candidate.clone(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        loop {
+            match reply_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(answer) => return answer,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if progress::cancelled() {
+                        return false;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return false,
+            }
+        }
+    }
+}
+
+/// Switching tabs discards the buffer of the tab being left so its log lines
+/// never linger on another tab, and returns the buffer of the tab being
+/// entered (which may hold output produced while it was in the background).
+fn switch_log_buffers(
+    tab_logs: &mut [String; FEATURE_COUNT],
+    leaving: Feature,
+    entering: Feature,
+) -> String {
+    tab_logs[leaving.index()].clear();
+    tab_logs[entering.index()].clone()
 }
 
 /// Use Windows' Segoe UI as the primary interface font while keeping egui's
@@ -622,6 +683,7 @@ impl PusaApp {
             cap_appdata: true,
             cap_reg: true,
             cap_shortcuts: true,
+            cap_tasks: false,
             extra_keys: String::new(),
             t2_busy: false,
             t2_status: String::new(),
@@ -631,6 +693,7 @@ impl PusaApp {
             b3_search: String::new(),
             b3_appdata: true,
             b3_reg: true,
+            b3_tasks: false,
             b3_out: backup_out,
             b3_busy: false,
             b3_status: String::new(),
@@ -681,6 +744,7 @@ impl PusaApp {
             list_anim_phase_start: 0.0,
             list_anim_old_len: 0,
             list_anim_new_len: 0,
+            task_prompt: None,
             tx,
             rx,
         };
@@ -1852,12 +1916,13 @@ impl PusaApp {
             .unwrap_or(old_pos);
         self.tab_anim_dir = if new_pos >= old_pos { 1.0 } else { -1.0 };
 
-        // Keep a separate log buffer for every feature. Switching tabs swaps
-        // the buffer shown in the log panel, so leftover output never shows
-        // application counts and autoruns output never shows capture jobs.
-        self.tab_logs[self.current.index()] = self.log_text.clone();
+        // Discard the log of the tab being left so its lines are removed when
+        // switching to another tab. The entered tab keeps any output that was
+        // produced in the background for it.
+        let leaving = self.current;
+        let new_log = switch_log_buffers(&mut self.tab_logs, leaving, feature);
         self.current = feature;
-        self.log_text = self.tab_logs[feature.index()].clone();
+        self.log_text = new_log;
         self.log_galley = None;
         if self.animations {
             self.log_display.clear();
@@ -2615,10 +2680,11 @@ impl PusaApp {
         steps.push(HintStep {
             key: HintKey::TabStrip,
             title: crate::i18n::tr("Welcome to PUSA"),
-            body:
-                crate::i18n::tr_template("This strip holds every workspace tab. Click a numbered tab to switch tools; \
-                   your current tab, its own log and its selections are kept while you move around.")
-                    .to_string(),
+            body: crate::i18n::tr_template(
+                "This strip holds every workspace tab. Click a numbered tab to switch tools; \
+                   your current tab and its selections are kept while you move around.",
+            )
+            .to_string(),
         });
         for feature in self.visible_features() {
             let (title, body) = match feature {
@@ -2706,8 +2772,9 @@ impl PusaApp {
             key: HintKey::LogPanel,
             title: crate::i18n::tr("Log panel"),
             body: crate::i18n::tr_template(
-                "Every tab keeps its own log. Background progress bars and errors appear here, \
-                   and you can drag the panel's top edge to resize it.",
+                "Each tab has its own log. Switching tabs clears the previous tab's log so only \
+                   the active tab's output is shown. Background progress bars and errors appear \
+                   here, and you can drag the panel's top edge to resize it.",
             )
             .to_string(),
         });
@@ -3279,6 +3346,7 @@ impl PusaApp {
         let use_reg = self.cap_reg;
         let include_appdata = self.cap_appdata;
         let shortcuts = self.cap_shortcuts;
+        let include_tasks = self.cap_tasks;
         let scope = self.t2_scope.clone();
 
         self.t2_busy = true;
@@ -3297,6 +3365,7 @@ impl PusaApp {
                 keys.retain(|k| capture::key_exists(k));
             }
             keys.extend(extra);
+            let confirm = task_confirmer(tx.clone());
             let result = capture::capture_app(
                 &a,
                 &out_exe,
@@ -3308,6 +3377,12 @@ impl PusaApp {
                 &log,
                 install_folder,
                 use_reg,
+                include_tasks,
+                if include_tasks {
+                    Some(&confirm as &capture::TaskConfirm<'_>)
+                } else {
+                    None
+                },
             );
             let result = if progress::cancelled() {
                 Err(progress::CANCELLED.to_string())
@@ -4742,7 +4817,10 @@ impl PusaApp {
                     )
                     .clicked()
                     {
-                        self.t2_backup = false;
+                        if self.t2_backup {
+                            self.t2_backup = false;
+                            self.clear_log_panel();
+                        }
                     }
                     if animated_button(
                         ui,
@@ -4756,7 +4834,10 @@ impl PusaApp {
                     )
                     .clicked()
                     {
-                        self.t2_backup = true;
+                        if !self.t2_backup {
+                            self.t2_backup = true;
+                            self.clear_log_panel();
+                        }
                     }
                 });
                 ui.separator();
@@ -4982,6 +5063,14 @@ impl PusaApp {
                                                 "Create Desktop & Start-Menu shortcut to main app",
                                             ),
                                         );
+                                        ui.checkbox(
+                                            &mut self.cap_tasks,
+                                            crate::i18n::tr("Include related Task Scheduler tasks"),
+                                        )
+                                        .on_hover_text(crate::i18n::tr(
+                                            "Off by default. PUSA asks before including a task it \
+                                             cannot confidently link to the app.",
+                                        ));
                                         ui.separator();
                                         ui.label(crate::i18n::tr(
                                             "Extra registry keys (one per line, e.g. \
@@ -5294,6 +5383,14 @@ impl PusaApp {
                                     &mut self.b3_reg,
                                     crate::i18n::tr("Include registry data"),
                                 );
+                                ui.checkbox(
+                                    &mut self.b3_tasks,
+                                    crate::i18n::tr("Include related Task Scheduler tasks"),
+                                )
+                                .on_hover_text(crate::i18n::tr(
+                                    "Off by default. PUSA asks before including a task it \
+                                     cannot confidently link to the app.",
+                                ));
                                 ui.separator();
                                 ui.label(
                                     egui::RichText::new(crate::i18n::tr(
@@ -6114,6 +6211,78 @@ impl PusaApp {
         }
     }
 
+    /// Ask the user whether an uncertain scheduled task belongs to the app.
+    /// No is the default: Enter, Escape, clicking outside or closing the
+    /// window all answer No and leave the task out of the capture.
+    fn task_prompt_window(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = self.task_prompt.take() else {
+            return;
+        };
+        let mut answer: Option<bool> = None;
+        let command = prompt.candidate.command();
+        let modal = egui::Modal::new(egui::Id::unique("task_prompt")).show(ctx, |ui| {
+            ui.set_width(520.0);
+            ui.label(
+                egui::RichText::new(crate::i18n::tr("Include scheduled task?"))
+                    .size(18.0)
+                    .strong()
+                    .color(theme::heading_color(self.theme)),
+            );
+            ui.add_space(6.0);
+            ui.label(crate::i18n::trf(
+                "PUSA is not sure whether this scheduled task belongs to {}.",
+                &[prompt.app.as_str()],
+            ));
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new(crate::i18n::tr("Task")).strong());
+            ui.add(
+                egui::Label::new(egui::RichText::new(&prompt.candidate.info.name).strong()).wrap(),
+            );
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(crate::i18n::tr("Location")).strong());
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&prompt.candidate.info.path)
+                        .monospace()
+                        .small(),
+                )
+                .wrap(),
+            );
+            if !command.is_empty() {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(crate::i18n::tr("Command")).strong());
+                ui.add(egui::Label::new(egui::RichText::new(&command).monospace().small()).wrap());
+            }
+            ui.add_space(8.0);
+            ui.label(crate::i18n::tr(
+                "Include this task in the capture? The default answer is No.",
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, true, crate::i18n::tr("No")).clicked() {
+                    answer = Some(false);
+                }
+                if animated_button(ui, true, None, egui::Button::new(crate::i18n::tr("Yes")))
+                    .clicked()
+                {
+                    answer = Some(true);
+                }
+            });
+        });
+        if answer.is_none()
+            && (modal.backdrop_response.clicked()
+                || ctx.input(|i| i.key_pressed(egui::Key::Escape))
+                || ctx.input(|i| i.key_pressed(egui::Key::Enter)))
+        {
+            answer = Some(false);
+        }
+        if let Some(answer) = answer {
+            let _ = prompt.reply.send(answer);
+        } else {
+            self.task_prompt = Some(prompt);
+        }
+    }
+
     /// Confirmation for the destructive cleanup action. Nothing is deleted
     /// until the user presses the accent button in this modal.
     fn leftover_confirm_window(&mut self, ctx: &egui::Context) {
@@ -6274,6 +6443,7 @@ impl PusaApp {
         let apps: Vec<AppInfo> = targets.iter().map(|&idx| self.apps[idx].clone()).collect();
         let include_appdata = self.b3_appdata;
         let include_registry = self.b3_reg;
+        let include_tasks = self.b3_tasks;
         self.b3_busy = true;
         self.b3_status = crate::i18n::trf(
             "Backing up {} application(s)...",
@@ -6288,8 +6458,20 @@ impl PusaApp {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             progress::begin("backup", "Creating the backup file");
-            let result =
-                backup::create_backup(&apps, &out, include_appdata, include_registry, &log);
+            let confirm = task_confirmer(tx.clone());
+            let result = backup::create_backup(
+                &apps,
+                &out,
+                include_appdata,
+                include_registry,
+                include_tasks,
+                if include_tasks {
+                    Some(&confirm as &capture::TaskConfirm<'_>)
+                } else {
+                    None
+                },
+                &log,
+            );
             let result = if progress::cancelled() {
                 Err(progress::CANCELLED.to_string())
             } else {
@@ -6403,6 +6585,20 @@ impl PusaApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Log { feature, line } => self.write_log_for(feature, &line),
+                Msg::TaskPrompt {
+                    app,
+                    candidate,
+                    reply,
+                } => {
+                    let next = PendingTaskPrompt {
+                        app,
+                        candidate,
+                        reply,
+                    };
+                    if let Some(previous) = self.task_prompt.replace(next) {
+                        let _ = previous.reply.send(false);
+                    }
+                }
                 Msg::Apps {
                     scan_id,
                     refresh,
@@ -7105,6 +7301,7 @@ impl eframe::App for PusaApp {
         self.protection_confirm_windows(ui.ctx());
         self.protection_inspect_windows(ui.ctx());
         self.update_prompt_window(ui.ctx());
+        self.task_prompt_window(ui.ctx());
         self.hint_overlay(ui.ctx());
     }
 }
@@ -7776,6 +7973,28 @@ mod tests {
         let all_hidden = [true; FEATURE_COUNT];
         let fallback = PusaApp::order_visible_tabs(&order, &all_hidden, true, &usage);
         assert_eq!(fallback, vec![Feature::CaptureBackup]);
+    }
+
+    #[test]
+    fn switching_tabs_clears_the_log_of_the_tab_being_left() {
+        let mut logs: [String; FEATURE_COUNT] = std::array::from_fn(|_| String::new());
+        logs[Feature::CaptureBackup.index()] = "capture line\n".to_string();
+        logs[Feature::Autoruns.index()] = "older autorun line\n".to_string();
+
+        let loaded = switch_log_buffers(&mut logs, Feature::CaptureBackup, Feature::Autoruns);
+        assert!(logs[Feature::CaptureBackup.index()].is_empty());
+        assert_eq!(loaded, "older autorun line\n");
+
+        // Returning to the previous tab does not bring its old lines back.
+        let loaded = switch_log_buffers(&mut logs, Feature::Autoruns, Feature::CaptureBackup);
+        assert!(loaded.is_empty());
+        assert!(logs[Feature::Autoruns.index()].is_empty());
+
+        // Output written for the entered tab while it was in the background
+        // is still shown when the user switches to it.
+        logs[Feature::Restore.index()] = "background restore\n".to_string();
+        let loaded = switch_log_buffers(&mut logs, Feature::CaptureBackup, Feature::Restore);
+        assert_eq!(loaded, "background restore\n");
     }
 
     #[test]

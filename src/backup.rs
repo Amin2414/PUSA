@@ -82,6 +82,8 @@ pub fn create_backup(
     out_file: &Path,
     include_appdata: bool,
     include_registry: bool,
+    include_tasks: bool,
+    confirm_task: Option<&capture::TaskConfirm<'_>>,
     log: &Log,
 ) -> Result<String, String> {
     if apps.is_empty() {
@@ -153,6 +155,8 @@ pub fn create_backup(
                 log,
                 install_folder,
                 include_registry,
+                include_tasks,
+                confirm_task,
             )
         });
         if let Err(e) = captured {

@@ -124,6 +124,7 @@ fn run() -> i32 {
     ));
 
     let silent = silent_setup(&args);
+    let relaunch = args.iter().any(|a| a == "--relaunch");
     let dir_arg = args.iter().find_map(|a| {
         a.strip_prefix("/D=")
             .or_else(|| a.strip_prefix("--dir="))
@@ -161,7 +162,14 @@ fn run() -> i32 {
     }
 
     let result = match manifest.mode {
-        InstallMode::Install => install(&manifest, zip_bytes, silent, dir_arg, already_elevated),
+        InstallMode::Install => install(
+            &manifest,
+            zip_bytes,
+            silent,
+            dir_arg,
+            already_elevated,
+            relaunch,
+        ),
         InstallMode::Uninstall => uninstall(&manifest, silent, already_elevated),
     };
 
@@ -238,6 +246,7 @@ fn install(
     silent: bool,
     dir_arg: Option<String>,
     already_elevated: bool,
+    relaunch: bool,
 ) -> Result<(), String> {
     let explicit_dir = dir_arg
         .map(PathBuf::from)
@@ -383,6 +392,9 @@ fn install(
 
     progress.finish();
     trace::log("install complete");
+    if relaunch {
+        relaunch_installed(manifest, &dir);
+    }
     if !silent {
         ui::info(&format!(
             "{} has been installed to:\n{}",
@@ -391,6 +403,42 @@ fn install(
         ));
     }
     Ok(())
+}
+
+/// Launch the freshly installed application again after an update. Only used
+/// when PUSA's updater passes `--relaunch`; interactive installs and
+/// uninstallers never start the application on their own.
+fn relaunch_installed(manifest: &Manifest, dir: &Path) {
+    let rel = manifest.exe_rel.trim().trim_start_matches(['\\', '/']);
+    if rel.is_empty() {
+        trace::log("relaunch skipped: manifest has no main executable");
+        return;
+    }
+    let exe = dir.join(rel);
+    if !exe.is_file() {
+        trace::log(&format!(
+            "relaunch skipped: {} does not exist",
+            exe.display()
+        ));
+        return;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        match std::process::Command::new(&exe)
+            .current_dir(dir)
+            .creation_flags(DETACHED_PROCESS)
+            .spawn()
+        {
+            Ok(_) => trace::log(&format!("relaunched {}", exe.display())),
+            Err(e) => trace::log(&format!("relaunch failed for {}: {}", exe.display(), e)),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exe;
+    }
 }
 
 fn uninstall(manifest: &Manifest, silent: bool, already_elevated: bool) -> Result<(), String> {

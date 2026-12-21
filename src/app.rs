@@ -73,6 +73,10 @@ enum Msg {
         report: protection::ScanReport,
     },
     ProtectionAlert(protection::Alert),
+    ProtectionInspectDone {
+        path: PathBuf,
+        result: Result<protection::InspectionReport, String>,
+    },
     UpdateChecked {
         result: Result<Option<update::Release>, String>,
         auto: bool,
@@ -287,6 +291,12 @@ pub struct PusaApp {
     prot_delete_pending: Vec<PathBuf>,
     prot_delete_confirm: bool,
     prot_quarantine_delete: Option<String>,
+    /// File for which the user is being asked to allow a detailed inspection.
+    prot_inspect_request: Option<PathBuf>,
+    /// File currently being inspected on a worker thread (only after consent).
+    prot_inspecting: Option<PathBuf>,
+    /// Last completed inspection report, shown in its own modal.
+    prot_inspect_report: Option<protection::InspectionReport>,
     tab_anim_start: Option<f64>,
     tab_anim_dir: f32,
     opened_at: Option<f64>,
@@ -515,6 +525,9 @@ impl PusaApp {
             prot_delete_pending: Vec::new(),
             prot_delete_confirm: false,
             prot_quarantine_delete: None,
+            prot_inspect_request: None,
+            prot_inspecting: None,
+            prot_inspect_report: None,
             tab_anim_start: None,
             tab_anim_dir: 1.0,
             opened_at: None,
@@ -3106,6 +3119,7 @@ impl PusaApp {
                 let mut delete_selected: Vec<PathBuf> = Vec::new();
                 let mut row_quarantine: Option<PathBuf> = None;
                 let mut row_delete: Option<PathBuf> = None;
+                let mut row_inspect: Option<PathBuf> = None;
                 let mut row_open: Option<PathBuf> = None;
                 let mut restore_id: Option<String> = None;
                 let mut delete_q_id: Option<String> = None;
@@ -3287,6 +3301,21 @@ impl PusaApp {
                                                 .clicked()
                                                 {
                                                     row_delete = Some(finding.path.clone());
+                                                }
+                                                if animated_button(
+                                                    ui,
+                                                    self.prot_inspecting.is_none(),
+                                                    None,
+                                                    egui::Button::new("Inspect...").small(),
+                                                )
+                                                .on_hover_text(
+                                                    "Explain this file in detail. PUSA asks \
+                                                     for your permission before running the \
+                                                     detailed inspection.",
+                                                )
+                                                .clicked()
+                                                {
+                                                    row_inspect = Some(finding.path.clone());
                                                 }
                                                 if animated_button(
                                                     ui,
@@ -3607,6 +3636,9 @@ impl PusaApp {
                 if let Some(id) = delete_q_id {
                     self.prot_quarantine_delete = Some(id);
                 }
+                if let Some(path) = row_inspect {
+                    self.prot_inspect_request = Some(path);
+                }
             });
     }
 
@@ -3715,6 +3747,292 @@ impl PusaApp {
                 self.delete_quarantine_entry(&id);
             } else if close {
                 self.prot_quarantine_delete = None;
+            }
+        }
+    }
+
+    /// Consent prompt and report viewer for the manual, on-demand inspection
+    /// of a finding. The detailed analysis only starts after the user clicks
+    /// "Allow inspection".
+    fn protection_inspect_windows(&mut self, ctx: &egui::Context) {
+        if let Some(path) = self.prot_inspect_request.clone() {
+            let mut close = false;
+            let mut allow = false;
+            let modal =
+                egui::Modal::new(egui::Id::unique("protection_inspect_consent")).show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    ui.label(
+                        egui::RichText::new("Inspect this file in detail?")
+                            .size(18.0)
+                            .strong()
+                            .color(theme::heading_color(self.theme)),
+                    );
+                    ui.add_space(6.0);
+                    ui.label("PUSA will read this file locally and build a report with:");
+                    for line in [
+                        "File metadata, attributes and SHA-256/FNV fingerprints",
+                        "Version information and local Authenticode signature status",
+                        "PE sections, imports and embedded command strings (for executables)",
+                        "Script lines that match the offline heuristics (for scripts)",
+                        "The indicators behind the current finding and what they mean",
+                    ] {
+                        ui.label(format!("  - {}", line));
+                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(path.display().to_string())
+                            .small()
+                            .monospace(),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        "Inspection runs only because you allow it. It does not execute or \
+                         modify the file and does not send any data anywhere.",
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if animated_button(ui, true, None, egui::Button::new("Cancel")).clicked() {
+                            close = true;
+                        }
+                        if primary_button(ui, true, "Allow inspection").clicked() {
+                            allow = true;
+                        }
+                    });
+                });
+            if modal.backdrop_response.clicked() {
+                close = true;
+            }
+            if allow {
+                self.prot_inspect_request = None;
+                if self.prot_inspecting.is_none() {
+                    self.prot_inspecting = Some(path.clone());
+                    self.prot_status = format!(
+                        "Inspecting {}...",
+                        path.file_name()
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.display().to_string())
+                    );
+                    self.write_log_for(
+                        Feature::Protection,
+                        &format!("User allowed detailed inspection: {}", path.display()),
+                    );
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let result = protection::inspect_file(&path);
+                        let _ = tx.send(Msg::ProtectionInspectDone { path, result });
+                    });
+                }
+            } else if close {
+                self.prot_inspect_request = None;
+            }
+        }
+
+        if let Some(report) = self.prot_inspect_report.clone() {
+            let mut close = false;
+            let theme_id = self.theme;
+            let modal =
+                egui::Modal::new(egui::Id::unique("protection_inspect_report")).show(ctx, |ui| {
+                    ui.set_width(760.0);
+                    ui.label(
+                        egui::RichText::new("Inspection report")
+                            .size(18.0)
+                            .strong()
+                            .color(theme::heading_color(theme_id)),
+                    );
+                    ui.label(egui::RichText::new(&report.name).strong());
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(&report.summary).strong());
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .id_salt("protection_inspect_body")
+                        .max_height(460.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("File").strong());
+                            ui.label(
+                                egui::RichText::new(report.path.display().to_string())
+                                    .small()
+                                    .monospace(),
+                            );
+                            ui.label(format!(
+                                "Type: {}   Size: {} ({} bytes)",
+                                report.kind,
+                                core::human_size(report.size),
+                                report.size
+                            ));
+                            ui.label(format!(
+                                "Created: {}   Modified: {}",
+                                report.created, report.modified
+                            ));
+                            ui.label(format!(
+                                "Attributes: {}",
+                                if report.attributes.is_empty() {
+                                    "None".to_string()
+                                } else {
+                                    report.attributes.join(", ")
+                                }
+                            ));
+                            ui.add_space(6.0);
+
+                            ui.label(egui::RichText::new("Version and signature").strong());
+                            let has_version = !report.description.is_empty()
+                                || !report.product.is_empty()
+                                || !report.company.is_empty()
+                                || !report.version.is_empty();
+                            if has_version {
+                                if !report.description.is_empty() {
+                                    ui.label(format!("Description: {}", report.description));
+                                }
+                                if !report.product.is_empty() {
+                                    ui.label(format!("Product: {}", report.product));
+                                }
+                                if !report.company.is_empty() {
+                                    ui.label(format!("Company: {}", report.company));
+                                }
+                                if !report.version.is_empty() {
+                                    ui.label(format!("Version: {}", report.version));
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("No version resource in this file.")
+                                        .small(),
+                                );
+                            }
+                            ui.label(format!("Signature: {}", report.signature));
+                            ui.label(format!(
+                                "Windows-owned location: {}",
+                                if report.windows_owned { "Yes" } else { "No" }
+                            ));
+                            ui.add_space(6.0);
+
+                            ui.label(egui::RichText::new("Hashes").strong());
+                            ui.label(
+                                egui::RichText::new(format!("SHA-256: {}", report.sha256))
+                                    .small()
+                                    .monospace(),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!("FNV-1a 128: {}", report.fnv))
+                                    .small()
+                                    .monospace(),
+                            );
+                            ui.add_space(6.0);
+
+                            ui.label(egui::RichText::new("Indicators").strong());
+                            for reason in &report.indicators {
+                                ui.label(format!("  - {}", reason));
+                            }
+                            ui.add_space(6.0);
+
+                            if !report.structure.is_empty() {
+                                ui.label(egui::RichText::new("Structure").strong());
+                                for line in &report.structure {
+                                    ui.label(format!("  - {}", line));
+                                }
+                                ui.add_space(6.0);
+                            }
+                            if !report.sections.is_empty() {
+                                ui.label(egui::RichText::new("PE sections").strong());
+                                for section in &report.sections {
+                                    let mut flags = Vec::new();
+                                    if section.executable {
+                                        flags.push("execute");
+                                    }
+                                    if section.readable {
+                                        flags.push("read");
+                                    }
+                                    if section.writable {
+                                        flags.push("write");
+                                    }
+                                    let flag_text = if flags.is_empty() {
+                                        "no access flags".to_string()
+                                    } else {
+                                        flags.join("+")
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "  {}  raw {} bytes  entropy {:.2}  [{}]",
+                                            section.name,
+                                            section.raw_size,
+                                            section.entropy,
+                                            flag_text
+                                        ))
+                                        .small()
+                                        .monospace(),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                            }
+                            if !report.import_dlls.is_empty() {
+                                ui.label(egui::RichText::new("Imported DLLs").strong());
+                                ui.label(
+                                    egui::RichText::new(report.import_dlls.join(", "))
+                                        .small()
+                                        .monospace(),
+                                );
+                                ui.add_space(4.0);
+                            }
+                            if !report.imports.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Imported functions ({})",
+                                        report.imports.len()
+                                    ))
+                                    .strong(),
+                                );
+                                let preview = report
+                                    .imports
+                                    .iter()
+                                    .take(80)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                ui.label(egui::RichText::new(preview).small().monospace());
+                                if report.imports.len() > 80 {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "... and {} more",
+                                            report.imports.len() - 80
+                                        ))
+                                        .small(),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                            }
+                            if !report.suspicious_strings.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Interesting embedded strings").strong(),
+                                );
+                                for text in &report.suspicious_strings {
+                                    ui.label(
+                                        egui::RichText::new(format!("  {}", text))
+                                            .small()
+                                            .monospace(),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                            }
+                            ui.label(
+                                egui::RichText::new(
+                                    "Inspection only reads the file. PUSA did not execute or \
+                                     modify it.",
+                                )
+                                .small()
+                                .color(ui.visuals().weak_text_color()),
+                            );
+                        });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, true, "Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if modal.backdrop_response.clicked() {
+                close = true;
+            }
+            if close {
+                self.prot_inspect_report = None;
             }
         }
     }
@@ -4931,7 +5249,18 @@ impl PusaApp {
                                                     )
                                                     .truncate(),
                                                 )
-                                                .on_hover_text(&entry.name);
+                                                .on_hover_text(if entry.raw_name.is_empty()
+                                                    || entry
+                                                        .raw_name
+                                                        .eq_ignore_ascii_case(&entry.name)
+                                                {
+                                                    entry.name.clone()
+                                                } else {
+                                                    format!(
+                                                        "{}\nTechnical name: {}",
+                                                        entry.name, entry.raw_name
+                                                    )
+                                                });
                                                 ui.add(
                                                     egui::Label::new(
                                                         egui::RichText::new(entry.risk.label())
@@ -5074,6 +5403,16 @@ impl PusaApp {
                     .strong()
                     .color(theme::heading_color(self.theme)),
             );
+            if !entry.raw_name.is_empty() && !entry.raw_name.eq_ignore_ascii_case(&entry.name) {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!("Technical name: {}", entry.raw_name))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .wrap(),
+                );
+            }
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -5644,6 +5983,31 @@ impl PusaApp {
                     // quarantine list current without waiting for a tab switch.
                     self.prot_quarantine = protection::list_quarantine();
                 }
+                Msg::ProtectionInspectDone { path, result } => {
+                    self.prot_inspecting = None;
+                    match result {
+                        Ok(report) => {
+                            self.prot_status = format!("Inspection finished: {}.", report.name);
+                            self.write_log_for(
+                                Feature::Protection,
+                                &format!(
+                                    "Inspection report for {}: {}",
+                                    path.display(),
+                                    report.summary
+                                ),
+                            );
+                            self.prot_inspect_report = Some(report);
+                        }
+                        Err(e) => {
+                            self.prot_status.clear();
+                            self.write_log_for(
+                                Feature::Protection,
+                                &format!("ERROR: inspection failed for {}: {}", path.display(), e),
+                            );
+                            error_dialog("Inspection failed", &e);
+                        }
+                    }
+                }
                 Msg::UpdateChecked { result, auto } => match result {
                     Ok(Some(release)) => {
                         self.update_state = UpdateState::Available(release);
@@ -6011,6 +6375,7 @@ impl eframe::App for PusaApp {
         self.leftover_confirm_window(ui.ctx());
         self.autorun_detail_window(ui.ctx());
         self.protection_confirm_windows(ui.ctx());
+        self.protection_inspect_windows(ui.ctx());
         self.update_prompt_window(ui.ctx());
         self.hint_overlay(ui.ctx());
     }
@@ -6447,6 +6812,7 @@ fn launch_update(setup: &Path) -> Result<(), String> {
     std::process::Command::new(setup)
         .arg("/S")
         .arg(format!("/D={}", dir.display()))
+        .arg("--relaunch")
         .creation_flags(DETACHED_PROCESS)
         .spawn()
         .map(|_| ())

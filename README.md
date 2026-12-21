@@ -318,14 +318,28 @@ indicator behind it.
   Startup folders. **Scan folder...** runs the same analysis on any folder or
   drive you choose. A scan can be stopped at any time.
 - **Heuristics** score each candidate from explainable indicators: PE structure
-  (high entropy or packed/encrypted sections, writable and executable sections,
+  (packed/encrypted or high-entropy sections, writable and executable sections,
   unusual entry points, suspicious imports such as process injection, keylogging
   or anti-analysis APIs), script content (encoded PowerShell, download
   cradles, Defender tampering, shadow-copy deletion, keylogger APIs) and
   location/name traits (double extensions such as `invoice.pdf.exe`, hidden
-  executables, Temp/Downloads/Startup folders, lure words). Findings are rated
-  **Low risk**, **Suspicious** or **High risk**; expand or hover a row to read
-  every reason.
+  executables, Temp/Downloads/Startup folders, lure words). Indicators are
+  correlated so a single weak trait (compression, network APIs, a URL, a
+  writable section or an administrator manifest on a normal program) is never
+  enough for **High risk**: High needs several serious indicators that agree,
+  while one serious indicator is rated **Suspicious**. Files in Windows-owned
+  folders (the Windows directory, Microsoft's ProgramData/AppData trees and
+  built-in Windows applications) and files with a valid local Authenticode
+  signature but no hostile behaviour are skipped instead of being presented as
+  threats. Findings are rated **Low risk**, **Suspicious** or **High risk**;
+  expand or hover a row to read every reason.
+- **Inspect...** on a finding asks for explicit permission first, then reads the
+  file locally on a background worker and opens a detailed report: metadata and
+  attributes, SHA-256 and FNV fingerprints, version information and local
+  signature status, PE sections with entropy and access flags, imports,
+  interesting embedded command strings, script lines matching the heuristics and
+  the indicators behind the finding. Inspection never executes or modifies the
+  file, sends nothing anywhere and never runs automatically for scan results.
 - **Quarantine** stores a suspicious file under
   `<data dir>\quarantine` with a `.quarantine` extension (never executed) and
   keeps its original path, timestamp, fingerprint and indicators in a sidecar
@@ -340,10 +354,10 @@ indicator behind it.
   as `explorer.exe` (code injection or keylogger hooks), when a process or
   module shows keylogger-style names or APIs, or when a new Run/RunOnce entry or
   Startup-folder file appears. With **Block & quarantine threats automatically**
-  on (the default), Medium and High findings outside Windows and Program Files
-  are stopped, their files are quarantined and offending startup entries are
-  removed; locked files fall back to deletion at the next restart. Windows and
-  Program Files are never modified.
+  on (the default), High-risk findings outside Windows-owned paths and Program
+  Files are stopped, their files are quarantined and offending startup entries
+  are removed; locked files fall back to deletion at the next restart.
+  Windows-owned files and Program Files are never modified.
 - **Remediation guidance** lists the recommended steps after an infection:
   disconnect from the internet, quarantine or delete High-risk findings,
   restart and rescan, review Autoruns, run a full Microsoft Defender scan, use
@@ -362,11 +376,17 @@ The **Registry & AppData** tab lists uninstall entries, top-level keys under
 top-level folders under `Roaming`, `Local` and `LocalLow`. Every item is matched
 against the applications Windows still lists and still has on disk:
 
-- **Installed** — belongs to an installed application.
-- **Leftover** — no installed application matches the folder or key.
+- **Installed** — belongs to an installed application. Matching also follows
+  registry values that point into an installed application's folder, and keys
+  named after a service or driver (for example `HKLM\SOFTWARE\tap0901`) are
+  linked through the service's display name, INF metadata and driver version
+  information.
+- **Leftover** — no installed application matches the folder or key. Empty
+  keys with nothing to clean are skipped.
 - **Protected** — Windows components, `SystemComponent` MSI entries, hardware
-  vendor keys/folders and well-known toolchain caches. These are never
-  offered for cleanup.
+  vendor keys/folders, values that point into Windows- or Microsoft-owned
+  locations, wording such as `AppDataLow`, and well-known toolchain caches.
+  These are never offered for cleanup.
 
 The list can be filtered to leftovers, installed apps or everything, and
 searched by name or path. The **Open location** button on each row opens an
@@ -387,9 +407,15 @@ deletes an autostart entry. It reads `Run`/`RunOnce` keys under `HKCU`,
 `HKLM` and the 32-bit `WOW6432Node` view, the per-user and all-users Startup
 folders, Task Scheduler XML files under `System32\Tasks` and automatic or
 boot-start services/drivers from `HKLM\SYSTEM\CurrentControlSet\Services`.
-Localized display names are resolved through Windows, disabled tasks are
-marked, and the list can be filtered by entry name, command, type, location or
-risk label. Clicking an entry opens a detail dialog that explains what that
+Localized display names are resolved through Windows, and entry names show a
+friendly name where one can be derived: the task description for scheduled
+tasks, the service display name for services and drivers, and the executable's
+FileDescription/ProductName version resource for Run entries and other
+targets. The original technical name (Run value name, service key, task path or
+startup file name, plus the resolved shortcut target) stays visible in the row
+tooltip, the detail dialog and search results. Disabled tasks are marked, and
+the list can be filtered by entry name, technical name, command, type, location
+or risk label. Clicking an entry opens a detail dialog that explains what that
 kind of autostart does, shows the exact command, target, location and the
 reasons behind its label, and recommends what to check. Entries whose
 executable or file is inside the Windows folder (or another folder that ships
@@ -438,8 +464,9 @@ opens a prompt asking whether to update now (**Update now**, **Later**, or
 waits until the first-run guided tour is finished. A banner under the tab strip
 also offers **Download & install**, **Release notes** and **Later** while an
 update is available. The downloaded `PUSA_Setup.exe` runs silently with
-`/S /D=<current install folder>` after closing the running copy, replaces the
-files without an uninstall step and keeps saved settings and backups. Updates
+`/S /D=<current install folder> --relaunch` after closing the running copy,
+replaces the files without an uninstall step and keeps saved settings and
+backups, then starts the updated PUSA again automatically. Updates
 need an internet connection and the same installer permissions as a manual
 upgrade; offline or failed checks are reported only in Settings. The **Guided
 hints** section holds **Show guided hints** and **Replay guided hints**.
@@ -557,7 +584,9 @@ cargo test
 - Protection tests cover entropy scoring, encoded PowerShell, Defender
   tampering and shadow-copy deletion heuristics, benign scripts scoring low,
   double extensions, suspicious PE import strings, scripts in Downloads, hash
-  stability and a quarantine/restore/delete round-trip.
+  stability, manual inspection reports and a quarantine/restore/delete
+  round-trip; severity tests check that single weak indicators stay Low and
+  normal signed programs are not reported.
 - Settings tests cover the one-time migration to the new default tab order
   (**Capture & Back up** first, **UnpackPMA** last), custom order persistence
   and round-tripping the new protection, update-check and hint preferences.

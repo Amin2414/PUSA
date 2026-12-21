@@ -20,6 +20,7 @@
 //! antivirus engine; every alert explains the indicator that triggered it.
 
 use std::collections::HashSet;
+use std::env;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -279,12 +280,56 @@ fn consider_file(
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct TraitFlags {
+    encoded_ps: bool,
+    remote_download: bool,
+    dynamic_exec: bool,
+    defender_tamper: bool,
+    shadow_delete: bool,
+    credential_theft: bool,
+    ransom: bool,
+    persistence: bool,
+    keylogger: bool,
+    network: bool,
+    injection: bool,
+    packed: bool,
+    wx: bool,
+    obfuscated: bool,
+    double_extension: bool,
+    structural: bool,
+}
+
+impl TraitFlags {
+    fn merge(&mut self, other: &TraitFlags) {
+        self.encoded_ps |= other.encoded_ps;
+        self.remote_download |= other.remote_download;
+        self.dynamic_exec |= other.dynamic_exec;
+        self.defender_tamper |= other.defender_tamper;
+        self.shadow_delete |= other.shadow_delete;
+        self.credential_theft |= other.credential_theft;
+        self.ransom |= other.ransom;
+        self.persistence |= other.persistence;
+        self.keylogger |= other.keylogger;
+        self.network |= other.network;
+        self.injection |= other.injection;
+        self.packed |= other.packed;
+        self.wx |= other.wx;
+        self.obfuscated |= other.obfuscated;
+    }
+}
+
 /// Analyse a single file. Returns `None` when the extension is not something
-/// that can execute or run as a script, or when the heuristic score is too low
-/// to be worth showing.
+/// that can execute or run as a script, when the file belongs to Windows or
+/// carries a valid trusted signature without malicious behaviour, or when the
+/// local indicators are too weak to be worth showing. Only files with a
+/// serious, correlated malware pattern are returned.
 pub fn analyze_file(path: &Path) -> Option<Finding> {
     let meta = fs::metadata(path).ok()?;
     if !meta.is_file() {
+        return None;
+    }
+    if is_windows_owned_path(path) {
         return None;
     }
     let ext = path
@@ -332,28 +377,31 @@ pub fn analyze_file(path: &Path) -> Option<Finding> {
 
     let mut score = 0u32;
     let mut reasons: Vec<String> = Vec::new();
+    let mut flags = TraitFlags::default();
     let mut kind = if is_pe { "Executable" } else { "Script" };
+    let suspicious_name = is_suspicious_name(&stem, &ext);
 
     if has_double_extension(&file_name) {
-        score += 40;
+        score += 35;
+        flags.double_extension = true;
         reasons.push(
             "Uses a double extension (for example .pdf.exe) to disguise an executable as a document."
                 .to_string(),
         );
     }
     if is_high_risk_folder(path) {
-        score += 10;
+        score += 8;
         reasons.push(format!(
             "Stored in a folder malware commonly uses ({}).",
             high_risk_label(path)
         ));
     }
     if hidden_or_system(path, &meta) {
-        score += 8;
+        score += 6;
         reasons.push("The file has the Hidden or System attribute set.".to_string());
     }
-    if is_suspicious_name(&stem, &ext) {
-        score += 7;
+    if suspicious_name {
+        score += 6;
         reasons.push(
             "The file name uses a lure word or a random-looking pattern often seen in malware droppers."
                 .to_string(),
@@ -363,20 +411,18 @@ pub fn analyze_file(path: &Path) -> Option<Finding> {
     if is_pe {
         if data.starts_with(b"MZ") {
             if let Some(pe) = pe_info(&data) {
-                let (pe_score, mut pe_reasons) = assess_pe(&pe, &data);
-                if pe.is_dotnet() && pe_score < 60 {
-                    // Heavily obfuscated .NET samples still score on entropy
-                    // and imports; nothing special to subtract here.
-                }
-                score += pe_score;
-                reasons.append(&mut pe_reasons);
+                let pe_assessment = assess_pe_detailed(&pe, &data);
+                score += pe_assessment.score;
+                reasons.extend(pe_assessment.reasons);
+                flags.merge(&pe_assessment.flags);
                 if let Some(first) = reasons.first() {
                     if first.contains("packed") || first.contains("Encrypted") {
                         kind = "Packed executable";
                     }
                 }
             } else {
-                score += 18;
+                score += 14;
+                flags.structural = true;
                 reasons.push(
                     "The MZ/PE header is malformed or truncated, which can indicate tampering."
                         .to_string(),
@@ -386,7 +432,8 @@ pub fn analyze_file(path: &Path) -> Option<Finding> {
             ext.as_str(),
             "exe" | "dll" | "scr" | "com" | "pif" | "cpl" | "ocx"
         ) {
-            score += 20;
+            score += 18;
+            flags.structural = true;
             reasons.push(
                 "The file has an executable extension but no valid Windows executable header; it may be a renamed script or a corrupted dropper."
                     .to_string(),
@@ -394,18 +441,20 @@ pub fn analyze_file(path: &Path) -> Option<Finding> {
         }
     } else {
         let text = String::from_utf8_lossy(&data).to_ascii_lowercase();
-        let (script_score, mut script_reasons) = assess_text(&text);
-        score += script_score;
-        reasons.append(&mut script_reasons);
+        let script = assess_text_detailed(&text);
+        score += script.score;
+        reasons.extend(script.reasons);
+        flags.merge(&script.flags);
         if score >= 30 && looks_like_obfuscated_script(&data) {
             score += 12;
+            flags.obfuscated = true;
             reasons.push(
                 "The script contains long obfuscated or base64-like data that hides its real behaviour."
                     .to_string(),
             );
         }
         if is_high_risk_folder(path) && score >= 20 {
-            score += 10;
+            score += 8;
             reasons.push(
                 "A script with malicious behaviour is placed in an auto-run or download folder."
                     .to_string(),
@@ -413,10 +462,67 @@ pub fn analyze_file(path: &Path) -> Option<Finding> {
         }
     }
 
-    if score < 12 {
+    // Correlated scoring: High needs several serious indicators that agree, not
+    // a single trait such as compression, network APIs or admin privileges.
+    let mut critical = 0u32;
+    for hit in [
+        flags.encoded_ps,
+        flags.remote_download,
+        flags.defender_tamper,
+        flags.shadow_delete,
+        flags.credential_theft,
+        flags.ransom,
+    ] {
+        if hit {
+            critical += 1;
+        }
+    }
+    if flags.dynamic_exec && (flags.encoded_ps || flags.remote_download || flags.obfuscated) {
+        critical += 1;
+    }
+    if flags.keylogger && (flags.network || flags.persistence || flags.packed) {
+        critical += 1;
+    }
+    if flags.injection && (flags.packed || flags.wx || flags.network || flags.persistence) {
+        critical += 1;
+    }
+    let mut strong = 0u32;
+    for hit in [
+        flags.double_extension,
+        flags.packed,
+        flags.wx,
+        flags.injection,
+        flags.keylogger,
+        flags.persistence,
+        flags.obfuscated,
+        flags.structural,
+        suspicious_name,
+    ] {
+        if hit {
+            strong += 1;
+        }
+    }
+    if score < 30 && critical == 0 && strong < 2 {
         return None;
     }
-    let severity = severity_for(score);
+    let severity = severity_for(score, critical, strong);
+    if severity == Severity::Low {
+        return None;
+    }
+
+    // A valid Authenticode signature is a strong local trust signal. Keep a
+    // signed file out of the findings unless it still carries clearly hostile
+    // behaviour (encoded PowerShell, ransomware or credential theft).
+    let hostile = flags.encoded_ps
+        || flags.remote_download
+        || flags.defender_tamper
+        || flags.shadow_delete
+        || flags.credential_theft
+        || flags.ransom;
+    if !hostile && crate::core::has_valid_signature(path) {
+        return None;
+    }
+
     reasons.truncate(8);
     Some(Finding {
         path: path.to_path_buf(),
@@ -429,14 +535,414 @@ pub fn analyze_file(path: &Path) -> Option<Finding> {
     })
 }
 
-fn severity_for(score: u32) -> Severity {
-    if score >= 55 {
+fn severity_for(score: u32, critical: u32, strong: u32) -> Severity {
+    if critical >= 2 || (critical >= 1 && score >= 70) {
         Severity::High
-    } else if score >= 30 {
+    } else if critical >= 1 || (strong >= 2 && score >= 55) {
         Severity::Medium
     } else {
         Severity::Low
     }
+}
+
+// ---------------------------------------------------------------------------
+// On-demand manual inspection
+// ---------------------------------------------------------------------------
+
+/// One PE section as shown in the manual inspection report.
+#[derive(Clone, Debug, Default)]
+pub struct InspectionSection {
+    pub name: String,
+    pub raw_size: usize,
+    pub entropy: f64,
+    pub executable: bool,
+    pub writable: bool,
+    pub readable: bool,
+}
+
+/// Detailed report produced by [`inspect_file`]. It is only created after the
+/// user explicitly asks to inspect a finding; nothing is uploaded or executed.
+#[derive(Clone, Debug, Default)]
+pub struct InspectionReport {
+    pub path: PathBuf,
+    pub name: String,
+    pub size: u64,
+    pub created: String,
+    pub modified: String,
+    pub attributes: Vec<String>,
+    pub sha256: String,
+    pub fnv: String,
+    pub kind: String,
+    pub description: String,
+    pub product: String,
+    pub company: String,
+    pub version: String,
+    pub signature: String,
+    pub windows_owned: bool,
+    pub severity: Option<Severity>,
+    pub score: u32,
+    pub indicators: Vec<String>,
+    pub structure: Vec<String>,
+    pub sections: Vec<InspectionSection>,
+    pub import_dlls: Vec<String>,
+    pub imports: Vec<String>,
+    pub suspicious_strings: Vec<String>,
+    pub summary: String,
+}
+
+const STRING_HINTS: &[&str] = &[
+    "powershell",
+    "cmd.exe",
+    "wscript",
+    "cscript",
+    "mshta",
+    "rundll32",
+    "regsvr32",
+    "certutil",
+    "bitsadmin",
+    "schtasks",
+    "reg add",
+    "vssadmin",
+    "wmic",
+    "bcdedit",
+    "mimikatz",
+    "lsass",
+    "-encodedcommand",
+    "frombase64string",
+    "invoke-expression",
+    "downloadstring",
+    "webclient",
+    "http://",
+    "https://",
+    "currentversion\\run",
+    "startup",
+    "keylog",
+    "getasynckeystate",
+    "setwindowshookex",
+    "writeprocessmemory",
+    "createremotethread",
+    "disablerealtimemonitoring",
+    "set-mppreference",
+    "netsh advfirewall",
+    "shadowcopy",
+    "your files have been encrypted",
+    "bitcoin",
+    "wallet",
+];
+
+fn system_time_text(time: std::io::Result<std::time::SystemTime>) -> String {
+    match time {
+        Ok(time) => {
+            let local: chrono::DateTime<chrono::Local> = time.into();
+            local.format("%Y-%m-%d %H:%M:%S").to_string()
+        }
+        Err(_) => "Unknown".to_string(),
+    }
+}
+
+fn file_attribute_labels(meta: &fs::Metadata) -> Vec<String> {
+    let mut labels = Vec::new();
+    if meta.permissions().readonly() {
+        labels.push("Read-only".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let bits = meta.file_attributes();
+        if bits & 0x2 != 0 {
+            labels.push("Hidden".to_string());
+        }
+        if bits & 0x4 != 0 {
+            labels.push("System".to_string());
+        }
+        if bits & 0x20 != 0 {
+            labels.push("Archive".to_string());
+        }
+        if bits & 0x400 != 0 {
+            labels.push("Reparse point".to_string());
+        }
+    }
+    labels
+}
+
+fn interesting_string(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    STRING_HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+fn push_unique_string(found: &mut Vec<String>, text: &str) {
+    let cleaned = text.trim().trim_matches('\0').trim();
+    if cleaned.len() < 5 || found.len() >= 30 {
+        return;
+    }
+    let clipped: String = cleaned.chars().take(180).collect();
+    let lower = clipped.to_ascii_lowercase();
+    if found
+        .iter()
+        .any(|existing| existing.to_ascii_lowercase() == lower)
+    {
+        return;
+    }
+    if interesting_string(&clipped) {
+        found.push(clipped);
+    }
+}
+
+fn extract_pe_strings(data: &[u8]) -> Vec<String> {
+    let sample = &data[..data.len().min(2 * 1024 * 1024)];
+    let mut found = Vec::new();
+    // ASCII / UTF-8 runs.
+    let mut run = String::new();
+    for &byte in sample {
+        if (0x20..0x7f).contains(&byte) {
+            run.push(byte as char);
+        } else {
+            if run.len() >= 5 {
+                push_unique_string(&mut found, &run);
+            }
+            run.clear();
+            if found.len() >= 30 {
+                break;
+            }
+        }
+    }
+    if found.len() < 30 && run.len() >= 5 {
+        push_unique_string(&mut found, &run);
+    }
+    // UTF-16LE runs.
+    let mut utf16 = String::new();
+    let mut index = 0usize;
+    while index + 1 < sample.len() && found.len() < 30 {
+        let low = sample[index];
+        let high = sample[index + 1];
+        if high == 0 && (0x20..0x7f).contains(&low) {
+            utf16.push(low as char);
+        } else {
+            if utf16.len() >= 5 {
+                push_unique_string(&mut found, &utf16);
+            }
+            utf16.clear();
+        }
+        index += 2;
+    }
+    if found.len() < 30 && utf16.len() >= 5 {
+        push_unique_string(&mut found, &utf16);
+    }
+    found
+}
+
+fn extract_script_strings(data: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(data);
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.len() >= 5 && interesting_string(trimmed) {
+            push_unique_string(&mut found, trimmed);
+            if found.len() >= 30 {
+                break;
+            }
+        }
+    }
+    found
+}
+
+fn architecture_label(machine: u16) -> String {
+    match machine {
+        0x014c => "x86 (32-bit)".to_string(),
+        0x8664 => "x64".to_string(),
+        0x01c0 | 0x01c4 => "ARM (32-bit)".to_string(),
+        0xaa64 => "ARM64".to_string(),
+        other => format!("Unknown (0x{:04x})", other),
+    }
+}
+
+/// Inspect one file in detail. Intended to run only after the user agrees to
+/// inspect a specific finding; it reads the file locally and never executes or
+/// modifies it.
+pub fn inspect_file(path: &Path) -> Result<InspectionReport, String> {
+    let meta =
+        fs::metadata(path).map_err(|e| format!("Could not read {}: {}", path.display(), e))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file.", path.display()));
+    }
+    let size = meta.len();
+    let ext = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_pe_ext = matches!(
+        ext.as_str(),
+        "exe" | "dll" | "scr" | "com" | "pif" | "cpl" | "sys" | "ocx"
+    );
+    let data = read_limited(
+        path,
+        if is_pe_ext {
+            MAX_PE_READ
+        } else {
+            MAX_SCRIPT_READ
+        },
+    )
+    .map_err(|e| format!("Could not read {}: {}", path.display(), e))?;
+
+    let version = crate::core::file_version_info(path);
+    let signed = crate::core::has_valid_signature(path);
+    let windows_owned = is_windows_owned_path(path);
+    let fresh = analyze_file(path);
+
+    let mut report = InspectionReport {
+        path: path.to_path_buf(),
+        name: path
+            .file_name()
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string()),
+        size,
+        created: system_time_text(meta.created()),
+        modified: system_time_text(meta.modified()),
+        attributes: file_attribute_labels(&meta),
+        sha256: crate::core::sha256_file(path).unwrap_or_default(),
+        fnv: hash_bytes(&data),
+        kind: if is_pe_ext {
+            "Windows executable".to_string()
+        } else {
+            format!("Script (.{})", ext)
+        },
+        description: version.description.clone(),
+        product: version.product.clone(),
+        company: version.company.clone(),
+        version: version.version.clone(),
+        signature: if signed {
+            "Valid Authenticode signature (verified locally)".to_string()
+        } else {
+            "No valid Authenticode signature (unsigned, self-signed or untrusted)".to_string()
+        },
+        windows_owned,
+        severity: fresh.as_ref().map(|finding| finding.severity),
+        score: fresh.as_ref().map(|finding| finding.score).unwrap_or(0),
+        indicators: fresh
+            .as_ref()
+            .map(|finding| finding.reasons.clone())
+            .unwrap_or_default(),
+        ..InspectionReport::default()
+    };
+
+    if is_pe_ext {
+        if data.starts_with(b"MZ") {
+            if let Some(pe) = pe_info(&data) {
+                report.kind = if pe.is_dotnet() {
+                    "Windows executable (.NET assembly)".to_string()
+                } else {
+                    "Windows executable (PE)".to_string()
+                };
+                let mut structure = Vec::new();
+                structure.push(format!("Architecture: {}", architecture_label(pe.machine)));
+                structure.push(format!(
+                    "Format: {}",
+                    if pe.is_dotnet() {
+                        "PE32/.NET managed assembly"
+                    } else {
+                        "Native PE image"
+                    }
+                ));
+                structure.push(format!("Sections: {}", pe.sections.len()));
+                let entry_text = pe
+                    .entry_section
+                    .and_then(|idx| pe.sections.get(idx))
+                    .map(|section| {
+                        format!(
+                            "{} (section #{})",
+                            section.name,
+                            pe.entry_section.unwrap_or(0) + 1
+                        )
+                    })
+                    .unwrap_or_else(|| "outside the listed sections".to_string());
+                structure.push(format!("Entry point: {}", entry_text));
+                structure.push(match (pe.overlay_size, pe.overlay_entropy) {
+                    (0, _) => "Overlay: none".to_string(),
+                    (size, Some(entropy)) => format!(
+                        "Overlay: {} byte(s) after the last section (entropy {:.2} bits/byte)",
+                        size, entropy
+                    ),
+                    (size, None) => {
+                        format!("Overlay: {} byte(s) after the last section", size)
+                    }
+                });
+                structure.push(format!(
+                    "Imports: {} function(s) from {} DLL(s)",
+                    pe.imports.len(),
+                    pe.import_dlls.len()
+                ));
+                report.structure = structure;
+                report.sections = pe
+                    .sections
+                    .iter()
+                    .map(|section| InspectionSection {
+                        name: section.name.trim_matches('\0').to_string(),
+                        raw_size: section.raw_size,
+                        entropy: section.entropy,
+                        executable: section.characteristics & 0x2000_0000 != 0,
+                        readable: section.characteristics & 0x4000_0000 != 0,
+                        writable: section.characteristics & 0x8000_0000 != 0,
+                    })
+                    .collect();
+                let mut imports = pe.imports.clone();
+                imports.sort();
+                imports.dedup();
+                imports.truncate(300);
+                report.imports = imports;
+                let mut dlls = pe.import_dlls.clone();
+                dlls.sort();
+                dlls.dedup();
+                report.import_dlls = dlls;
+                report.suspicious_strings = extract_pe_strings(&data);
+            } else {
+                report
+                    .structure
+                    .push("The MZ/PE header is malformed or truncated.".to_string());
+                report.suspicious_strings = extract_pe_strings(&data);
+            }
+        } else {
+            report.structure.push(
+                "The file has an executable extension but no valid Windows executable header."
+                    .to_string(),
+            );
+            report.suspicious_strings = extract_script_strings(&data);
+        }
+    } else {
+        report.structure.push(format!(
+            "Readable text script: {} byte(s) sampled.",
+            data.len()
+        ));
+        report.suspicious_strings = extract_script_strings(&data);
+    }
+
+    report.summary = match report.severity {
+        Some(Severity::High) => {
+            "High risk: several serious local indicators agree. This is a heuristic warning, not a confirmed malware identification; review the details before deleting anything.".to_string()
+        }
+        Some(Severity::Medium) => {
+            "Suspicious: at least one serious local indicator was found. Review the indicators and details below before choosing an action.".to_string()
+        }
+        Some(Severity::Low) => {
+            "Low risk: only weak indicators were found on this review.".to_string()
+        }
+        None => {
+            if windows_owned {
+                "No serious indicators were found. The file is inside a Windows-owned folder, so it is treated as a system component.".to_string()
+            } else if signed {
+                "No serious indicators were found. The file carries a valid Authenticode signature.".to_string()
+            } else {
+                "No serious indicators were found by the local heuristics on this review. Heuristics cannot prove that a file is safe.".to_string()
+            }
+        }
+    };
+    if report.indicators.is_empty() && report.severity.is_none() {
+        report.indicators.push(
+            "No correlated malware indicators matched the offline rules for this file type."
+                .to_string(),
+        );
+    }
+    Ok(report)
 }
 
 fn read_limited(path: &Path, max: usize) -> std::io::Result<Vec<u8>> {
@@ -629,9 +1135,87 @@ fn high_risk_label(path: &Path) -> &'static str {
     }
 }
 
-/// Windows, Program Files and Program Files (x86) hold operating-system and
-/// installed-program files that must never be quarantined automatically.
+/// True for folders that belong to Windows itself: the Windows directory,
+/// Microsoft's ProgramData/AppData trees (Defender, Windows Update, system
+/// PowerShell modules) and the built-in Windows applications in Program Files.
+/// User-writable Startup folders inside those trees are deliberately excluded,
+/// because they are scanned for dropped shortcuts and scripts like any other
+/// user-writable location.
+pub fn is_windows_owned_path(path: &Path) -> bool {
+    let text = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    if text.is_empty() {
+        return false;
+    }
+    if text.contains("\\start menu\\programs\\startup\\")
+        || text.ends_with("\\start menu\\programs\\startup")
+    {
+        return false;
+    }
+    let mut dirs: Vec<String> = Vec::new();
+    for key in ["WINDIR", "SystemRoot"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() {
+                dirs.push(value.replace('/', "\\").to_ascii_lowercase());
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(r"c:\windows".to_string());
+    }
+    for var in ["ProgramData", "APPDATA", "LOCALAPPDATA"] {
+        if let Ok(base) = std::env::var(var) {
+            let base = base.replace('/', "\\").to_ascii_lowercase();
+            if !base.trim().is_empty() {
+                dirs.push(format!("{}\\Microsoft", base.trim_end_matches('\\')));
+            }
+        }
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let profile = profile.replace('/', "\\").to_ascii_lowercase();
+        if !profile.trim().is_empty() {
+            let base = profile.trim_end_matches('\\');
+            dirs.push(format!("{}\\AppData\\LocalLow\\Microsoft", base));
+            dirs.push(format!("{}\\AppData\\Local\\Microsoft\\Windows", base));
+            dirs.push(format!("{}\\AppData\\Roaming\\Microsoft\\Windows", base));
+        }
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(base) = env::var(var) {
+            let base = base.replace('/', "\\").to_ascii_lowercase();
+            let base = base.trim_end_matches('\\');
+            if base.is_empty() {
+                continue;
+            }
+            for sub in [
+                "Windows Defender",
+                "Windows Defender Advanced Threat Protection",
+                "Windows NT",
+                "Windows Mail",
+                "Windows Media Player",
+                "Windows Sidebar",
+                "WindowsApps",
+                "Internet Explorer",
+                "Common Files\\Microsoft Shared",
+            ] {
+                dirs.push(format!("{}\\{}", base, sub));
+            }
+        }
+    }
+    dirs.iter().any(|dir| {
+        let dir = dir.trim_end_matches('\\').to_ascii_lowercase();
+        text == dir || text.starts_with(&format!("{}\\", dir))
+    })
+}
+
+/// Windows, Program Files and Windows-owned data folders hold operating-system
+/// and installed-program files that must never be quarantined automatically.
 pub fn is_protected_system_path(path: &Path) -> bool {
+    if is_windows_owned_path(path) {
+        return true;
+    }
     let text = path
         .to_string_lossy()
         .replace('/', "\\")
@@ -650,7 +1234,7 @@ pub fn is_protected_system_path(path: &Path) -> bool {
         dirs.push(r"c:\program files (x86)".to_string());
     }
     dirs.iter().any(|dir| {
-        let dir = dir.trim_end_matches('\\');
+        let dir = dir.trim_end_matches('\\').to_ascii_lowercase();
         text == dir || text.starts_with(&format!("{}\\", dir))
     })
 }
@@ -659,10 +1243,22 @@ pub fn is_protected_system_path(path: &Path) -> bool {
 // Script / command heuristics
 // ---------------------------------------------------------------------------
 
+struct TextAssessment {
+    score: u32,
+    reasons: Vec<String>,
+    flags: TraitFlags,
+}
+
 /// Score script text (or an autorun command line). Returns `(score, reasons)`.
 pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
+    let assessment = assess_text_detailed(lower);
+    (assessment.score, assessment.reasons)
+}
+
+fn assess_text_detailed(lower: &str) -> TextAssessment {
     let mut score = 0u32;
     let mut reasons: Vec<String> = Vec::new();
+    let mut flags = TraitFlags::default();
     let has = |needle: &str| lower.contains(needle);
 
     if has("-encodedcommand")
@@ -670,6 +1266,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || ((has("powershell") || has("pwsh")) && (has(" -enc ") || has(" -e ") || has("-enc ")))
     {
         score += 45;
+        flags.encoded_ps = true;
         reasons.push(
             "Contains an encoded or base64 PowerShell command, a common way to hide malicious instructions."
                 .to_string(),
@@ -685,6 +1282,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || (has("mshta") && (has("http://") || has("https://")))
     {
         score += 35;
+        flags.remote_download = true;
         reasons.push(
             "Downloads or decodes remote content, a typical malware staging step.".to_string(),
         );
@@ -695,6 +1293,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || lower.trim_start().starts_with("iex ")
     {
         score += 20;
+        flags.dynamic_exec = true;
         reasons.push("Executes dynamically built code (Invoke-Expression / IEX).".to_string());
     }
     if has("set-mppreference")
@@ -706,6 +1305,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || has("netsh firewall")
     {
         score += 40;
+        flags.defender_tamper = true;
         reasons.push(
             "Tries to disable Windows Defender, real-time protection or the firewall.".to_string(),
         );
@@ -718,6 +1318,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || has("recoveryenabled no")
     {
         score += 45;
+        flags.shadow_delete = true;
         reasons.push(
             "Deletes shadow copies or boot recovery data, a classic ransomware behaviour."
                 .to_string(),
@@ -730,6 +1331,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || (has("reg add") && has("\\run"))
     {
         score += 20;
+        flags.persistence = true;
         reasons.push("Adds or changes an autostart (persistence) entry.".to_string());
     }
     if has("-windowstyle hidden")
@@ -738,7 +1340,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || has("-executionpolicy bypass")
         || has("-ep bypass")
     {
-        score += 12;
+        score += 10;
         reasons.push(
             "Runs PowerShell with hidden-window or execution-policy bypass flags.".to_string(),
         );
@@ -750,7 +1352,8 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || has("registerhotkey")
         || has("keylog")
     {
-        score += 35;
+        score += 20;
+        flags.keylogger = true;
         reasons
             .push("Uses keyboard-hook or key-state APIs associated with keyloggers.".to_string());
     }
@@ -761,6 +1364,7 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || (has("procdump") && has("lsass"))
     {
         score += 40;
+        flags.credential_theft = true;
         reasons.push("References credential-dumping techniques (LSASS / Mimikatz).".to_string());
     }
     if has("your files have been encrypted")
@@ -769,25 +1373,31 @@ pub fn assess_text(lower: &str) -> (u32, Vec<String>) {
         || (has("decrypt") && has("wallet"))
     {
         score += 35;
+        flags.ransom = true;
         reasons.push("Contains ransom-note or crypto-payment language.".to_string());
     }
     if has("wscript.shell")
         || (has("shell.application") && has("shellexecute"))
         || has("createobject(\"wscript")
     {
-        score += 15;
+        score += 6;
         reasons.push("Uses Windows Script Host automation to launch other programs.".to_string());
     }
     if has("http://") || has("https://") {
-        score += 8;
+        score += 3;
+        flags.network = true;
         reasons.push("Contains a remote URL that may download additional content.".to_string());
     }
     if has_base64_blob(lower) {
-        score += 20;
+        score += 12;
         reasons
             .push("Contains a large base64-looking blob that may hide code or data.".to_string());
     }
-    (score, reasons)
+    TextAssessment {
+        score,
+        reasons,
+        flags,
+    }
 }
 
 fn looks_like_obfuscated_script(data: &[u8]) -> bool {
@@ -1150,13 +1760,21 @@ const NETWORK_APIS: &[&str] = &[
     "wininet",
 ];
 
-fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
+struct PeAssessment {
+    score: u32,
+    reasons: Vec<String>,
+    flags: TraitFlags,
+}
+
+fn assess_pe_detailed(pe: &PeInfo, data: &[u8]) -> PeAssessment {
     let mut score = 0u32;
     let mut reasons: Vec<String> = Vec::new();
+    let mut flags = TraitFlags::default();
 
     let full_entropy = shannon_entropy(&data[..data.len().min(2 * 1024 * 1024)]);
     if full_entropy > 7.25 {
-        score += 22;
+        score += 12;
+        flags.packed = true;
         reasons.push(format!(
             "High file entropy ({:.2} bits/byte): the executable is packed, encrypted or compressed, which hides its real code.",
             full_entropy
@@ -1174,7 +1792,8 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
         })
         .map(|section| section.name.trim_matches('\0').to_string());
     if let Some(name) = packer_name {
-        score += 32;
+        score += 18;
+        flags.packed = true;
         reasons.push(format!(
             "A section is named '{}', which is typical of a known executable packer/protector.",
             name
@@ -1189,7 +1808,8 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
         })
         .count();
     if wx_sections > 0 {
-        score += 22;
+        score += 12;
+        flags.wx = true;
         reasons.push(
             "Contains a writable and executable section, a common sign of self-modifying/packed code."
                 .to_string(),
@@ -1202,7 +1822,8 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
         .filter(|section| section.raw_size > 4096 && section.entropy > 7.4)
         .count();
     if high_entropy_sections > 0 {
-        score += (high_entropy_sections.min(2) as u32) * 8;
+        score += (high_entropy_sections.min(2) as u32) * 6;
+        flags.packed = true;
         reasons.push(format!(
             "{} section(s) have very high entropy (> 7.4), indicating encrypted or compressed payloads.",
             high_entropy_sections
@@ -1212,7 +1833,8 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
     if pe.sections.len() > 1 {
         if let (Some(entry), Some(last)) = (pe.entry_section, pe.sections.len().checked_sub(1)) {
             if entry == last {
-                score += 12;
+                score += 6;
+                flags.packed = true;
                 reasons.push(
                     "The entry point is in the last section, a layout used by packers and crypters."
                         .to_string(),
@@ -1223,13 +1845,15 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
 
     let meaningful_imports = pe.imports.iter().filter(|name| !name.is_empty()).count();
     if pe.imports.is_empty() {
-        score += 14;
+        score += 10;
+        flags.packed = true;
         reasons.push(
             "The import table is empty or unreadable; packed malware often resolves APIs at runtime."
                 .to_string(),
         );
     } else if meaningful_imports <= 3 && pe.import_dlls.len() <= 2 {
-        score += 8;
+        score += 4;
+        flags.packed = true;
         reasons.push(format!(
             "Very small import table ({} function(s)): the program may resolve most APIs dynamically to hide its behaviour.",
             meaningful_imports
@@ -1249,11 +1873,12 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
     if !injection.is_empty() {
         let points = match injection.len() {
             0 => 0,
-            1 => 22,
-            2 => 34,
-            _ => 42,
+            1 => 18,
+            2 => 30,
+            _ => 38,
         };
         score += points;
+        flags.injection = true;
         reasons.push(format!(
             "Imports process-injection APIs ({}): code can be written into and run inside another program.",
             injection.join(", ")
@@ -1271,7 +1896,8 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
         .map(|name| name.as_str())
         .collect();
     if !keylog.is_empty() {
-        score += 35;
+        score += 20;
+        flags.keylogger = true;
         reasons.push(format!(
             "Imports keyboard-hook APIs ({}), which keyloggers use to record keystrokes.",
             keylog.join(", ")
@@ -1282,6 +1908,9 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
         .imports
         .iter()
         .any(|name| name.starts_with("regsetvalue") || name.starts_with("regcreatekey"));
+    if has_reg_write {
+        flags.persistence = true;
+    }
     let network: Vec<&str> = pe
         .imports
         .iter()
@@ -1289,13 +1918,15 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
         .map(|name| name.as_str())
         .collect();
     if !network.is_empty() {
-        score += 8;
+        score += 4;
+        flags.network = true;
         reasons.push("Uses Windows network APIs to contact remote servers.".to_string());
     }
 
     if let (Some(overlay_entropy), overlay_size) = (pe.overlay_entropy, pe.overlay_size) {
         if overlay_entropy > 7.2 && overlay_size > 1024 {
-            score += 18;
+            score += 10;
+            flags.packed = true;
             reasons.push(format!(
                 "{} bytes of high-entropy data are appended after the last section, a common place to hide a second-stage payload.",
                 overlay_size
@@ -1319,11 +1950,10 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
     }
     text.push_str(&utf16_text.to_ascii_lowercase());
 
-    let mut embedded_hit = false;
     if text.contains("mimikatz") || text.contains("sekurlsa") {
         score += 30;
+        flags.credential_theft = true;
         reasons.push("Contains credential-dumping strings (Mimikatz / Sekurlsa).".to_string());
-        embedded_hit = true;
     }
     if text.contains("vssadmin delete shadows")
         || text.contains("wmic shadowcopy delete")
@@ -1331,61 +1961,57 @@ fn assess_pe(pe: &PeInfo, data: &[u8]) -> (u32, Vec<String>) {
         || text.contains("bcdedit /set")
     {
         score += 35;
+        flags.shadow_delete = true;
         reasons.push("Contains commands that delete shadow copies or recovery data.".to_string());
-        embedded_hit = true;
     }
     if text.contains("-encodedcommand")
         || text.contains("frombase64string")
         || (text.contains("powershell") && (text.contains("-enc ") || text.contains("-e ")))
     {
         score += 30;
+        flags.encoded_ps = true;
         reasons.push("Contains encoded PowerShell command text.".to_string());
-        embedded_hit = true;
     }
     if text.contains("currentversion\\run")
         || text.contains("schtasks /create")
         || (has_reg_write && text.contains("currentversion\\run"))
     {
-        score += 15;
+        score += 10;
+        flags.persistence = true;
         reasons.push("References autostart (Run key / scheduled task) persistence.".to_string());
-        embedded_hit = true;
     }
     if text.contains("set-mppreference")
         || text.contains("disablerealtimemonitoring")
         || text.contains("netsh advfirewall set")
     {
         score += 30;
+        flags.defender_tamper = true;
         reasons.push("Contains commands that disable Defender or the firewall.".to_string());
-        embedded_hit = true;
     }
     if text.contains("your files have been encrypted")
         || text.contains("bitcoin") && text.contains("decrypt")
     {
         score += 30;
+        flags.ransom = true;
         reasons.push("Contains ransom-note text.".to_string());
-        embedded_hit = true;
     }
-    if !embedded_hit
-        && (text.contains("writeprocessmemory") || text.contains("createremotethread"))
+    if (text.contains("writeprocessmemory") || text.contains("createremotethread"))
         && injection.is_empty()
     {
-        score += 20;
+        score += 15;
+        flags.injection = true;
         reasons.push(
             "Contains process-injection API names in its data although they are not in the import table."
                 .to_string(),
         );
     }
-    if data.len() > 12 * 1024 * 1024 && is_high_risk_folder_from_data(data) {
-        // Placeholder for future size-based rules; kept intentionally inert so
-        // large legitimately signed installers are not penalised by size alone.
-    }
 
     let _ = pe.machine;
-    (score, reasons)
-}
-
-fn is_high_risk_folder_from_data(_data: &[u8]) -> bool {
-    false
+    PeAssessment {
+        score,
+        reasons,
+        flags,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2417,56 +3043,64 @@ fn check_autoruns<F: Fn(Alert)>(
             .file
             .clone()
             .or_else(|| crate::autoruns::resolve_target(&item.command));
+        let target_is_windows = target.as_deref().is_some_and(is_windows_owned_path);
         let mut score = 0u32;
         let mut reasons: Vec<String> = Vec::new();
-        let mut kind_label = "file";
-        let mut severity_note: Option<Severity> = None;
+        let mut severity = Severity::Low;
 
         if let Some(path) = target.as_deref() {
-            if path.is_file() {
+            if path.is_file() && !target_is_windows {
                 if let Some(finding) = analyze_file(path) {
                     score += finding.score;
                     reasons.extend(finding.reasons.clone());
-                    kind_label = "scanned file";
-                    severity_note = Some(finding.severity);
+                    severity = severity.max(finding.severity);
                 }
             }
-            let path_text = path
-                .to_string_lossy()
-                .replace('/', "\\")
-                .to_ascii_lowercase();
             if is_high_risk_folder(path) && !is_protected_system_path(path) {
-                score += 15;
+                score += 10;
                 reasons.push(format!(
                     "The target is stored in the {} folder.",
                     high_risk_label(path)
                 ));
             }
-            if path_text.is_empty() {
-                // unreachable, keeps the variable used on all code paths
+        }
+        let command_assessment = assess_text_detailed(&item.command.to_ascii_lowercase());
+        if !target_is_windows {
+            score += command_assessment.score;
+            reasons.extend(command_assessment.reasons.clone());
+            let f = &command_assessment.flags;
+            if f.encoded_ps
+                || f.remote_download
+                || f.defender_tamper
+                || f.shadow_delete
+                || f.credential_theft
+                || f.ransom
+            {
+                severity = Severity::High;
+            } else if (f.dynamic_exec && f.obfuscated) || (f.keylogger && f.network) {
+                severity = severity.max(Severity::Medium);
             }
         }
-        let (command_score, mut command_reasons) = assess_text(&item.command.to_ascii_lowercase());
-        score += command_score;
-        reasons.append(&mut command_reasons);
-        if has_double_extension(&item.command.to_ascii_lowercase()) {
-            score += 35;
+        if has_double_extension(&item.command.to_ascii_lowercase()) && !target_is_windows {
+            score += 25;
             reasons
                 .push("The command uses a double extension to disguise an executable.".to_string());
         }
-
-        let severity = match severity_note {
-            Some(Severity::High) => Severity::High,
-            _ if score >= 55 => Severity::High,
-            _ if score >= 30 => Severity::Medium,
-            _ => Severity::Low,
-        };
+        if target_is_windows {
+            reasons.push(
+                "The startup target is inside a Windows-owned folder or is a signed Windows component."
+                    .to_string(),
+            );
+            severity = Severity::Low;
+        } else if severity == Severity::Low && score >= 55 {
+            severity = Severity::Medium;
+        }
         let auto_blockable = target
             .as_deref()
             .is_some_and(|path| !is_protected_system_path(path));
         let mut blocked = false;
         let mut note = String::new();
-        if auto_block && severity >= Severity::Medium {
+        if auto_block && severity == Severity::High && !target_is_windows {
             let mut quarantine_ok = false;
             let mut persistence_removed = false;
             if let Some(path) = target.as_deref() {
@@ -2483,7 +3117,7 @@ fn check_autoruns<F: Fn(Alert)>(
             // Remove the persistence entry when the file was quarantined, or
             // when the command itself is clearly malicious (encoded PowerShell
             // and similar) even if no file could be resolved.
-            if quarantine_ok || severity == Severity::High || item.file.is_some() {
+            if quarantine_ok || severity == Severity::High {
                 match delete_autorun(item) {
                     Ok(()) => {
                         persistence_removed = true;
@@ -2524,7 +3158,6 @@ fn check_autoruns<F: Fn(Alert)>(
             blocked,
             note.trim().to_string(),
         );
-        let _ = kind_label;
     }
     state.baseline_autoruns = current_keys;
     // Bound the alert history sets so a long-running session cannot grow them
@@ -2671,5 +3304,92 @@ mod tests {
         assert_eq!(hash_bytes(b"abc"), hash_bytes(b"abc"));
         assert_ne!(hash_bytes(b"abc"), hash_bytes(b"abd"));
         assert_eq!(hash_bytes(b"abc").len(), 32);
+    }
+
+    #[test]
+    fn high_severity_requires_correlated_indicators() {
+        assert_eq!(severity_for(45, 1, 0), Severity::Medium);
+        assert_eq!(severity_for(69, 1, 2), Severity::Medium);
+        assert_eq!(severity_for(70, 1, 2), Severity::High);
+        assert_eq!(severity_for(80, 2, 0), Severity::High);
+        assert_eq!(severity_for(50, 0, 2), Severity::Low);
+        assert_eq!(severity_for(55, 0, 2), Severity::Medium);
+    }
+
+    #[test]
+    fn benign_script_with_only_a_url_and_wsh_scores_low() {
+        let assessment = assess_text_detailed(
+            "var sh = new ActiveXObject(\"WScript.Shell\"); var u = \"https://example.com/readme\";",
+        );
+        assert_eq!(assessment.flags.encoded_ps, false);
+        assert_eq!(assessment.flags.remote_download, false);
+        let severity = severity_for(assessment.score, 0, 0);
+        assert_eq!(severity, Severity::Low);
+        assert!(assessment.score < 30);
+    }
+
+    #[test]
+    fn windows_owned_paths_are_recognised() {
+        if let Ok(root) = env::var("WINDIR").or_else(|_| env::var("SystemRoot")) {
+            assert!(is_windows_owned_path(
+                &Path::new(&root).join(r"System32\cmd.exe")
+            ));
+            assert!(!is_windows_owned_path(&Path::new(&root).join(
+                r"Users\Amin\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.lnk"
+            )));
+        }
+        if let Ok(program_data) = env::var("ProgramData") {
+            assert!(is_windows_owned_path(
+                &Path::new(&program_data)
+                    .join(r"Microsoft\Windows Defender\Platform\4.18\MsMpEng.exe")
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    fn system_executable_copy(name: &str, suffix: &str) -> Option<(PathBuf, PathBuf)> {
+        let root = env::var("WINDIR")
+            .or_else(|_| env::var("SystemRoot"))
+            .ok()?;
+        let source = Path::new(&root).join("System32").join(name);
+        if !source.is_file() {
+            return None;
+        }
+        let dir = env::temp_dir().join(format!(
+            "pusa_signed_copy_test_{}_{}",
+            std::process::id(),
+            suffix
+        ));
+        fs::create_dir_all(&dir).ok()?;
+        let copy = dir.join(name);
+        fs::copy(&source, &copy).ok()?;
+        Some((dir, copy))
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn signed_windows_program_copied_outside_windows_is_not_reported() {
+        let Some((dir, copy)) = system_executable_copy("cmd.exe", "signed") else {
+            return;
+        };
+        // The copy is inside Temp (a high-risk folder), yet it is a validly
+        // signed program with no hostile behaviour, so it must not be flagged.
+        assert!(analyze_file(&copy).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn manual_inspection_reports_metadata_and_signature() {
+        let Some((dir, copy)) = system_executable_copy("cmd.exe", "inspect") else {
+            return;
+        };
+        let report = inspect_file(&copy).expect("inspection should succeed");
+        assert_eq!(report.sha256.len(), 64);
+        assert!(!report.signature.is_empty());
+        assert!(!report.structure.is_empty());
+        assert!(!report.summary.is_empty());
+        assert!(report.size > 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

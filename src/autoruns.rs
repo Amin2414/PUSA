@@ -67,7 +67,13 @@ impl AutorunRisk {
 
 #[derive(Clone, Debug)]
 pub struct AutorunEntry {
+    /// Friendly display name resolved from file version information, the
+    /// service display name, a task description or the file name. Falls back
+    /// to `raw_name` when no friendlier name is available.
     pub name: String,
+    /// Original technical identifier: Run value name, service key, task path
+    /// or startup file name. Shown in the detail dialog and kept searchable.
+    pub raw_name: String,
     /// Run key, Startup folder, Scheduled task, Service or Driver.
     pub kind: String,
     pub command: String,
@@ -89,6 +95,7 @@ impl AutorunEntry {
             return true;
         }
         self.name.to_lowercase().contains(query)
+            || self.raw_name.to_lowercase().contains(query)
             || self.command.to_lowercase().contains(query)
             || self.location.to_lowercase().contains(query)
             || self.kind.to_lowercase().contains(query)
@@ -486,23 +493,115 @@ fn resolve_indirect(text: &str) -> Option<String> {
     (!resolved.is_empty() && !resolved.starts_with('@')).then_some(resolved)
 }
 
-fn display_name(raw: Option<String>, fallback: &str) -> String {
-    let Some(text) = raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-        return fallback.to_string();
+/// Resolve a service's `DisplayName` to human-readable text. Returns `None`
+/// when it is missing, equals the technical service key, or is an unresolved
+/// indirect string such as `@oem13.inf,%ServiceDisplayName%...` (the target
+/// executable's version resource is a better fallback in that case).
+fn resolved_display_name(raw: Option<String>, fallback: &str) -> Option<String> {
+    let text = raw?.trim().to_string();
+    if text.is_empty() {
+        return None;
+    }
+    let resolved = if text.starts_with('@') {
+        resolve_indirect(&text)?
+    } else {
+        text
     };
-    if !text.starts_with('@') {
-        return text;
+    let resolved = resolved.trim();
+    if resolved.is_empty() || resolved.starts_with('@') || resolved.eq_ignore_ascii_case(fallback) {
+        return None;
     }
-    if let Some(resolved) = resolve_indirect(&text) {
-        return resolved;
+    Some(resolved.to_string())
+}
+
+/// Read the FileDescription (or ProductName) from a target executable's
+/// version resource so the list can show a name people recognise instead of a
+/// process file name or registry value name.
+fn friendly_target_name(target: Option<&str>) -> Option<String> {
+    let target = target?.trim();
+    if target.is_empty() {
+        return None;
     }
-    // Fallback for entries Windows cannot resolve: the resource file's name.
-    let path = text.trim_start_matches('@').split(',').next().unwrap_or("");
-    Path::new(path)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.to_string())
+    let path = Path::new(target);
+    if !path.is_file() {
+        return None;
+    }
+    let info = crate::core::file_version_info(path);
+    let name = info.friendly_name()?.trim();
+    if name.is_empty() || name.starts_with('@') {
+        return None;
+    }
+    // Generic descriptions such as "Application" or "Setup" are less useful
+    // than the original registry value or service name.
+    if matches!(
+        name.to_ascii_lowercase().as_str(),
+        "application" | "setup" | "installer" | "program" | "launcher"
+    ) {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+/// Resolve a `.lnk` shortcut to its target so Startup folder entries show the
+/// real program name and path. Returns `None` when COM cannot read the link.
+#[cfg(windows)]
+fn resolve_shortcut(path: &Path) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, IPersistFile, CLSCTX_INPROC_SERVER,
+        COINIT_APARTMENTTHREADED, STGM_READ,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let result = (|| -> Option<PathBuf> {
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+            let persist: IPersistFile = link.cast().ok()?;
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            persist.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
+            let mut buffer = [0u16; 32768];
+            link.GetPath(&mut buffer, std::ptr::null_mut(), 0).ok()?;
+            let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+            let text = String::from_utf16_lossy(&buffer[..end]);
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let target = PathBuf::from(trimmed);
+            target.exists().then_some(target)
+        })();
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+#[cfg(not(windows))]
+fn resolve_shortcut(_path: &Path) -> Option<PathBuf> {
+    None
+}
+
+fn task_description_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<Description>\s*(.*?)\s*</Description>").unwrap())
+}
+
+/// Extract the human-readable Description element from a task XML file.
+fn task_description(text: &str) -> Option<String> {
+    let caps = task_description_regex().captures(text)?;
+    let raw = xml_unescape(caps.get(1)?.as_str().trim());
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() || cleaned.starts_with('@') {
+        return None;
+    }
+    Some(cleaned)
 }
 
 fn value_string(key: &RegKey, name: &str) -> Option<String> {
@@ -705,7 +804,16 @@ pub fn resolve_target(command: &str) -> Option<PathBuf> {
 }
 
 fn target_fields(command: &str) -> (Option<String>, bool) {
-    let target = resolve_command(command);
+    let target = resolve_command(command).map(|path| {
+        let is_lnk = path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
+        if is_lnk {
+            resolve_shortcut(&path).unwrap_or(path)
+        } else {
+            path
+        }
+    });
     let windows_system = target.as_deref().is_some_and(is_windows_system_path);
     (
         target.map(|p| p.to_string_lossy().to_string()),
@@ -763,8 +871,10 @@ fn run_keys() -> Vec<AutorunEntry> {
                     continue;
                 }
                 let (target, windows_system) = target_fields(&command);
+                let friendly = friendly_target_name(target.as_deref());
                 out.push(finalize_entry(AutorunEntry {
-                    name,
+                    name: friendly.unwrap_or_else(|| name.clone()),
+                    raw_name: name,
                     kind: kind.to_string(),
                     command,
                     location: format!("{}\\{}", hive_name, path),
@@ -812,18 +922,27 @@ fn startup_folders() -> Vec<AutorunEntry> {
             if file_name.eq_ignore_ascii_case("desktop.ini") {
                 continue;
             }
-            let name = path
+            let stem = path
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| file_name.clone());
-            let windows_system = is_windows_system_path(&path);
+            let resolved_target = path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+                .then(|| resolve_shortcut(&path))
+                .flatten();
+            let target_path = resolved_target.unwrap_or_else(|| path.clone());
+            let windows_system = is_windows_system_path(&target_path);
+            let target_text = target_path.to_string_lossy().to_string();
+            let friendly = friendly_target_name(Some(&target_text));
             out.push(finalize_entry(AutorunEntry {
-                name,
+                name: friendly.unwrap_or(stem),
+                raw_name: file_name,
                 kind: kind.to_string(),
                 command: path.to_string_lossy().to_string(),
                 location: folder.to_string_lossy().to_string(),
                 enabled: true,
-                target: Some(path.to_string_lossy().to_string()),
+                target: Some(target_path.to_string_lossy().to_string()),
                 windows_system,
                 risk: AutorunRisk::Low,
                 risk_reasons: Vec::new(),
@@ -909,13 +1028,18 @@ fn scheduled_tasks() -> Vec<AutorunEntry> {
         // If the task command no longer resolves, opening the task XML file
         // itself is still useful.
         let target = command_target.or_else(|| Some(path.to_path_buf()));
+        let target_text = target.as_ref().map(|p| p.to_string_lossy().to_string());
+        let friendly = task_description(&text)
+            .or_else(|| friendly_target_name(target_text.as_deref()))
+            .unwrap_or_else(|| name.clone());
         out.push(finalize_entry(AutorunEntry {
-            name: name.clone(),
+            name: friendly,
+            raw_name: name.clone(),
             kind: "Scheduled task".to_string(),
             command,
             location: format!("\\{}", name),
             enabled,
-            target: target.map(|p| p.to_string_lossy().to_string()),
+            target: target_text,
             windows_system,
             risk: AutorunRisk::Low,
             risk_reasons: Vec::new(),
@@ -945,14 +1069,18 @@ fn services() -> Vec<AutorunEntry> {
         }
         let service_type = key.get_value::<u32, _>("Type").unwrap_or(0x10);
         let driver = service_type & 0x1 != 0 || service_type & 0x2 != 0;
-        let display = display_name(value_string(&key, "DisplayName"), &name);
         let image = value_string(&key, "ImagePath").unwrap_or_default();
         if image.trim().is_empty() && !driver {
             continue;
         }
         let (target, windows_system) = target_fields(&image);
+        let raw_display = value_string(&key, "DisplayName");
+        let friendly = resolved_display_name(raw_display, &name)
+            .or_else(|| friendly_target_name(target.as_deref()))
+            .unwrap_or_else(|| name.clone());
         out.push(finalize_entry(AutorunEntry {
-            name: display,
+            name: friendly,
+            raw_name: name.clone(),
             kind: if driver { "Driver" } else { "Service" }.to_string(),
             command: image,
             location: format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{}", name),
@@ -979,7 +1107,7 @@ pub fn scan() -> Result<Vec<AutorunEntry>, String> {
     entries.retain(|entry| {
         seen.insert((
             entry.kind.to_lowercase(),
-            entry.name.to_lowercase(),
+            entry.raw_name.to_lowercase(),
             entry.command.to_lowercase(),
         ))
     });
@@ -1023,6 +1151,7 @@ mod tests {
         let entries = vec![
             AutorunEntry {
                 name: "OneDrive".to_string(),
+                raw_name: "OneDrive".to_string(),
                 kind: "Run (HKCU)".to_string(),
                 command: "OneDrive.exe /background".to_string(),
                 location: "HKCU\\Run".to_string(),
@@ -1034,6 +1163,7 @@ mod tests {
             },
             AutorunEntry {
                 name: "Driver".to_string(),
+                raw_name: "Driver".to_string(),
                 kind: "Service".to_string(),
                 command: "system32\\driver.sys".to_string(),
                 location: "HKLM\\Services\\driver".to_string(),
@@ -1075,6 +1205,7 @@ mod tests {
     fn entry(name: &str, kind: &str, command: &str, target: Option<&str>) -> AutorunEntry {
         AutorunEntry {
             name: name.to_string(),
+            raw_name: name.to_string(),
             kind: kind.to_string(),
             command: command.to_string(),
             location: "HKCU\\Run".to_string(),
@@ -1161,5 +1292,37 @@ mod tests {
         let (risk, reasons) = assess_entry(&item);
         assert_eq!(risk, AutorunRisk::Trusted);
         assert!(reasons.iter().any(|reason| reason.contains("built-in")));
+    }
+
+    #[test]
+    fn extracts_friendly_task_description() {
+        let xml = r#"<Task><RegistrationInfo><Description>Keeps &amp; updates apps</Description></RegistrationInfo></Task>"#;
+        assert_eq!(
+            task_description(xml).as_deref(),
+            Some("Keeps & updates apps")
+        );
+        assert!(task_description(
+            "<Task><Description>@%SystemRoot%\\System32\\shell32.dll,-1</Description></Task>"
+        )
+        .is_none());
+        assert!(task_description("<Task></Task>").is_none());
+    }
+
+    #[test]
+    fn friendly_names_use_version_resources_when_available() {
+        assert_eq!(
+            friendly_target_name(Some(r"C:\does\not\exist\missing.exe")),
+            None
+        );
+        if let Ok(root) = env::var("SystemRoot") {
+            let notepad = Path::new(&root).join(r"System32\notepad.exe");
+            if notepad.is_file() {
+                let text = notepad.to_string_lossy().to_string();
+                let name = friendly_target_name(Some(&text))
+                    .expect("notepad should have a version description");
+                assert!(!name.trim().is_empty());
+                assert!(!name.contains('\\'));
+            }
+        }
     }
 }

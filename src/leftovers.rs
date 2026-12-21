@@ -14,9 +14,13 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use winreg::enums::*;
+use winreg::types::FromRegValue;
 use winreg::RegKey;
 use winreg::HKEY;
 
@@ -309,6 +313,7 @@ const VENDORS: &[&str] = &[
 const PROTECTED_KEYS: &[&str] = &[
     "microsoft",
     "windows",
+    "appdatalow",
     "classes",
     "clients",
     "client",
@@ -476,6 +481,9 @@ struct InstalledIndex {
     /// SDK whose publisher is also Google.
     tokens: Vec<(String, String, u8)>,
     apps: Vec<AppInfo>,
+    /// Lower-case install folders and executables of installed applications.
+    /// Registry values pointing inside one of these paths belong to the app.
+    locations: Vec<(String, String)>,
 }
 
 fn exe_from_command(command: &str) -> Option<PathBuf> {
@@ -524,6 +532,21 @@ fn exe_from_command(command: &str) -> Option<PathBuf> {
 
 fn core_expand(text: &str) -> String {
     crate::core::expand_env_vars(text)
+}
+
+fn normalize_path(text: &str) -> String {
+    text.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+/// A specific application folder has at least a drive plus two path segments;
+/// roots such as `C:\` or `C:\Program Files` are not app locations.
+fn path_is_specific(path: &str) -> bool {
+    let parts = path.split('\\').filter(|part| !part.is_empty()).count();
+    path.len() >= 5 && parts >= 3
 }
 
 fn display_icon_executable(icon: &str) -> Option<PathBuf> {
@@ -581,6 +604,101 @@ pub fn app_is_installed(app: &AppInfo) -> bool {
 }
 
 impl InstalledIndex {
+    fn add_location(&mut self, raw: &str, app: &str) {
+        let expanded = core_expand(raw.trim().trim_matches('"'));
+        let path = PathBuf::from(expanded.trim().trim_matches('"'));
+        let mut push = |candidate: &Path| {
+            let text = normalize_path(&candidate.to_string_lossy());
+            if path_is_specific(&text)
+                && !self.locations.iter().any(|(existing, _)| existing == &text)
+            {
+                self.locations.push((text, app.to_string()));
+            }
+        };
+        if path.is_file() {
+            push(&path);
+            if let Some(parent) = path.parent() {
+                push(parent);
+            }
+        } else if path.is_dir() {
+            push(&path);
+        }
+    }
+
+    /// Match a registry string value that points at an installed application's
+    /// executable or install folder (for example `InstallPath`, `DisplayIcon`
+    /// or `UninstallString`).
+    fn value_matches_installed(&self, value: &str) -> Option<String> {
+        if self.locations.is_empty() || value.trim().is_empty() {
+            return None;
+        }
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(exe) = exe_from_command(value) {
+            candidates.push(normalize_path(&exe.to_string_lossy()));
+        }
+        let expanded = core_expand(value.trim().trim_matches('"'));
+        candidates.push(normalize_path(&expanded));
+        for candidate in candidates {
+            if candidate.len() < 5 {
+                continue;
+            }
+            for (location, app) in &self.locations {
+                if candidate == *location || candidate.starts_with(&format!("{}\\", location)) {
+                    return Some(app.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// True when an installed application itself lives inside `folder`, such
+    /// as a per-user app installed under `%LOCALAPPDATA%\<App>`.
+    fn folder_contains_installed_app(&self, folder: &Path) -> Option<String> {
+        let folder_text = normalize_path(&folder.to_string_lossy());
+        if !path_is_specific(&folder_text) {
+            return None;
+        }
+        let prefix = format!("{}\\", folder_text);
+        self.locations
+            .iter()
+            .find(|(location, _)| location == &folder_text || location.starts_with(&prefix))
+            .map(|(_, app)| app.clone())
+    }
+
+    /// Match descriptive text (INF file, service display name, driver version
+    /// resource) against the names, folders and executables of installed apps.
+    fn match_metadata(&self, text: &str) -> Option<String> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        let lower = text.to_ascii_lowercase();
+        let compact = normalize(&lower);
+        let mut best: Option<(&str, &str, u8)> = None;
+        for (token, app, weight) in &self.tokens {
+            if *weight < 2 || token.len() < 4 {
+                continue;
+            }
+            let alphabetic = token.chars().filter(|c| c.is_ascii_alphabetic()).count();
+            if alphabetic < 4 {
+                continue;
+            }
+            let hit = lower.contains(token.as_str()) || compact.contains(token.as_str());
+            if hit {
+                let better = match best {
+                    None => true,
+                    Some((best_token, _, best_weight)) => {
+                        *weight > best_weight
+                            || (*weight == best_weight && token.len() > best_token.len())
+                    }
+                };
+                if better {
+                    best = Some((token.as_str(), app.as_str(), *weight));
+                }
+            }
+        }
+        best.map(|(_, app, _)| app.to_string())
+    }
+
     fn build(apps: &[AppInfo]) -> Self {
         let mut index = InstalledIndex::default();
         for app in apps {
@@ -589,6 +707,13 @@ impl InstalledIndex {
             }
             index.apps.push(app.clone());
             let name = app.name.trim();
+            index.add_location(&app.install_location, name);
+            if let Some(exe) = display_icon_executable(&app.display_icon) {
+                index.add_location(&exe.to_string_lossy(), name);
+            }
+            if let Some(exe) = exe_from_command(&app.uninstall_string) {
+                index.add_location(&exe.to_string_lossy(), name);
+            }
             let app_norm = normalize(name);
             if app_norm.is_empty() {
                 continue;
@@ -694,12 +819,305 @@ impl InstalledIndex {
     }
 }
 
+// ------------------------------------------------------- registry evidence
+
+#[derive(Default)]
+struct KeyEvidence {
+    windows_owned: bool,
+    installed_app: Option<String>,
+}
+
+/// Lower-case substrings that identify values pointing into Windows-owned or
+/// Microsoft-owned locations (for example a native-messaging host registered
+/// by Windows Defender under a browser vendor's registry key).
+fn windows_owned_markers() -> &'static [String] {
+    static MARKERS: OnceLock<Vec<String>> = OnceLock::new();
+    MARKERS.get_or_init(|| {
+        let mut out: Vec<String> = vec![
+            "\\programdata\\microsoft\\".to_string(),
+            "\\windows defender\\".to_string(),
+            "%programdata%\\microsoft".to_string(),
+            "%windir%\\".to_string(),
+            "%systemroot%\\".to_string(),
+            "\\program files\\windows defender\\".to_string(),
+            "\\program files (x86)\\windows defender\\".to_string(),
+            "\\program files\\common files\\microsoft\\".to_string(),
+            "\\program files (x86)\\common files\\microsoft\\".to_string(),
+            "\\program files\\windowsapps\\".to_string(),
+        ];
+        let push = |out: &mut Vec<String>, var: &str, suffix: &str| {
+            if let Ok(base) = env::var(var) {
+                let base = normalize_path(&base);
+                if base.len() >= 3 {
+                    out.push(format!("{}{}", base, suffix));
+                }
+            }
+        };
+        for var in ["WINDIR", "SystemRoot"] {
+            push(&mut out, var, "\\");
+        }
+        for var in ["ProgramData", "APPDATA", "LOCALAPPDATA"] {
+            push(&mut out, var, "\\microsoft\\");
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let base = normalize_path(&profile);
+            if base.len() >= 3 {
+                for suffix in [
+                    "\\appdata\\local\\microsoft\\",
+                    "\\appdata\\roaming\\microsoft\\",
+                    "\\appdata\\locallow\\microsoft\\",
+                ] {
+                    out.push(format!("{}{}", base, suffix));
+                }
+            }
+        }
+        out
+    })
+}
+
+fn text_references_windows(text: &str) -> bool {
+    if text.trim().is_empty() {
+        return false;
+    }
+    let lower = text.replace('/', "\\").to_ascii_lowercase();
+    windows_owned_markers()
+        .iter()
+        .any(|marker| lower.contains(marker.as_str()))
+}
+
+fn registry_key_is_empty(hive: HKEY, path: &str) -> bool {
+    let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
+    else {
+        return false;
+    };
+    key.enum_values().next().is_none() && key.enum_keys().next().is_none()
+}
+
+fn scan_registry_tree_evidence(
+    index: &InstalledIndex,
+    hive: HKEY,
+    path: &str,
+    depth: u8,
+    budget: &mut usize,
+    evidence: &mut KeyEvidence,
+) {
+    if depth == 0 || *budget == 0 {
+        return;
+    }
+    *budget -= 1;
+    let Ok(key) = RegKey::predef(hive).open_subkey_with_flags(path, KEY_READ | KEY_WOW64_64KEY)
+    else {
+        return;
+    };
+    for (_, raw) in key.enum_values().flatten() {
+        if let Ok(text) = String::from_reg_value(&raw) {
+            if text_references_windows(&text) {
+                evidence.windows_owned = true;
+            }
+            if evidence.installed_app.is_none() {
+                if let Some(app) = index.value_matches_installed(&text) {
+                    evidence.installed_app = Some(app);
+                }
+            }
+        }
+        if evidence.windows_owned && evidence.installed_app.is_some() {
+            break;
+        }
+    }
+    if depth <= 1 {
+        return;
+    }
+    let mut subkeys: Vec<String> = key.enum_keys().flatten().collect();
+    subkeys.sort_by_key(|name| name.to_lowercase());
+    for sub in subkeys.into_iter().take(32) {
+        if *budget == 0 {
+            break;
+        }
+        let sub_path = format!("{}\\{}", path.trim_end_matches('\\'), sub);
+        scan_registry_tree_evidence(index, hive, &sub_path, depth - 1, budget, evidence);
+        if evidence.windows_owned && evidence.installed_app.is_some() {
+            break;
+        }
+    }
+}
+
+// ----------------------------------------------------------- driver/services
+
+enum ServiceMatch {
+    Installed(String),
+    Protected,
+}
+
+fn value_string_from_key(key: &RegKey, name: &str) -> Option<String> {
+    let raw = key.get_raw_value(name).ok()?;
+    String::from_reg_value(&raw).ok()
+}
+
+fn inf_path_from_display(display: &str) -> Option<PathBuf> {
+    let after_at = display.trim().strip_prefix('@')?;
+    let candidate = after_at
+        .split([',', ';'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"');
+    if candidate.is_empty() {
+        return None;
+    }
+    let expanded = core_expand(candidate);
+    let path = PathBuf::from(expanded.trim().trim_matches('"'));
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("inf"))
+    {
+        return None;
+    }
+    if path.is_absolute() {
+        return path.is_file().then_some(path);
+    }
+    let windir = env::var("WINDIR")
+        .or_else(|_| env::var("SystemRoot"))
+        .ok()?;
+    let full = PathBuf::from(windir).join("INF").join(&path);
+    full.is_file().then_some(full)
+}
+
+fn read_text_file_limited(path: &Path, max: usize) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe {
+        let units: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    // INF files are often UTF-16LE without a byte-order mark.
+    if bytes.len() >= 4 {
+        let pairs = bytes.len() / 2;
+        let zero_high = bytes
+            .chunks_exact(2)
+            .filter(|pair| pair[1] == 0 && pair[0] != 0)
+            .count();
+        if zero_high * 4 >= pairs {
+            let units: Vec<u16> = bytes
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            return Some(String::from_utf16_lossy(&units));
+        }
+    }
+    Some(String::from_utf8_lossy(&bytes).to_string())
+}
+
+fn resolve_image_file(image: &str) -> Option<PathBuf> {
+    let expanded = core_expand(image.trim().trim_matches('"'));
+    let mut text = expanded.trim();
+    if let Some(rest) = text.strip_prefix(r"\??\") {
+        text = rest;
+    }
+    if text.is_empty() {
+        return None;
+    }
+    let windir = env::var("WINDIR").or_else(|_| env::var("SystemRoot")).ok();
+    let path = if let Some(rest) = text.strip_prefix(r"\SystemRoot\") {
+        PathBuf::from(windir.as_deref()?).join(rest)
+    } else if let Some(rest) = crate::core::strip_prefix_ci(text, r"SystemRoot\") {
+        PathBuf::from(windir.as_deref()?).join(rest.trim_start_matches('\\'))
+    } else {
+        let candidate = PathBuf::from(text);
+        if candidate.is_absolute() {
+            candidate
+        } else {
+            let root = PathBuf::from(windir.as_deref()?);
+            let direct = root.join(text);
+            if direct.is_file() {
+                direct
+            } else {
+                root.join("System32").join("drivers").join(text)
+            }
+        }
+    };
+    path.is_file().then_some(path)
+}
+
+fn path_inside_windows_dir(path: &Path) -> bool {
+    let Some(root) = env::var("WINDIR")
+        .or_else(|_| env::var("SystemRoot"))
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return false;
+    };
+    let root = normalize_path(&root);
+    let text = normalize_path(&path.to_string_lossy());
+    text == root || text.starts_with(&format!("{}\\", root))
+}
+
+fn service_owner_from_metadata(
+    index: &InstalledIndex,
+    metadata: &str,
+    driver_path: Option<&Path>,
+) -> Option<ServiceMatch> {
+    if let Some(app) = index.match_metadata(metadata) {
+        return Some(ServiceMatch::Installed(app));
+    }
+    if driver_path.is_some_and(path_inside_windows_dir) || text_references_windows(metadata) {
+        return Some(ServiceMatch::Protected);
+    }
+    None
+}
+
+/// A software key such as `HKLM\SOFTWARE\tap0901` is named after a Windows
+/// service/driver rather than the application. Follow the service's display
+/// name, INF file and driver version resource to find the installed program
+/// that owns it.
+fn service_owner_for_key(index: &InstalledIndex, leaf: &str) -> Option<ServiceMatch> {
+    let services = RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey_with_flags(
+            r"SYSTEM\CurrentControlSet\Services",
+            KEY_READ | KEY_WOW64_64KEY,
+        )
+        .ok()?;
+    let service = services.open_subkey(leaf).ok()?;
+    let display = value_string_from_key(&service, "DisplayName").unwrap_or_default();
+    let image = value_string_from_key(&service, "ImagePath").unwrap_or_default();
+    let mut metadata = format!("{} {}", display, image);
+    if let Some(inf) = inf_path_from_display(&display) {
+        if let Some(text) = read_text_file_limited(&inf, 256 * 1024) {
+            metadata.push(' ');
+            metadata.push_str(&text);
+        }
+    }
+    let driver_path = resolve_image_file(&image);
+    if let Some(path) = driver_path.as_deref() {
+        metadata.push(' ');
+        metadata.push_str(&path.to_string_lossy());
+        let info = crate::core::file_version_info(path);
+        metadata.push_str(&format!(
+            " {} {} {} {}",
+            info.description, info.product, info.company, info.version
+        ));
+    }
+    match service_owner_from_metadata(index, &metadata, driver_path.as_deref()) {
+        Some(found) => Some(found),
+        // The service still exists; treat an unrecognised service-owned key
+        // as protected rather than deleting it as an application leftover.
+        None => Some(ServiceMatch::Protected),
+    }
+}
+
 // ------------------------------------------------------------------- scanning
 
 fn scan_registry_key(
     index: &InstalledIndex,
     traces: &mut Vec<AppTrace>,
     seen: &mut HashSet<String>,
+    hive: HKEY,
     hive_name: &str,
     display_prefix: &str,
     open_path: &str,
@@ -722,25 +1140,71 @@ fn scan_registry_key(
         });
         return;
     }
-    match index.match_name(leaf) {
-        Some(app) => traces.push(AppTrace {
+    let full_path = format!("{}\\{}", open_path.trim_end_matches('\\'), leaf);
+    if registry_key_is_empty(hive, &full_path) {
+        // Empty keys are transient debris created by Windows and apps; there
+        // is nothing to clean, so do not present them as leftovers.
+        return;
+    }
+    if let Some(app) = index.match_name(leaf) {
+        traces.push(AppTrace {
             kind: TraceKind::Registry,
             status: TraceStatus::Installed,
             app,
             location,
             group,
             cleanable: false,
-        }),
-        None => traces.push(AppTrace {
+        });
+        return;
+    }
+    let mut evidence = KeyEvidence::default();
+    let mut budget = 128usize;
+    scan_registry_tree_evidence(index, hive, &full_path, 4, &mut budget, &mut evidence);
+    if evidence.windows_owned {
+        traces.push(AppTrace {
             kind: TraceKind::Registry,
-            status: TraceStatus::Leftover,
+            status: TraceStatus::Protected,
             app: leaf.to_string(),
             location,
             group,
-            cleanable: true,
-        }),
+            cleanable: false,
+        });
+        return;
     }
-    let _ = open_path;
+    if let Some(app) = evidence.installed_app {
+        traces.push(AppTrace {
+            kind: TraceKind::Registry,
+            status: TraceStatus::Installed,
+            app,
+            location,
+            group,
+            cleanable: false,
+        });
+        return;
+    }
+    if let Some(owner) = service_owner_for_key(index, leaf) {
+        let (status, app) = match owner {
+            ServiceMatch::Installed(app) => (TraceStatus::Installed, app),
+            ServiceMatch::Protected => (TraceStatus::Protected, leaf.to_string()),
+        };
+        traces.push(AppTrace {
+            kind: TraceKind::Registry,
+            status,
+            app,
+            location,
+            group,
+            cleanable: false,
+        });
+        return;
+    }
+    traces.push(AppTrace {
+        kind: TraceKind::Registry,
+        status: TraceStatus::Leftover,
+        app: leaf.to_string(),
+        location,
+        group,
+        cleanable: true,
+    });
 }
 
 fn scan_software_root(
@@ -759,7 +1223,16 @@ fn scan_software_root(
     let mut names: Vec<String> = root.enum_keys().flatten().collect();
     names.sort_by_key(|n| n.to_lowercase());
     for name in names {
-        scan_registry_key(index, traces, seen, hive_name, display_prefix, base, &name);
+        scan_registry_key(
+            index,
+            traces,
+            seen,
+            hive,
+            hive_name,
+            display_prefix,
+            base,
+            &name,
+        );
     }
 }
 
@@ -855,6 +1328,15 @@ fn scan_appdata_root(
                 cleanable: false,
             });
         } else if let Some(app) = index.match_name(&name) {
+            traces.push(AppTrace {
+                kind: TraceKind::AppData,
+                status: TraceStatus::Installed,
+                app,
+                location,
+                group,
+                cleanable: false,
+            });
+        } else if let Some(app) = index.folder_contains_installed_app(&path) {
             traces.push(AppTrace {
                 kind: TraceKind::AppData,
                 status: TraceStatus::Installed,
@@ -1191,6 +1673,7 @@ mod tests {
     #[test]
     fn protects_windows_and_driver_entries() {
         assert!(is_protected_registry_name("Microsoft"));
+        assert!(is_protected_registry_name("AppDataLow"));
         assert!(is_protected_registry_name("NVIDIA Corporation"));
         assert!(is_protected_registry_name("ASUSHitManager"));
         assert!(is_protected_registry_name("FLEXlm License Manager"));
@@ -1201,6 +1684,70 @@ mod tests {
         assert!(is_protected_appdata_name("HP"));
         assert!(is_protected_appdata_name("Sun"));
         assert!(!is_protected_appdata_name("SomeGameStudio"));
+    }
+
+    #[test]
+    fn detects_windows_owned_value_paths() {
+        assert!(text_references_windows(
+            r"C:\ProgramData\Microsoft\Windows Defender\Platform\4.18\host.json"
+        ));
+        assert!(text_references_windows(
+            r"C:\Windows\System32\drivers\example.sys"
+        ));
+        assert!(!text_references_windows(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        ));
+        assert!(!text_references_windows(""));
+    }
+
+    #[test]
+    fn matches_driver_metadata_and_install_locations_to_installed_apps() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_driver_index_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app_dir = root.join("OpenVPN");
+        fs::create_dir_all(&app_dir).unwrap();
+        let exe = app_dir.join("openvpn.exe");
+        fs::write(&exe, b"x").unwrap();
+        let app = app(
+            "OpenVPN 2.6.6-I001 amd64",
+            "OpenVPN Technologies",
+            &app_dir.to_string_lossy(),
+        );
+        let index = InstalledIndex::build(&[app.clone()]);
+        assert_eq!(
+            index
+                .match_metadata("Copyright (C) 2002-2014 OpenVPN Technologies, Inc.")
+                .as_deref(),
+            Some("OpenVPN 2.6.6-I001 amd64")
+        );
+        let exe_text = exe.to_string_lossy().to_string();
+        assert_eq!(
+            index.value_matches_installed(&exe_text).as_deref(),
+            Some("OpenVPN 2.6.6-I001 amd64")
+        );
+        assert_eq!(
+            index.folder_contains_installed_app(&app_dir).as_deref(),
+            Some("OpenVPN 2.6.6-I001 amd64")
+        );
+        assert!(matches!(
+            service_owner_from_metadata(
+                &index,
+                "TAP-Windows Adapter V9 OpenVPN Technologies INF",
+                None
+            ),
+            Some(ServiceMatch::Installed(_))
+        ));
+        assert!(matches!(
+            service_owner_from_metadata(
+                &index,
+                r"C:\ProgramData\Microsoft\Windows Defender\Platform\x.json",
+                None
+            ),
+            Some(ServiceMatch::Protected)
+        ));
+        assert!(service_owner_from_metadata(&index, "Some unrelated driver", None).is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

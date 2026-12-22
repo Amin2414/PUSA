@@ -1,8 +1,8 @@
 # PickUsSomeApp (PUSA)
 
 It offers six workflows, with **Capture & Back up** first and **UnpackPMA** last
-in the default tab order. **UnpackPMA** is hidden until enabled under
-**Settings > Tabs**:
+in the default tab order. **Autoruns**, **Protection** and **UnpackPMA** are
+hidden until enabled under **Settings > Tabs**:
 
 1. **Capture & Back up** — capture one installed application as a
    standalone setup, or package all installed applications (or a selection)
@@ -404,7 +404,10 @@ is matched against the applications Windows still lists and still has on disk:
   `HKLM\SOFTWARE\tap0901`) are linked through the service's display name, INF
   metadata, executable path and driver version information.
 - **Leftover** — no installed application matches the folder, key or service.
-  Empty keys with nothing to clean are skipped.
+  Empty keys with nothing to clean are skipped. AppData folders, including
+  empty ones, are matched against installed applications; a folder with no
+  installed owner is cleanable and is deleted together with its contents during
+  cleanup, including when the folder itself is empty.
 - **Protected** — Windows components, `SystemComponent` MSI entries, hardware
   vendor keys/folders/services, values that point into Windows- or
   Microsoft-owned locations, wording such as `AppDataLow`, and well-known
@@ -418,11 +421,9 @@ prompt appears). **Clean all leftovers** selects every leftover and
 opens a confirmation dialog that shows how many registry keys, AppData folders
 and services will be deleted; individual rows can also be checked for a partial
 cleanup. Services are removed through the Windows Service Control Manager
-(`DeleteService`). Deletion runs on a worker thread, asks for no elevation on
-its own (keys and services under `HKLM` need PUSA started as administrator) and
-reports anything that could not be removed (for example locked files) in the
-log and a message box. The scan and the installed-app list are refreshed after
-a cleanup.
+(`DeleteService`). Deletion runs on a worker thread and reports anything that
+could not be removed (for example locked files) in the log. The scan and the
+installed-app list are refreshed after a cleanup.
 
 ### Autoruns
 
@@ -469,10 +470,12 @@ strip stays frozen while the app is open, so tabs never move under the pointer;
 ties keep the manual order. **Reset tab order & usage** restores the default
 order — **Capture & Back up**, **Restore from a backup**, **Registry &
 AppData**, **Autoruns**, **Protection**, **UnpackPMA** — resets the visible tabs
-so **UnpackPMA** is hidden again, and clears the counters, immediately. A
-`ui-state.json` written by an older version adopts the default order once; the
-hidden tabs and usage counters are kept, except that **UnpackPMA** is added to
-the hidden set when it is not listed. The
+so **Autoruns**, **Protection** and **UnpackPMA** are hidden again, and clears
+the counters, immediately. A `ui-state.json` written by an older layout adopts
+the current default once: the tab order is reset and the advanced tabs are
+hidden, while hidden tabs the user chose and usage counters are kept. Files
+from the previous layout keep their custom order and their **UnpackPMA**
+visibility; **Autoruns** and **Protection** are added to the hidden set. The
 window also opens with only the visible rows built: the installed-app list is
 virtualised, icons are downscaled to 32 px, the registry scan runs on a worker
 thread and the log keeps only its newest 800 lines shaped, which keeps
@@ -636,7 +639,8 @@ cargo test
 - Settings tests cover the one-time migration to the current default tab order
   (**Capture & Back up**, **Restore from a backup**,
   **Registry, AppData & services**, **Autoruns**, **Protection**,
-  **UnpackPMA**), **UnpackPMA** hidden by default,
+  **UnpackPMA**), **Autoruns**, **Protection** and **UnpackPMA** hidden by
+  default,
   the Azerbaijani language preference with fallback for unknown values, custom
   order persistence and round-tripping the protection, update-check and hint
   preferences.

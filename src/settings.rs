@@ -32,14 +32,15 @@ pub const DEFAULT_TAB_ORDER: &[&str] = &[
     "unpack",
 ];
 
-/// UnpackPMA is an advanced tool and hidden until the user enables it in
-/// Settings; the other five workflow tabs are shown on a fresh install.
-pub const DEFAULT_HIDDEN_TABS: &[&str] = &["unpack"];
+/// Autoruns, Protection and UnpackPMA are advanced tools and hidden until the
+/// user enables them in Settings; Capture, Restore and Leftovers are shown on
+/// a fresh install.
+pub const DEFAULT_HIDDEN_TABS: &[&str] = &["autoruns", "protection", "unpack"];
 
 /// Bumped when the default tab layout changes so an older `ui-state.json`
 /// adopts the new order once (Capture & Back up first, UnpackPMA last and
-/// hidden by default).
-pub const CURRENT_LAYOUT_VERSION: u32 = 3;
+/// advanced tabs hidden by default).
+pub const CURRENT_LAYOUT_VERSION: u32 = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -220,16 +221,28 @@ fn parse(text: &str) -> Settings {
     }
     // Older files have no layout_version (or an older one): apply the new
     // default order once so Capture & Back up is first and UnpackPMA is last,
-    // and keep UnpackPMA hidden as an advanced tool without discarding any
-    // other tabs the user already chose to hide.
+    // and keep advanced tools hidden without discarding any other tabs the
+    // user already chose to hide.
     let version = stored.layout_version.unwrap_or(1);
-    if version < CURRENT_LAYOUT_VERSION {
+    if version < 3 {
         settings.tab_order = DEFAULT_TAB_ORDER
             .iter()
             .map(|key| key.to_string())
             .collect();
-        if !settings.hidden_tabs.iter().any(|key| key == "unpack") {
-            settings.hidden_tabs.push("unpack".to_string());
+        for key in DEFAULT_HIDDEN_TABS {
+            if !settings.hidden_tabs.iter().any(|hidden| hidden == key) {
+                settings.hidden_tabs.push((*key).to_string());
+            }
+        }
+        settings.layout_version = CURRENT_LAYOUT_VERSION;
+    } else if version < CURRENT_LAYOUT_VERSION {
+        // Layout 3 already hid UnpackPMA by default and kept the user's choice
+        // for it; hide the tabs that became hidden by default and keep the
+        // user's custom order and other hidden tabs.
+        for key in ["autoruns", "protection"] {
+            if !settings.hidden_tabs.iter().any(|hidden| hidden == key) {
+                settings.hidden_tabs.push(key.to_string());
+            }
         }
         settings.layout_version = CURRENT_LAYOUT_VERSION;
     } else {
@@ -317,7 +330,10 @@ mod tests {
                 "unpack"
             ]
         );
-        assert_eq!(defaults.hidden_tabs, vec!["unpack"]);
+        assert_eq!(
+            defaults.hidden_tabs,
+            vec!["autoruns", "protection", "unpack"]
+        );
         assert!(defaults.auto_check_updates);
         assert!(defaults.hints_enabled);
         assert!(!defaults.hints_completed);
@@ -326,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn old_layout_migrates_once_to_capture_first_unpack_hidden() {
+    fn old_layout_migrates_once_to_capture_first_and_advanced_tabs_hidden() {
         let parsed = parse(
             r#"{
                 "tab_order": ["unpack", "capture", "restore", "leftovers"],
@@ -341,19 +357,32 @@ mod tests {
                 .map(|k| k.to_string())
                 .collect::<Vec<_>>()
         );
-        assert_eq!(parsed.hidden_tabs, vec!["leftovers", "unpack"]);
+        assert_eq!(
+            parsed.hidden_tabs,
+            vec!["leftovers", "autoruns", "protection", "unpack"]
+        );
         assert_eq!(parsed.layout_version, CURRENT_LAYOUT_VERSION);
         assert!(!parsed.hints_enabled);
 
-        // A file already at the current layout keeps the user's custom order
-        // and keeps UnpackPMA visible if the user explicitly enabled it.
+        // A layout-3 file keeps its custom order; Autoruns and Protection
+        // become hidden by default, while an explicitly enabled UnpackPMA
+        // stays visible.
         let parsed = parse(
-            r#"{"layout_version":3,"tab_order":["autoruns","capture","protection","restore","leftovers","unpack"]}"#,
+            r#"{"layout_version":3,"tab_order":["autoruns","capture","protection","restore","leftovers","unpack"],"hidden_tabs":[]}"#,
         );
         assert_eq!(parsed.tab_order[0], "autoruns");
-        assert_eq!(parsed.hidden_tabs, vec!["unpack"]);
+        assert_eq!(parsed.hidden_tabs, vec!["autoruns", "protection"]);
+        assert_eq!(parsed.layout_version, CURRENT_LAYOUT_VERSION);
 
-        let parsed = parse(r#"{"layout_version":3,"hidden_tabs":[]}"#);
+        // A file already at the current layout keeps the user's hidden tabs,
+        // including an empty set when the user enabled every tab.
+        let parsed = parse(
+            r#"{"layout_version":4,"tab_order":["autoruns","capture","protection","restore","leftovers","unpack"]}"#,
+        );
+        assert_eq!(parsed.tab_order[0], "autoruns");
+        assert_eq!(parsed.hidden_tabs, vec!["autoruns", "protection", "unpack"]);
+
+        let parsed = parse(r#"{"layout_version":4,"hidden_tabs":[]}"#);
         assert!(parsed.hidden_tabs.is_empty());
     }
 
@@ -399,7 +428,7 @@ mod tests {
     fn tab_preferences_round_trip() {
         let parsed = parse(
             r#"{
-                "layout_version": 3,
+                "layout_version": 4,
                 "language": "az",
                 "sort_tabs_by_usage": true,
                 "tab_order": ["autoruns", "unpack", "capture", "protection", "restore", "leftovers"],

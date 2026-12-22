@@ -126,6 +126,49 @@ fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Lower-case alphanumeric words without filtering, split only on
+/// punctuation or whitespace.
+fn plain_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| word.to_lowercase())
+        .collect()
+}
+
+/// Lower-case alphanumeric words including generic and short words, with
+/// camel-case boundaries split so `FileSqueezer` does not match `files`.
+fn full_words(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut prev_lower = false;
+    for c in text.chars() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                out.push(std::mem::take(&mut current).to_lowercase());
+            }
+            prev_lower = false;
+            continue;
+        }
+        if c.is_uppercase() && prev_lower && !current.is_empty() {
+            out.push(std::mem::take(&mut current).to_lowercase());
+        }
+        prev_lower = c.is_lowercase() || c.is_numeric();
+        current.push(c);
+    }
+    if !current.is_empty() {
+        out.push(current.to_lowercase());
+    }
+    out
+}
+
+fn contains_word_sequence(haystack: &[String], needle: &[String]) -> bool {
+    !needle.is_empty()
+        && needle.len() <= haystack.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
 /// Words too generic to identify an application on their own.
 const GENERIC_WORDS: &[&str] = &[
     "microsoft",
@@ -141,6 +184,11 @@ const GENERIC_WORDS: &[&str] = &[
     "updater",
     "installer",
     "setup",
+    "visual",
+    "win",
+    "x64",
+    "x86",
+    "amd64",
     "program",
     "programs",
     "files",
@@ -486,6 +534,10 @@ struct InstalledIndex {
     /// SDK whose publisher is also Google.
     tokens: Vec<(String, String, u8)>,
     apps: Vec<AppInfo>,
+    /// Lower-case word sequences of installed application names, used for
+    /// whole-word matching (`Visual Studio Code` inside
+    /// `Microsoft Visual Studio Code`) without partial-word false positives.
+    word_forms: Vec<(Vec<String>, String)>,
     /// Lower-case install folders and executables of installed applications.
     /// Registry values pointing inside one of these paths belong to the app.
     locations: Vec<(String, String)>,
@@ -739,6 +791,10 @@ impl InstalledIndex {
                 .exact
                 .entry(app_norm.clone())
                 .or_insert_with(|| name.to_string());
+            let app_words = full_words(name);
+            if !app_words.is_empty() {
+                index.word_forms.push((app_words, name.to_string()));
+            }
 
             let mut add_tokens = |text: &str, weight: u8| {
                 for token in words(text) {
@@ -751,8 +807,10 @@ impl InstalledIndex {
                 .file_name()
                 .and_then(|n| n.to_str())
             {
-                let token = normalize(folder);
-                if token.len() >= 3 && !GENERIC_WORDS.contains(&token.as_str()) {
+                // Split generic locations such as `Program Files (x86)` into
+                // words and drop the generic parts; otherwise `programfilesx86`
+                // becomes a token that matches unrelated names like `files`.
+                for token in words(folder) {
                     index.tokens.push((token, name.to_string(), 2));
                 }
             }
@@ -767,12 +825,10 @@ impl InstalledIndex {
                     .and_then(|p| p.file_stem())
                     .and_then(|s| s.to_str())
                 {
-                    let token = normalize(stem);
-                    if token.len() >= 3
-                        && !GENERIC_WORDS.contains(&token.as_str())
-                        && !matches!(token.as_str(), "unins000" | "uninstall")
-                    {
-                        index.tokens.push((token, name.to_string(), 2));
+                    for token in words(stem) {
+                        if !matches!(token.as_str(), "unins000" | "uninstall") {
+                            index.tokens.push((token, name.to_string(), 2));
+                        }
                     }
                 }
             }
@@ -791,48 +847,66 @@ impl InstalledIndex {
         if norm.len() < 3 {
             return None;
         }
+        let plain = plain_words(name);
+        let camel = full_words(name);
         let mut best: Option<(&str, &str, u8)> = None;
         for (token, app, weight) in &self.tokens {
             if token.len() < 3 {
                 continue;
             }
-            // Short tokens only match the whole name, so `vlc` matches the
-            // `vlc` folder without matching unrelated longer names.
+            // Tokens must match a whole word in the folder/key name (for
+            // example `cloudflare` in `com.cloudflare` or `simon` in
+            // `SimonTatham`). A long token may also be a prefix of a word
+            // (`opencode` in `@opencodedesktop-updater`), but matching a
+            // shorter word inside a longer token is what made `files` match
+            // `programfilesx86`.
             let hit = norm == *token
-                || (token.len() >= 5
-                    && norm.len() >= 5
-                    && (norm.contains(token.as_str()) || token.contains(norm.as_str())));
-            if hit {
-                let better = match best {
-                    None => true,
-                    Some((best_token, _, best_weight)) => {
-                        *weight > best_weight
-                            || (*weight == best_weight && token.len() > best_token.len())
-                    }
-                };
-                if better {
-                    best = Some((token.as_str(), app.as_str(), *weight));
+                || plain.iter().any(|word| word == token)
+                || camel.iter().any(|word| {
+                    word == token || (token.len() >= 5 && word.starts_with(token.as_str()))
+                });
+            if !hit {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((best_token, _, best_weight)) => {
+                    *weight > best_weight
+                        || (*weight == best_weight && token.len() > best_token.len())
                 }
-                // A name/folder match beats a publisher match.
-                if *token == norm && *weight >= 2 {
-                    return Some(app.clone());
-                }
+            };
+            if better {
+                best = Some((token.as_str(), app.as_str(), *weight));
+            }
+            // A name/folder match beats a publisher match.
+            if *weight >= 2 {
+                return Some(app.clone());
             }
         }
         if let Some((_, app, _)) = best {
             return Some(app.to_string());
         }
         // Versioned, compound or vendor-prefixed names: `7-Zip` against
-        // `7-Zip 26.03 (x64 edition)` and `GitForWindows` against `Git`.
-        let mut prefix: Option<(&str, &str)> = None;
-        for (full, app) in &self.exact {
-            let hit = (norm.len() >= 4 && full.starts_with(&norm))
-                || (full.len() >= 3 && norm.starts_with(full.as_str()));
-            if hit && prefix.is_none_or(|(best, _)| full.len() > best.len()) {
-                prefix = Some((full.as_str(), app.as_str()));
+        // `7-Zip 26.03 (x64 edition)`, `GitForWindows` against `Git` and
+        // `Visual Studio Code` against `Microsoft Visual Studio Code`. Match
+        // whole words at word boundaries so `files` never matches
+        // `FileSqueezer` and `Visual Studio Setup` never matches a `Visual`
+        // C++ component.
+        let name_words = full_words(name);
+        if !name_words.is_empty() {
+            let mut best: Option<(&[String], &str)> = None;
+            for (app_words, app) in &self.word_forms {
+                let hit = contains_word_sequence(app_words, &name_words)
+                    || contains_word_sequence(&name_words, app_words);
+                if hit && best.is_none_or(|(best_words, _)| app_words.len() > best_words.len()) {
+                    best = Some((app_words.as_slice(), app.as_str()));
+                }
+            }
+            if let Some((_, app)) = best {
+                return Some(app.to_string());
             }
         }
-        prefix.map(|(_, app)| app.to_string())
+        None
     }
 }
 
@@ -1306,6 +1380,12 @@ fn scan_uninstall_entries(
     let _ = index;
 }
 
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+}
+
 fn scan_appdata_root(
     index: &InstalledIndex,
     traces: &mut Vec<AppTrace>,
@@ -1321,7 +1401,7 @@ fn scan_appdata_root(
         .filter_map(|entry| {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path).ok()?;
-            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+            if !meta.file_type().is_dir() || is_reparse_point(&meta) {
                 return None;
             }
             let name = entry.file_name().to_string_lossy().to_string();
@@ -1780,8 +1860,22 @@ pub fn clean(selected: &[AppTrace], log: &Log) -> CleanSummary {
             }
             TraceKind::AppData => {
                 let path = Path::new(&trace.location);
-                if !path.is_dir() {
+                let Ok(meta) = fs::symlink_metadata(path) else {
                     summary.removed_appdata += 1;
+                    continue;
+                };
+                if is_reparse_point(&meta) {
+                    summary.failed += 1;
+                    summary
+                        .failures
+                        .push(format!("{}: is a link or reparse point", trace.location));
+                    continue;
+                }
+                if !meta.file_type().is_dir() {
+                    summary.failed += 1;
+                    summary
+                        .failures
+                        .push(format!("{}: is not a folder", trace.location));
                     continue;
                 }
                 match force_remove_dir_all(path) {
@@ -1919,6 +2013,61 @@ mod tests {
         );
         assert_eq!(index.match_name("Random Tool"), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn matches_installed_app_compounds_without_partial_word_false_positives() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_compound_match_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dotnet_exe = root.join("dotnet-runtime-7.0.20-win-x64.exe");
+        fs::write(&dotnet_exe, b"MZ").unwrap();
+        let dotnet_exe_text = dotnet_exe.to_string_lossy().to_string();
+        let location = root.to_string_lossy().to_string();
+        let apps = vec![
+            app("PuTTY release 0.84 (64-bit)", "Simon Tatham", &location),
+            app("Cloudflare One Client", "Cloudflare, Inc.", &location),
+            app("SparkProxy VPN", "SparkProxy Community", &location),
+            AppInfo {
+                name: "Microsoft .NET Runtime - 7.0.20 (x64)".to_string(),
+                publisher: "Microsoft Corporation".to_string(),
+                install_location: location.clone(),
+                display_icon: format!("{},0", dotnet_exe_text),
+                uninstall_string: format!("\"{}\" /uninstall", dotnet_exe_text),
+                ..Default::default()
+            },
+            app("FileSqueezer", "Amin Ismayilov", &location),
+            app(
+                "Microsoft Visual Studio Build Tools 2022",
+                "Microsoft Corporation",
+                &location,
+            ),
+        ];
+        let index = InstalledIndex::build(&apps);
+        assert_eq!(
+            index.match_name("SimonTatham").as_deref(),
+            Some("PuTTY release 0.84 (64-bit)")
+        );
+        assert_eq!(
+            index.match_name("com.cloudflare").as_deref(),
+            Some("Cloudflare One Client")
+        );
+        assert_eq!(
+            index.match_name("SparkProxy Tunnel").as_deref(),
+            Some("SparkProxy VPN")
+        );
+        assert_eq!(
+            index.match_name("com.sparkproxy").as_deref(),
+            Some("SparkProxy VPN")
+        );
+        assert_eq!(
+            index.match_name("dotnet").as_deref(),
+            Some("Microsoft .NET Runtime - 7.0.20 (x64)")
+        );
+        assert_eq!(index.match_name("Visual Studio Setup"), None);
+        assert_eq!(index.match_name("files"), None);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2075,6 +2224,92 @@ mod tests {
         assert_eq!(summary.removed_appdata, 1);
         assert_eq!(summary.failed, 0);
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn removes_an_empty_appdata_leftover_folder() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_empty_leftover_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let trace = AppTrace {
+            kind: TraceKind::AppData,
+            status: TraceStatus::Leftover,
+            app: "OldApp".to_string(),
+            location: root.to_string_lossy().to_string(),
+            group: "Roaming".to_string(),
+            cleanable: true,
+        };
+        let log: Log = std::sync::Arc::new(|_| {});
+        let summary = clean(&[trace], &log);
+        assert_eq!(summary.removed_appdata, 1);
+        assert_eq!(summary.failed, 0);
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn empty_appdata_folders_keep_installed_apps_but_drop_false_name_matches() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_empty_appdata_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let roaming = root.join("Roaming");
+        let apps = root.join("apps");
+        let vc_dir = apps.join("VC");
+        let program_files = apps.join("Program Files (x86)");
+        let slack_dir = apps.join("Slack");
+        let code_dir = apps.join("Code");
+        fs::create_dir_all(roaming.join("files")).unwrap();
+        fs::create_dir_all(roaming.join("Visual Studio Setup")).unwrap();
+        fs::create_dir_all(roaming.join("Microsoft")).unwrap();
+        fs::create_dir_all(roaming.join("Slack")).unwrap();
+        fs::create_dir_all(roaming.join("Code")).unwrap();
+        for dir in [&vc_dir, &program_files, &slack_dir, &code_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let apps = vec![
+            app(
+                "Microsoft Visual C++ 2005 Redistributable",
+                "Microsoft Corporation",
+                &vc_dir.to_string_lossy(),
+            ),
+            app(
+                "iVMS-4200",
+                "Hangzhou Hikvision Digital Technology Co., Ltd.",
+                &program_files.to_string_lossy(),
+            ),
+            app("Slack", "Slack Technologies", &slack_dir.to_string_lossy()),
+            app(
+                "Microsoft Visual Studio Code",
+                "Microsoft Corporation",
+                &code_dir.to_string_lossy(),
+            ),
+        ];
+        let index = InstalledIndex::build(&apps);
+        let mut traces = Vec::new();
+        let mut seen = HashSet::new();
+        scan_appdata_root(&index, &mut traces, &mut seen, &roaming, "Roaming");
+
+        let by_name = |name: &str| {
+            traces
+                .iter()
+                .find(|trace| trace.app == name)
+                .unwrap_or_else(|| panic!("missing trace for {name}"))
+        };
+        for name in ["files", "Visual Studio Setup"] {
+            let trace = by_name(name);
+            assert_eq!(trace.status, TraceStatus::Leftover, "{name}");
+            assert!(trace.cleanable, "{name}");
+        }
+        let slack = by_name("Slack");
+        assert_eq!(slack.status, TraceStatus::Installed);
+        assert!(!slack.cleanable);
+        let code = by_name("Microsoft Visual Studio Code");
+        assert_eq!(code.status, TraceStatus::Installed);
+        assert!(!code.cleanable);
+        let protected = by_name("Microsoft");
+        assert_eq!(protected.status, TraceStatus::Protected);
+        assert!(!protected.cleanable);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1155,8 +1155,10 @@ impl PusaApp {
                                             egui::Button::new(crate::i18n::tr("Reset tab order & usage")),
                                         )
                                         .on_hover_text(
-                                            crate::i18n::tr("Restore the default tab order, keep UnpackPMA hidden and clear the \
-                                             use counters."),
+                                            crate::i18n::tr(
+                                                "Restore the default tab order, keep Autoruns, Protection and \
+                                                 UnpackPMA hidden and clear the use counters.",
+                                            ),
                                         )
                                         .clicked()
                                         {
@@ -1509,7 +1511,7 @@ impl PusaApp {
         // The tab's main action sits at the bottom, below Clear log and
         // Refresh, and is filled with the accent colour so it is easy to tell
         // apart from the utility buttons.
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         match self.current {
             Feature::UnpackPma => {
                 let response = primary_button(
@@ -1523,7 +1525,7 @@ impl PusaApp {
                     self.record_tab_use(Feature::UnpackPma);
                     self.run_repack();
                 }
-                self.action_status(ui, self.t1_status.clone());
+                Self::action_status(ui, self.t1_status.clone());
             }
             Feature::CaptureBackup if self.t2_backup => {
                 let count = if self.b3_all {
@@ -1547,7 +1549,7 @@ impl PusaApp {
                 if self.b3_busy {
                     self.cancel_job_button(ui);
                 }
-                self.action_status(ui, self.b3_status.clone());
+                Self::action_status(ui, self.b3_status.clone());
             }
             Feature::CaptureBackup => {
                 let response =
@@ -1561,7 +1563,7 @@ impl PusaApp {
                 if self.t2_busy {
                     self.cancel_job_button(ui);
                 }
-                self.action_status(ui, self.t2_status.clone());
+                Self::action_status(ui, self.t2_status.clone());
             }
             Feature::Restore => {
                 let enabled = !self.imp_busy && !self.imp_selected.is_empty();
@@ -1579,7 +1581,7 @@ impl PusaApp {
                 if self.imp_busy {
                     self.cancel_job_button(ui);
                 }
-                self.action_status(ui, self.imp_status.clone());
+                Self::action_status(ui, self.imp_status.clone());
             }
             Feature::Leftovers => {
                 let total = leftovers::leftover_count(&self.leftovers);
@@ -1613,7 +1615,7 @@ impl PusaApp {
                     }
                     self.leftover_confirm = true;
                 }
-                self.action_status(ui, self.leftover_status.clone());
+                Self::action_status(ui, self.leftover_status.clone());
             }
             Feature::Autoruns => {
                 let response = primary_button(
@@ -1627,7 +1629,7 @@ impl PusaApp {
                     self.record_tab_use(Feature::Autoruns);
                     self.start_autorun_scan();
                 }
-                self.action_status(ui, self.autoruns_status.clone());
+                Self::action_status(ui, self.autoruns_status.clone());
             }
             Feature::Protection => {
                 let count = self.prot_selected.len();
@@ -1654,7 +1656,7 @@ impl PusaApp {
                         self.start_protection_scan(roots);
                     }
                 }
-                self.action_status(ui, self.prot_status.clone());
+                Self::action_status(ui, self.prot_status.clone());
             }
         }
     }
@@ -1739,18 +1741,20 @@ impl PusaApp {
         }
     }
 
-    /// Single-line status note under the primary action. Long messages (such
-    /// as full backup paths) are elided with the complete text on hover, so
-    /// the bottom panel and the Refresh button never move.
-    fn action_status(&self, ui: &mut egui::Ui, text: String) {
+    /// Status note under the primary action. The note wraps inside the action
+    /// pane so its full text stays readable instead of being cut off at the
+    /// right edge; very long messages remain scrollable and show the complete
+    /// text on hover.
+    fn action_status(ui: &mut egui::Ui, text: String) {
         if !text.is_empty() {
             let text = crate::i18n::tr_generated(&text);
-            ui.add_space(4.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(text.clone()).color(egui::Color32::from_rgb(0, 140, 80)),
+                    egui::RichText::new(text.clone())
+                        .small()
+                        .color(egui::Color32::from_rgb(0, 140, 80)),
                 )
-                .truncate(),
+                .wrap(),
             )
             .on_hover_text(text);
         }
@@ -6332,9 +6336,8 @@ impl PusaApp {
                 ],
             ));
             ui.label(crate::i18n::tr(
-                "Close the affected applications first. Keys and services under HKLM require \
-                 running PUSA as administrator; items that cannot be removed are reported in \
-                 the log.",
+                "Close the affected applications first. Items that cannot be removed are \
+                 reported in the log.",
             ));
             ui.add_space(8.0);
             ui.label(
@@ -6833,23 +6836,6 @@ impl PusaApp {
                         Feature::Leftovers,
                         &crate::i18n::trf("DONE: {}", &[&message]),
                     );
-                    if result.failed > 0 {
-                        let detail = result
-                            .failures
-                            .iter()
-                            .take(8)
-                            .cloned()
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        error_dialog(
-                            crate::i18n::tr("Some leftovers could not be removed"),
-                            &crate::i18n::trf(
-                                "{}\n\n{}\n\nClose the applications using these files or run \
-                                 PUSA as administrator for keys and services under HKLM.",
-                                &[&message, &detail],
-                            ),
-                        );
-                    }
                     self.start_app_scan(true, false);
                     self.start_leftover_scan();
                 }
@@ -8033,6 +8019,56 @@ mod tests {
         for key in settings::DEFAULT_TAB_ORDER {
             assert!(Feature::from_key(key).is_some(), "unknown key {key}");
         }
+    }
+
+    #[test]
+    fn action_status_wraps_full_text_in_narrow_pane() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        theme::apply(&ctx, ThemeKind::Light);
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(860.0, 700.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_width(224.0);
+                PusaApp::action_status(
+                    ui,
+                    "0 leftover(s): 0 registry key(s), 0 AppData folder(s), 0 service(s)."
+                        .to_string(),
+                );
+            },
+        );
+        fn collect(shape: &egui::Shape, out: &mut Vec<(String, f32, usize)>) {
+            match shape {
+                egui::Shape::Text(text) => out.push((
+                    text.galley.job.text.clone(),
+                    text.galley.size().y,
+                    text.galley.rows.len(),
+                )),
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect(shape, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect(&clipped.shape, &mut texts);
+        }
+        output.textures_delta.clear();
+        assert_eq!(texts.len(), 1, "{texts:?}");
+        assert!(
+            texts[0].1 > 20.0,
+            "status stayed a single truncated line: {texts:?}"
+        );
+        assert!(texts[0].2 >= 2, "status did not wrap: {texts:?}");
     }
 
     #[test]

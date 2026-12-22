@@ -20,7 +20,7 @@ pub const FOOTER_LEN: usize = 48;
 /// Marker embedded in the installer stub. PUSA searches for it when refreshing
 /// uninstallers written by older PUSA versions, so an up-to-date uninstaller is
 /// not rewritten on every launch. Bump it whenever the cleanup logic changes.
-pub const STUB_CLEANUP_MARKER: &[u8; 16] = b"PUSA-STUB-REV-03";
+pub const STUB_CLEANUP_MARKER: &[u8; 16] = b"PUSA-STUB-REV-04";
 
 /// Where the default installation directory lives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +86,11 @@ pub struct Manifest {
     pub env: Vec<EnvData>,
     #[serde(default)]
     pub msi: Option<MsiData>,
+    /// Microsoft Store package metadata. When present the setup installs the
+    /// app from the Store and restores captured user data/registry instead of
+    /// copying application files.
+    #[serde(default)]
+    pub store: Option<StoreData>,
 }
 
 impl Manifest {
@@ -137,6 +142,10 @@ impl Manifest {
             }
         }
         None
+    }
+
+    pub fn is_store(&self) -> bool {
+        self.store.is_some()
     }
 
     pub fn sanitized_uninstall_key(&self) -> String {
@@ -308,6 +317,31 @@ pub struct MsiData {
     pub transform_entry: Option<String>,
 }
 
+/// Microsoft Store package identity used by a Store setup. The setup installs
+/// the package through `winget` (or opens the Store page) and restores the
+/// captured payload into `%LOCALAPPDATA%\Packages\<package_family_name>`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StoreData {
+    /// Package family name, e.g. `5319275A.WhatsAppDesktop_cv1g1gvanyjgm`.
+    pub package_family_name: String,
+    /// Package name, e.g. `5319275A.WhatsAppDesktop`.
+    #[serde(default)]
+    pub package_name: String,
+    /// Package full name including version and architecture.
+    #[serde(default)]
+    pub package_full_name: String,
+    /// Microsoft Store product id (e.g. `9NKSQGP7F2NH`) when resolved.
+    #[serde(default)]
+    pub product_id: String,
+    /// Store display name used to resolve the product id at install time.
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub publisher: String,
+    #[serde(default)]
+    pub version: String,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Trailer {
     pub stub_len: u64,
@@ -415,6 +449,38 @@ mod tests {
         assert_eq!(t.stub_len, 4);
         assert_eq!(m, manifest);
         assert_eq!(z, zip);
+    }
+
+    #[test]
+    fn store_manifest_roundtrips_and_old_manifests_stay_readable() {
+        let store = StoreData {
+            package_family_name: "5319275A.WhatsAppDesktop_cv1g1gvanyjgm".to_string(),
+            package_name: "5319275A.WhatsAppDesktop".to_string(),
+            package_full_name: "5319275A.WhatsAppDesktop_2.0_arm64__cv1g1gvanyjgm".to_string(),
+            product_id: "9NKSQGP7F2NH".to_string(),
+            display_name: "WhatsApp".to_string(),
+            publisher: "WhatsApp Inc.".to_string(),
+            version: "2.0.0.0".to_string(),
+        };
+        let manifest = Manifest {
+            app_name: "WhatsApp".to_string(),
+            store: Some(store),
+            ..Default::default()
+        };
+        assert!(manifest.is_store());
+        let json = serde_json::to_vec(&manifest).unwrap();
+        let parsed: Manifest = serde_json::from_slice(&json).unwrap();
+        let parsed_store = parsed.store.expect("store metadata missing");
+        assert_eq!(
+            parsed_store.package_family_name,
+            manifest.store.as_ref().unwrap().package_family_name
+        );
+        assert_eq!(parsed_store.product_id, "9NKSQGP7F2NH");
+
+        let legacy = br#"{"app_name":"Legacy","publisher":"Old","version":"1.0","mode":"Install","admin":false,"dir_kind":"ProgramFiles64","dir_suffix":""}"#;
+        let old: Manifest = serde_json::from_slice(legacy).unwrap();
+        assert!(!old.is_store());
+        assert!(old.store.is_none());
     }
 
     #[test]

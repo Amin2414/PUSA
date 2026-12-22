@@ -127,13 +127,21 @@ pub fn create_backup(
         log(&format!("Backing up {}...", app.name));
         let base = index as f32 / total_apps as f32;
         let span = 1.0 / total_apps as f32;
-        let folder = capture::guess_install_folder(app);
+        let folder = if app.is_store {
+            String::new()
+        } else {
+            capture::guess_install_folder(app)
+        };
         let install_folder = if folder.trim().is_empty() {
             None
         } else {
             Some(folder.clone())
         };
-        let scope = scope_for(&folder);
+        let scope = if app.is_store {
+            "user"
+        } else {
+            scope_for(&folder)
+        };
         let out_exe = exe_dir.join(format!("app-{:04}.exe", index + 1));
         let keys = if include_registry {
             let mut keys = capture::candidate_registry_keys(app);

@@ -1,9 +1,12 @@
 [package]
 name = "pusa-shared"
-version = "0.3.28"
+version = "0.3.29"
 edition = "2021"
 description = "Shared installer manifest types for PUSA"
 license = "MIT"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"

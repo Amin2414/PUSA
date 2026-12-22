@@ -28,6 +28,7 @@ pub mod protection;
 pub mod settings;
 pub mod setup;
 pub mod shell_open;
+pub mod store;
 pub mod tap;
 pub mod theme;
 pub mod unpack;

@@ -213,6 +213,38 @@ fn cache_key(text: &str) -> String {
     format!("app_{:08x}", hasher.finish() as u32)
 }
 
+/// Microsoft Store packages declare PNG logos instead of executable icons.
+/// Decode the logo directly and store a small cached copy for the icon worker.
+fn image_file_to_png(path: &str, base: &str) -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(ICON_CACHE_DIR);
+    let _ = fs::create_dir_all(&dir);
+    let out = dir.join(format!("{}.png", base));
+    if out.is_file() {
+        return Some(out);
+    }
+    let img = image::open(path).ok()?;
+    let img = if img.width() > 256 || img.height() > 256 {
+        img.thumbnail(256, 256)
+    } else {
+        img
+    };
+    img.save(&out).ok()?;
+    Some(out)
+}
+
+fn is_image_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "ico"
+            )
+        })
+        .unwrap_or(false)
+}
+
 /// Return a cached PNG path for an app's icon.
 ///
 /// Tries the DisplayIcon value first, then the app's detected main executable.
@@ -229,6 +261,13 @@ pub fn extract_app_icon(
             .join(format!("{}.png", base));
         if out.is_file() {
             return Some(out);
+        }
+        // Store app logos are plain image files (for example `AppList.png`);
+        // ExtractIconEx only understands PE/ICO resources.
+        if is_image_file(&path) {
+            if let Some(png) = image_file_to_png(&path, &base) {
+                return Some(png);
+            }
         }
         let h = hicon_for(&path, index);
         if !h.is_null() {
@@ -294,4 +333,35 @@ pub fn extract_app_icon(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn store_png_logos_are_loaded_directly() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_store_icon_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let logo = root.join("AppList.png");
+        let img = image::RgbaImage::from_pixel(8, 8, image::Rgba([12, 34, 56, 255]));
+        img.save(&logo).unwrap();
+        let base = cache_key(&format!("{}#0", logo.to_string_lossy()));
+        let cached = image_file_to_png(&logo.to_string_lossy(), &base)
+            .expect("PNG store logo should decode");
+        assert!(cached.is_file());
+        let decoded = image::open(&cached).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (8, 8));
+
+        let app = capture::AppInfo {
+            display_icon: logo.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        let log: Log = std::sync::Arc::new(|_| {});
+        let icon = extract_app_icon(&app.display_icon, Some(&app), &log);
+        assert!(icon.is_some(), "Store package logo should produce an icon");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

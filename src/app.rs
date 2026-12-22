@@ -3195,6 +3195,13 @@ impl PusaApp {
         if !self.t2_out_manual {
             self.t2_out = desktop_dir();
         }
+        if a.is_store {
+            // Store packages live under protected WindowsApps and are
+            // reinstalled by identity; they are always per-user.
+            self.t2_folder.clear();
+            self.t2_scope = "user".to_string();
+            return;
+        }
         let folder = capture::guess_install_folder(&a);
         self.t2_folder = folder.clone();
         let low = folder.to_lowercase();
@@ -3223,7 +3230,11 @@ impl PusaApp {
             self.ensure_icon(&icon_key, &app);
         }
         let app = &self.apps[idx];
-        let name = &app.name;
+        let name = if app.is_store {
+            format!("{}  ·  Microsoft Store", app.name)
+        } else {
+            app.name.clone()
+        };
         let selected = self.selected == Some(idx);
         let width = ui.available_width();
         let (_id, rect) = ui.allocate_space(egui::vec2(width, LIST_ROW_HEIGHT * factor));
@@ -3244,7 +3255,7 @@ impl PusaApp {
                 let button_h = (LIST_ROW_HEIGHT - 3.0) * factor;
                 clicked = ui
                     .add(
-                        egui::Button::selectable(selected, (name, egui::Atom::grow()))
+                        egui::Button::selectable(selected, (name.as_str(), egui::Atom::grow()))
                             .min_size(egui::vec2(label_width, button_h.max(1.0)))
                             .truncate(),
                     )
@@ -3331,10 +3342,12 @@ impl PusaApp {
         let out_text = self.t2_out.clone();
         let folder_text = self.t2_folder.clone();
         self.remember_output_dir(&out_text);
-        self.remember_dir(Path::new(&folder_text));
+        if !a.is_store {
+            self.remember_dir(Path::new(&folder_text));
+        }
         core::ensure_dir(&out_dir);
         let folder = self.t2_folder.trim().to_string();
-        let install_folder = if !folder.is_empty() && Path::new(&folder).is_dir() {
+        let install_folder = if !a.is_store && !folder.is_empty() && Path::new(&folder).is_dir() {
             Some(folder)
         } else {
             None
@@ -3348,9 +3361,17 @@ impl PusaApp {
             .collect();
         let use_reg = self.cap_reg;
         let include_appdata = self.cap_appdata;
-        let shortcuts = self.cap_shortcuts;
-        let include_tasks = self.cap_tasks;
-        let scope = self.t2_scope.clone();
+        let shortcuts = if a.is_store {
+            false
+        } else {
+            self.cap_shortcuts
+        };
+        let include_tasks = if a.is_store { false } else { self.cap_tasks };
+        let scope = if a.is_store {
+            "user".to_string()
+        } else {
+            self.t2_scope.clone()
+        };
 
         self.t2_busy = true;
         self.write_log(&crate::i18n::trf(
@@ -4995,85 +5016,148 @@ impl PusaApp {
                                                 title.push_str(&format!("  (v{})", a.version));
                                             }
                                             ui.label(egui::RichText::new(title).strong());
-                                            ui.label(
-                                                egui::RichText::new(crate::i18n::trf(
-                                                    "Publisher: {}\nLocation: {}",
-                                                    &[
-                                                        if a.publisher.is_empty() {
-                                                            "-"
-                                                        } else {
-                                                            a.publisher.as_str()
-                                                        },
-                                                        if a.install_location.is_empty() {
-                                                            "-"
-                                                        } else {
-                                                            a.install_location.as_str()
-                                                        },
-                                                    ],
-                                                ))
-                                                .color(ui.visuals().weak_text_color()),
-                                            );
+                                            if a.is_store {
+                                                let product_id = if a.store_product_id.is_empty() {
+                                                    crate::i18n::tr("resolved when capturing")
+                                                } else {
+                                                    a.store_product_id.as_str()
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::trf(
+                                                        "Publisher: {}\nPackage: {}\nProduct ID: {}",
+                                                        &[
+                                                            if a.publisher.is_empty() {
+                                                                "-"
+                                                            } else {
+                                                                a.publisher.as_str()
+                                                            },
+                                                            if a.package_family_name.is_empty() {
+                                                                "-"
+                                                            } else {
+                                                                a.package_family_name.as_str()
+                                                            },
+                                                            product_id,
+                                                        ],
+                                                    ))
+                                                    .color(ui.visuals().weak_text_color()),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::tr(
+                                                        "Microsoft Store app: the setup installs it from Microsoft Store and restores the captured user data and registry settings.",
+                                                    ))
+                                                    .color(ui.visuals().weak_text_color()),
+                                                );
+                                            } else {
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::trf(
+                                                        "Publisher: {}\nLocation: {}",
+                                                        &[
+                                                            if a.publisher.is_empty() {
+                                                                "-"
+                                                            } else {
+                                                                a.publisher.as_str()
+                                                            },
+                                                            if a.install_location.is_empty() {
+                                                                "-"
+                                                            } else {
+                                                                a.install_location.as_str()
+                                                            },
+                                                        ],
+                                                    ))
+                                                    .color(ui.visuals().weak_text_color()),
+                                                );
+                                            }
                                         }
                                         None => {
                                             ui.label(crate::i18n::tr("(none)"));
                                         }
                                     }
                                     ui.separator();
+                                    let store_selected = self
+                                        .selected
+                                        .map(|idx| self.apps[idx].is_store)
+                                        .unwrap_or(false);
 
-                                    ui.horizontal(|ui| {
-                                        ui.label(crate::i18n::tr("App folder (auto):"));
-                                        let field_w = (ui.available_width() - 92.0).max(120.0);
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.t2_folder)
-                                                .desired_width(field_w),
-                                        );
-                                        if animated_button(
-                                            ui,
-                                            true,
-                                            None,
-                                            egui::Button::new(crate::i18n::tr("Browse...")),
-                                        )
-                                        .clicked()
-                                        {
-                                            let mut dialog = rfd::FileDialog::new();
-                                            if let Some(dir) = self.picker_dir() {
-                                                dialog = dialog.set_directory(dir);
+                                    if !store_selected {
+                                        ui.horizontal(|ui| {
+                                            ui.label(crate::i18n::tr("App folder (auto):"));
+                                            let field_w = (ui.available_width() - 92.0).max(120.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut self.t2_folder)
+                                                    .desired_width(field_w),
+                                            );
+                                            if animated_button(
+                                                ui,
+                                                true,
+                                                None,
+                                                egui::Button::new(crate::i18n::tr("Browse...")),
+                                            )
+                                            .clicked()
+                                            {
+                                                let mut dialog = rfd::FileDialog::new();
+                                                if let Some(dir) = self.picker_dir() {
+                                                    dialog = dialog.set_directory(dir);
+                                                }
+                                                if let Some(dir) = dialog.pick_folder() {
+                                                    self.remember_dir(&dir);
+                                                    self.t2_folder =
+                                                        dir.to_string_lossy().to_string();
+                                                }
                                             }
-                                            if let Some(dir) = dialog.pick_folder() {
-                                                self.remember_dir(&dir);
-                                                self.t2_folder = dir.to_string_lossy().to_string();
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(4.0);
+                                        });
+                                        ui.add_space(4.0);
+                                    }
 
                                     self.section_frame().show(ui, |ui| {
                                         ui.label(
                                             egui::RichText::new(crate::i18n::tr("Capture options"))
                                                 .strong(),
                                         );
-                                        ui.checkbox(
-                                            &mut self.cap_appdata,
-                                            crate::i18n::tr("Also capture AppData (settings)"),
-                                        );
-                                        ui.checkbox(
-                                            &mut self.cap_reg,
-                                            crate::i18n::tr("Auto-detect & capture registry keys"),
-                                        );
-                                        ui.checkbox(
-                                            &mut self.cap_shortcuts,
-                                            crate::i18n::tr(
-                                                "Create Desktop & Start-Menu shortcut to main app",
-                                            ),
-                                        );
-                                        ui.checkbox(
-                                            &mut self.cap_tasks,
-                                            crate::i18n::tr("Include related Task Scheduler tasks"),
-                                        )
-                                        .on_hover_text(crate::i18n::tr(
-                                            "Off by default. PUSA asks before including a task it \
-                                             cannot confidently link to the app.",
-                                        ));
+                                        if store_selected {
+                                            ui.checkbox(
+                                                &mut self.cap_appdata,
+                                                crate::i18n::tr("Also capture AppData (settings)"),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(crate::i18n::tr(
+                                                    "Captures the package data under %LOCALAPPDATA%\\Packages; caches and temporary files are skipped.",
+                                                ))
+                                                .color(ui.visuals().weak_text_color()),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.cap_reg,
+                                                crate::i18n::tr(
+                                                    "Auto-detect & capture registry keys",
+                                                ),
+                                            );
+                                        } else {
+                                            ui.checkbox(
+                                                &mut self.cap_appdata,
+                                                crate::i18n::tr("Also capture AppData (settings)"),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.cap_reg,
+                                                crate::i18n::tr(
+                                                    "Auto-detect & capture registry keys",
+                                                ),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.cap_shortcuts,
+                                                crate::i18n::tr(
+                                                    "Create Desktop & Start-Menu shortcut to main app",
+                                                ),
+                                            );
+                                            ui.checkbox(
+                                                &mut self.cap_tasks,
+                                                crate::i18n::tr(
+                                                    "Include related Task Scheduler tasks",
+                                                ),
+                                            )
+                                            .on_hover_text(crate::i18n::tr(
+                                                "Off by default. PUSA asks before including a task it \
+                                                 cannot confidently link to the app.",
+                                            ));
+                                        }
                                         ui.separator();
                                         ui.label(crate::i18n::tr(
                                             "Extra registry keys (one per line, e.g. \
@@ -5098,18 +5182,24 @@ impl PusaApp {
                                                 .desired_width(180.0),
                                         );
                                     });
-                                    ui.horizontal(|ui| {
-                                        ui.radio_value(
-                                            &mut self.t2_scope,
-                                            "user".to_string(),
-                                            crate::i18n::tr("Per-user"),
-                                        );
-                                        ui.radio_value(
-                                            &mut self.t2_scope,
-                                            "admin".to_string(),
-                                            crate::i18n::tr("All users"),
-                                        );
-                                    });
+                                    if store_selected {
+                                        ui.label(crate::i18n::tr(
+                                            "Per-user (Microsoft Store packages are installed for the current user)",
+                                        ));
+                                    } else {
+                                        ui.horizontal(|ui| {
+                                            ui.radio_value(
+                                                &mut self.t2_scope,
+                                                "user".to_string(),
+                                                crate::i18n::tr("Per-user"),
+                                            );
+                                            ui.radio_value(
+                                                &mut self.t2_scope,
+                                                "admin".to_string(),
+                                                crate::i18n::tr("All users"),
+                                            );
+                                        });
+                                    }
                                     ui.horizontal(|ui| {
                                         ui.label(crate::i18n::tr("Output setup file:"));
                                         let field_w = (ui.available_width() - 92.0).max(120.0);
@@ -7796,6 +7886,30 @@ fn default_backup_path_in(dir: &str) -> String {
 fn is_system_dependency(app: &AppInfo) -> bool {
     let name = app.name.to_lowercase();
     let publisher = app.publisher.to_lowercase();
+    if app.is_store {
+        let package = app.package_name.to_lowercase();
+        const STORE_SYSTEM_EXACT: &[&str] = &[
+            "microsoft.windowsstore",
+            "microsoft.storepurchaseapp",
+            "microsoft.startexperiencesapp",
+            "microsoft.desktopappinstaller",
+            "microsoft.sechealthui",
+            "microsoft.applicationcompatibilityenhancements",
+            "microsoft.widgetsplatformruntime",
+        ];
+        if STORE_SYSTEM_EXACT.contains(&package.as_str())
+            || package.starts_with("microsoft.winget.")
+            || package.starts_with("microsoftcorporationii.winappruntime")
+            || package.starts_with("microsoft.languageexperiencepack")
+            || package.ends_with("videoextension")
+            || package.ends_with("videoextensions")
+            || package.ends_with("imageextension")
+            || package.ends_with("imageextensions")
+            || package.ends_with("mediaextensions")
+        {
+            return true;
+        }
+    }
     const MARKERS: &[&str] = &[
         ".net",
         "dotnet",
@@ -7937,6 +8051,39 @@ mod tests {
         ] {
             assert!(!is_system_dependency(&app(name)), "{name}");
         }
+    }
+
+    #[test]
+    fn store_system_components_are_hidden_but_real_store_apps_survive() {
+        let store = |name: &str, package: &str| AppInfo {
+            name: name.to_string(),
+            package_name: package.to_string(),
+            is_store: true,
+            ..Default::default()
+        };
+        for (name, package) in [
+            ("Microsoft Store", "Microsoft.WindowsStore"),
+            ("HEVC Video Extensions", "Microsoft.HEVCVideoExtension"),
+            ("AV1 Video Extension", "Microsoft.AV1VideoExtension"),
+            ("Web Media Extensions", "Microsoft.WebMediaExtensions"),
+            (
+                "WinAppRuntime.Main.1.8",
+                "MicrosoftCorporationII.WinAppRuntime.Main.1.8",
+            ),
+            ("Windows Package Manager Source", "Microsoft.Winget.Source"),
+            (
+                "Azərbaycan dilində Lokal Təcrübə Paketi",
+                "Microsoft.LanguageExperiencePackaz-Latn-AZ",
+            ),
+        ] {
+            assert!(is_system_dependency(&store(name, package)), "{name}");
+        }
+        let calculator = store("Windows Calculator", "Microsoft.WindowsCalculator");
+        assert!(!is_system_dependency(&calculator));
+        let whatsapp = store("WhatsApp", "5319275A.WhatsAppDesktop");
+        assert!(!is_system_dependency(&whatsapp));
+        let okular = store("Okular", "KDEe.V.Okular");
+        assert!(!is_system_dependency(&okular));
     }
 
     #[test]

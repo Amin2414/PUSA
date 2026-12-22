@@ -8,7 +8,9 @@ hidden until enabled under **Settings > Tabs**:
    standalone setup, or package all installed applications (or a selection)
    into one `.psbu` file with optional AppData, registry data and related Task
    Scheduler tasks (tasks are off by default; PUSA asks before including a task
-   it cannot confidently link to the app).
+   it cannot confidently link to the app). Microsoft Store packages are listed
+   too: their setup reinstalls the package from Microsoft Store and restores
+   the captured user data and registry settings.
 2. **Restore from a backup** — open a `.psbu` file, choose the applications it
    contains and install them on another PC, offline.
 3. **Registry, AppData & services** — audit registry keys, AppData folders
@@ -197,6 +199,7 @@ pusa-rs/
   examples/make_pusa_setup.rs  builds dist\PUSA_Setup.exe from the release app
   shared/                  pusa-shared: manifest types + package container format
   installer/               pusa-installer: setup/uninstall runtime (Rust stub)
+    src/store.rs           Microsoft Store install (winget / Store page) + data cleanup
   build.rs                 builds the installer stub with cargo and embeds it
   src/
     core.rs                pma_core.py  — paths, logging, process helpers
@@ -211,6 +214,7 @@ pusa-rs/
     theme.rs               Light/Midnight/Ocean GUI palettes
     settings.rs            theme, animation + last-folder preferences in ui-state.json
     capture.rs             skill_capture.py — app/registry/OS-integration capture
+    store.rs               Microsoft Store package discovery, winget product lookup
     leftovers.rs           registry/AppData audit and leftover cleanup
     autoruns.rs            read-only autostart scan (Run keys, Startup, tasks, services)
     protection.rs          offline heuristic scanner, quarantine and behavioural monitor
@@ -508,6 +512,48 @@ need an internet connection and the same installer permissions as a manual
 upgrade; offline or failed checks are reported only in Settings. The **Guided
 hints** section holds **Show guided hints** and **Replay guided hints**.
 
+## Microsoft Store apps
+
+PUSA also lists the Microsoft Store packages installed for the current user
+(discovered with the WinRT package manager and filtered to packages with a
+visible application entry). Store rows are marked **Microsoft Store** and show
+their publisher, package family name and Store product ID.
+
+Capturing a Store app does not copy `C:\Program Files\WindowsApps` — that
+folder is protected and managed by Windows. Instead PUSA:
+
+- records the package identity (`package_family_name`, `package_name`,
+  `package_full_name`) and resolves the Store product ID with
+  `winget search --source msstore`;
+- captures the per-user package data under `%LOCALAPPDATA%\Packages\<PFN>`
+  into `_pusa\appdata\Local\Packages\<PFN>` when **Also capture AppData** is
+  enabled, skipping the volatile `LocalCache`, `TempState` and `AC` folders;
+- captures the package's per-user registry keys (AppContainer Storage and
+  SystemAppData) when **Auto-detect & capture registry keys** is enabled, and
+  never touches shared protocol-handler keys under `HKCU\Software\Classes`.
+
+Store setups are always per-user and skip the classic install-folder picker,
+file copying, services, drivers, tasks, firewall rules, environment variables
+and shortcuts. The generated setup stores only the uninstaller and the
+**Apps & features** entry in `%LOCALAPPDATA%\Programs\PUSA\<App>`.
+
+When run, a Store setup first checks whether the package is already registered
+for the current user. If not, it installs it with
+`winget install --source msstore` (using the product ID, or the exact display
+name when no ID was resolved) and waits until Windows registers the package. If
+`winget` fails, the interactive setup opens the Microsoft Store page by product
+ID or package family name and continues automatically once the package appears;
+silent mode reports a clear error instead. After the app is available, the
+setup restores the captured package data and registry keys. The uninstaller
+removes the restored package data and captured HKCU registry keys, removes the
+PUSA Apps & features entry and leaves the Store app itself installed; it never
+touches `WindowsApps`.
+
+Old setups and manifests without Store metadata remain readable; the `store`
+field is optional and defaults to none. Restoring a Store app from a `.psbu`
+backup needs the package already installed or access to Microsoft Store,
+because Windows owns the app binaries.
+
 ## Backup file (`.psbu`)
 
 The **Capture & Back up** tab has two modes. *Capture an installed app*
@@ -628,6 +674,12 @@ cargo test
 - `backup_roundtrip_restores_an_application_offline` captures a throwaway app
   into a `.psbu`, deletes the source, restores it from the backup alone
   and uninstalls it again.
+- `builds_a_store_setup_manifest_without_copying_program_files` builds a Store
+  setup, checks its per-user manifest, product metadata and
+  `_pusa/appdata/Local/Packages/<PFN>` payload layout; unit tests cover winget
+  output parsing, Store logo variant resolution and PNG logos, package data
+  capture with cache skipping, Store system-package filtering, Store manifest
+  round-tripping/backward compatibility and uninstaller registry-key handling.
 - Unit tests cover GUID packing, service `ImagePath` parsing, name sanitising
   and UTF-16 decoding.
 - Protection tests cover entropy scoring, encoded PowerShell, Defender

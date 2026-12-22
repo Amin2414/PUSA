@@ -227,6 +227,70 @@ fn restores_captured_appdata_into_the_user_profile() {
 }
 
 #[test]
+fn builds_a_store_setup_manifest_without_copying_program_files() {
+    use pusa::pusa_shared::StoreData;
+
+    let root = std::env::temp_dir().join(format!("pusa_store_setup_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let pfn = "Publisher.ExampleApp_abc123";
+    let payload = root.join("payload");
+    let state = payload
+        .join("_pusa/appdata/Local/Packages")
+        .join(pfn)
+        .join("LocalState");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("settings.json"), "{\"saved\":true}").unwrap();
+
+    let out = root.join("StoreApp_Setup.exe");
+    let opts = SetupOptions {
+        app_name: "Store Example".to_string(),
+        publisher: "Example Publisher".to_string(),
+        version: "1.2.3.4".to_string(),
+        scope: "user".to_string(),
+        payload_dir: Some(payload),
+        main_exe_rel: None,
+        out_exe: out.clone(),
+        store: Some(StoreData {
+            package_family_name: pfn.to_string(),
+            package_name: "Publisher.ExampleApp".to_string(),
+            package_full_name: "Publisher.ExampleApp_1.2.3.4_x64__abc123".to_string(),
+            product_id: "9NKSQGP7F2NH".to_string(),
+            display_name: "Store Example".to_string(),
+            publisher: "Example Publisher".to_string(),
+            version: "1.2.3.4".to_string(),
+        }),
+        ..Default::default()
+    };
+    let log: core::Log = Arc::new(|_| {});
+    setup::build_setup(opts, &log).expect("store build_setup failed");
+    let data = fs::read(&out).unwrap();
+    let (_, manifest_bytes, zip) =
+        pusa::pusa_shared::split_package(&data).expect("store package invalid");
+    let manifest: pusa::pusa_shared::Manifest =
+        serde_json::from_slice(manifest_bytes).expect("store manifest is not JSON");
+    assert!(manifest.is_store());
+    assert!(!manifest.admin, "Store setups must not ask for admin");
+    assert!(manifest.exe_rel.is_empty());
+    assert_eq!(manifest.dir_kind, pusa::pusa_shared::DirKind::LocalAppData);
+    assert_eq!(manifest.dir_suffix, r"Programs\PUSA\Store Example");
+    let store = manifest.store.unwrap();
+    assert_eq!(store.package_family_name, pfn);
+    assert_eq!(store.product_id, "9NKSQGP7F2NH");
+    assert!(!zip.is_empty());
+
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip)).unwrap();
+    let entry = format!("_pusa/appdata/Local/Packages/{pfn}/LocalState/settings.json");
+    let mut file = archive
+        .by_name(&entry)
+        .expect("package state missing from payload");
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut file, &mut text).unwrap();
+    assert_eq!(text, "{\"saved\":true}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn refuses_protected_install_folder() {
     let root = std::env::temp_dir().join(format!("pusa_guard_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);

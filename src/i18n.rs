@@ -495,6 +495,11 @@ pub fn tr(en: &'static str) -> &'static str {
         "execute" => "icra",
         "read" => "oxu",
         "write" => "yaz",
+        "Publisher: {}\nPackage: {}\nProduct ID: {}" => "Nəşrçi: {}\nPaket: {}\nMəhsul ID: {}",
+        "resolved when capturing" => "çəkmə zamanı müəyyən edilir",
+        "Microsoft Store app: the setup installs it from Microsoft Store and restores the captured user data and registry settings." => "Microsoft Store tətbiqi: quraşdırıcı onu Microsoft Store-dan quraşdırır və çəkilmiş istifadəçi məlumatlarını və registry parametrlərini bərpa edir.",
+        "Captures the package data under %LOCALAPPDATA%\\Packages; caches and temporary files are skipped." => "%LOCALAPPDATA%\\Packages altındakı paket məlumatlarını çəkir; keşlər və müvəqqəti fayllar daxil edilmir.",
+        "Per-user (Microsoft Store packages are installed for the current user)" => "Yalnız bu istifadəçi (Microsoft Store paketləri cari istifadəçi üçün quraşdırılır)",
         _ => en,
     }
 }
@@ -833,6 +838,15 @@ fn generated_exact(en: &str) -> Option<&'static str> {
         }
         "WARNING: captured MSI transform is missing, installing without it." => {
             "XƏBƏRDARLIQ: çəkilmiş MSI transformasiyası yoxdur, o olmadan quraşdırılır."
+        }
+        "Store package files are installed from Microsoft Store; only user data and registry are captured." => {
+            "Microsoft Store paket faylları Microsoft Store-dan quraşdırılır; yalnız istifadəçi məlumatları və registry çəkilir."
+        }
+        "Microsoft Store apps keep their own Start Menu entry - no shortcut needed." => {
+            "Microsoft Store tətbiqləri öz Başlat menyusu qeydini saxlayır - qısayol lazım deyil."
+        }
+        "Microsoft Store product id could not be resolved now; the setup will try again or open the Store page by package family name." => {
+            "Microsoft Store məhsul ID-si indi müəyyən edilə bilmədi; quraşdırıcı yenidən cəhd edəcək və ya paket ailəsi adı ilə Store səhifəsini açacaq."
         }
         _ => return None,
     })
@@ -1472,6 +1486,53 @@ fn generated_pattern(en: &str) -> Option<String> {
             }
         }
     }
+    if let Some(rest) = en.strip_prefix("Microsoft Store package: ") {
+        return Some(format!("Microsoft Store paketi: {}", rest));
+    }
+    if let Some(rest) = en.strip_prefix("Looking up the Microsoft Store product id for ") {
+        if let Some(name) = rest.strip_suffix("...") {
+            return Some(format!(
+                "{} üçün Microsoft Store məhsul ID-si axtarılır...",
+                name
+            ));
+        }
+    }
+    if let Some(rest) = en.strip_prefix("Microsoft Store product id: ") {
+        return Some(format!("Microsoft Store məhsul ID: {}", rest));
+    }
+    if let Some(rest) = en.strip_prefix("No per-user package data folder was found for ") {
+        if let Some(name) = rest.strip_suffix('.') {
+            return Some(format!(
+                "{} üçün istifadəçiyə aid paket məlumat qovluğu tapılmadı.",
+                name
+            ));
+        }
+    }
+    if let Some(rest) = en.strip_prefix("Microsoft Store package data captured: ") {
+        return Some(format!(
+            "Microsoft Store paket məlumatları çəkildi: {}",
+            rest
+        ));
+    }
+    if let Some(rest) = en.strip_prefix("Copying Microsoft Store package data ") {
+        if let Some((src, dst)) = rest.split_once(" -> ") {
+            return Some(format!(
+                "Microsoft Store paket məlumatları köçürülür {} -> {}",
+                src, dst
+            ));
+        }
+    }
+    if let Some(count) = en
+        .strip_prefix("WARNING: ")
+        .and_then(|s| s.strip_suffix(" more package file(s) could not be copied."))
+    {
+        if count.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!(
+                "XƏBƏRDARLIQ: daha {} paket faylı köçürülə bilmədi.",
+                count
+            ));
+        }
+    }
     if let Some(rest) = en.strip_prefix("Unable to install ") {
         return Some(format!("Quraşdırıla bilmədi: {}", rest));
     }
@@ -1546,6 +1607,10 @@ pub fn progress_label(label: &str) -> String {
         ("Finishing the installer", "Quraşdırıcı tamamlanır"),
         ("Collecting application files", "Tətbiq faylları toplanır"),
         ("Collecting AppData", "AppData toplanır"),
+        (
+            "Copying Microsoft Store package data",
+            "Microsoft Store paket məlumatları köçürülür",
+        ),
         ("Removing unreadable files", "Oxunmayan fayllar çıxarılır"),
         (
             "Capturing registry settings",

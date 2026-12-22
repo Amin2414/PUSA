@@ -120,7 +120,12 @@ pub fn write_uninstall_entry(manifest: &Manifest, dir: &Path) -> Result<(), Stri
         &manifest.version
     };
     let uninstaller = dir.join("Uninstall.exe").to_string_lossy().to_string();
-    let _ = key.set_value("DisplayName", &manifest.app_name);
+    let display_name = if manifest.store.is_some() {
+        format!("{} (PUSA)", manifest.app_name)
+    } else {
+        manifest.app_name.clone()
+    };
+    let _ = key.set_value("DisplayName", &display_name);
     let _ = key.set_value("DisplayVersion", &version);
     let _ = key.set_value("Publisher", &manifest.publisher);
     let _ = key.set_value("InstallLocation", &dir.to_string_lossy().to_string());
@@ -174,6 +179,17 @@ mod tests {
             RegValueKind::Dword(v) => assert_eq!(v, 7),
             other => panic!("expected Dword, got {:?}", other),
         }
+    }
+}
+
+/// Remove per-user registry keys restored by a Store setup. Machine-wide keys
+/// and keys not recorded in the manifest are left untouched.
+pub fn remove_captured_keys(keys: &[RegKeyData]) {
+    for key in keys {
+        if key.root != RegRoot::Hkcu {
+            continue;
+        }
+        let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(&key.path);
     }
 }
 

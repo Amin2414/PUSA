@@ -48,6 +48,13 @@ pub struct AppInfo {
     pub reg_path: String,
     /// True when Windows marks the entry as a system component.
     pub system_component: bool,
+    /// True for Microsoft Store packages discovered through package
+    /// management instead of the classic Uninstall registry.
+    pub is_store: bool,
+    pub package_family_name: String,
+    pub package_name: String,
+    pub package_full_name: String,
+    pub store_product_id: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -250,6 +257,7 @@ pub fn list_installed_apps() -> Result<Vec<AppInfo>, String> {
                 uninstall_key: name,
                 reg_path: format!("{}\\{}", hive_name, full),
                 system_component: reg_read_dword(&k, "SystemComponent").unwrap_or(0) == 1,
+                ..Default::default()
             });
         }
     }
@@ -261,7 +269,13 @@ pub fn list_installed_apps() -> Result<Vec<AppInfo>, String> {
             out.push(a);
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.extend(crate::store::list_store_apps());
+    out.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| b.is_store.cmp(&a.is_store))
+    });
     Ok(dedupe_apps(out))
 }
 
@@ -291,6 +305,32 @@ fn dedupe_apps(apps: Vec<AppInfo>) -> Vec<AppInfo> {
         if a.system_component != cur.system_component {
             if !a.system_component && cur.system_component {
                 group.insert(key, a);
+            }
+            continue;
+        }
+        // A Store package entry is more useful than a classic entry that only
+        // points at the protected WindowsApps folder or has no readable files.
+        if a.is_store != cur.is_store {
+            if a.is_store && !cur.is_store {
+                let folder = guess_install_folder(cur);
+                let low = folder.to_lowercase();
+                if folder.is_empty()
+                    || low.contains("\\windowsapps")
+                    || !folder_has_exe(Path::new(&folder), 3)
+                {
+                    group.insert(key, a);
+                }
+            } else {
+                // A classic entry that actually has readable files is more
+                // useful than the Store package entry sharing its name.
+                let folder = guess_install_folder(&a);
+                let low = folder.to_lowercase();
+                if !folder.is_empty()
+                    && !low.contains("\\windowsapps")
+                    && folder_has_exe(Path::new(&folder), 3)
+                {
+                    group.insert(key, a);
+                }
             }
             continue;
         }
@@ -1823,6 +1863,9 @@ fn clean_reg_text(s: &str) -> String {
 }
 
 pub fn candidate_registry_keys(app_info: &AppInfo) -> Vec<String> {
+    if app_info.is_store {
+        return crate::store::store_registry_keys(app_info);
+    }
     let mut keys = Vec::new();
     let name = &app_info.name;
     let publisher = &app_info.publisher;
@@ -2201,7 +2244,9 @@ fn discover_appdata_folders(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if crate::leftovers::is_protected_appdata_name(name) {
+            if name.eq_ignore_ascii_case("Packages")
+                || crate::leftovers::is_protected_appdata_name(name)
+            {
                 continue;
             }
             if appdata_folder_matches(name, &candidates) {
@@ -2345,24 +2390,38 @@ fn capture_app_inner(
         app_display.to_string()
     };
     let mut scope = scope.to_string();
-    let loc = install_folder
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| {
-            let g = guess_install_folder(app_info);
-            if g.is_empty() {
-                None
-            } else {
-                Some(g)
-            }
-        })
-        .unwrap_or_default();
-    if !loc.is_empty() {
+    let is_store = app_info.is_store;
+    let loc = if is_store {
+        // A Store package lives under the protected WindowsApps folder and is
+        // reinstalled by identity rather than copied from disk.
+        scope = "user".to_string();
+        String::new()
+    } else {
+        install_folder
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let g = guess_install_folder(app_info);
+                if g.is_empty() {
+                    None
+                } else {
+                    Some(g)
+                }
+            })
+            .unwrap_or_default()
+    };
+    if is_store {
+        log(&format!(
+            "Microsoft Store package: {} ({})",
+            app_info.package_full_name, app_info.package_family_name
+        ));
+        log("Store package files are installed from Microsoft Store; only user data and registry are captured.");
+    } else if !loc.is_empty() {
         log(&format!("Install folder: {}", loc));
     }
 
     // Preferred path for MSI apps: reinstall the original cached package.
     progress::set(0.03, "Checking the installed application");
-    if is_msi_app(app_info) {
+    if !is_store && is_msi_app(app_info) {
         if let Some(msi) = find_msi_product(app_info) {
             log(&format!(
                 "Windows Installer product found: {}",
@@ -2407,11 +2466,17 @@ fn capture_app_inner(
     core::ensure_dir(&payload);
     let mut copied = 0usize;
 
-    progress::scope("Collecting application files", 0.05, 0.35, || {
-        copy_into(&loc, &payload, ".", log, &mut copied)
-    })?;
+    if !is_store {
+        progress::scope("Collecting application files", 0.05, 0.35, || {
+            copy_into(&loc, &payload, ".", log, &mut copied)
+        })?;
+    }
 
-    let main_exe = detect_main_exe(app_info, if loc.is_empty() { None } else { Some(&loc) });
+    let main_exe = if is_store {
+        None
+    } else {
+        detect_main_exe(app_info, if loc.is_empty() { None } else { Some(&loc) })
+    };
     let main_rel = main_exe.as_deref().and_then(|exe| {
         if !loc.is_empty() && Path::new(exe).is_absolute() {
             core::rel_if_inside(Path::new(&loc), Path::new(exe))
@@ -2423,13 +2488,23 @@ fn capture_app_inner(
 
     if include_appdata {
         let roots = appdata_roots();
-        let folders = discover_appdata_folders(&app, app_info, main_exe.as_deref(), &roots);
+        // Store packages keep their state below %LOCALAPPDATA%\Packages and are
+        // captured separately; discovering classic AppData folders as well
+        // could pick up an unrelated desktop app with the same name.
+        let folders = if is_store {
+            Vec::new()
+        } else {
+            discover_appdata_folders(&app, app_info, main_exe.as_deref(), &roots)
+        };
         progress::scope(
             "Collecting AppData",
             0.40,
             0.12,
             || -> Result<(), String> {
-                if folders.is_empty() {
+                if is_store {
+                    crate::store::capture_package_data(app_info, &payload, log)?;
+                }
+                if folders.is_empty() && !is_store {
                     log("No matching AppData folder was found for this application.");
                 }
                 for (kind, path) in &folders {
@@ -2484,7 +2559,7 @@ fn capture_app_inner(
     }
 
     // Class registrations that point at the install folder (bounded scan).
-    if capture_registry && !loc.is_empty() && Path::new(&loc).is_dir() {
+    if capture_registry && !is_store && !loc.is_empty() && Path::new(&loc).is_dir() {
         let extra = find_class_registry_refs(&loc, log);
         let mut known: HashSet<String> = keys.iter().map(|k| k.to_uppercase()).collect();
         for full in extra {
@@ -2503,7 +2578,7 @@ fn capture_app_inner(
     progress::set(0.68, "Detecting executable and OS integration");
 
     let total_payload = core::file_count(&payload);
-    if total_payload == 0 && exported.is_empty() {
+    if !is_store && total_payload == 0 && exported.is_empty() {
         return Err(
             "Nothing captured. The app did not expose an install folder or registry keys \
              (installer may keep files under Program Files only in the running service). \
@@ -2512,7 +2587,7 @@ fn capture_app_inner(
         );
     }
 
-    let services = if loc.is_empty() {
+    let services = if is_store || loc.is_empty() {
         Vec::new()
     } else {
         find_services_for_folder(&loc)
@@ -2537,7 +2612,7 @@ fn capture_app_inner(
     let mut tasks: Vec<TaskInfo> = Vec::new();
     let mut firewall: Vec<FirewallRule> = Vec::new();
     let mut env_vars: Vec<EnvVar> = Vec::new();
-    if !loc.is_empty() && Path::new(&loc).is_dir() {
+    if !is_store && !loc.is_empty() && Path::new(&loc).is_dir() {
         drivers = find_drivers_for_app(&app, &app_info.publisher, &loc, log);
         if !drivers.is_empty() {
             let drv_dir = payload.join("_pusa").join("drivers");
@@ -2572,7 +2647,10 @@ fn capture_app_inner(
     }
 
     let mut shortcuts = Vec::new();
-    if create_shortcuts && main_rel.is_some() {
+    if is_store && create_shortcuts {
+        log("Microsoft Store apps keep their own Start Menu entry - no shortcut needed.");
+    }
+    if !is_store && create_shortcuts && main_rel.is_some() {
         shortcuts.push(setup::Shortcut {
             kind: "startmenu".to_string(),
             name: app.clone(),
@@ -2586,27 +2664,43 @@ fn capture_app_inner(
             args: String::new(),
         });
     }
-    if create_shortcuts && main_rel.is_none() {
+    if !is_store && create_shortcuts && main_rel.is_none() {
         log("Shortcuts requested but no main executable was detected - skipped.");
     }
     log(&format!(
         "Main executable: {}",
         main_rel.as_deref().unwrap_or("not detected")
     ));
+    let publisher = if app_info.publisher.is_empty() {
+        app_info.name.clone()
+    } else {
+        app_info.publisher.clone()
+    };
+    let version = if app_info.version.is_empty() {
+        "1.0.0.0".to_string()
+    } else {
+        app_info.version.clone()
+    };
+    let store_data = if is_store {
+        let product_id = crate::store::resolve_product_id(app_info, log);
+        Some(pusa_shared::StoreData {
+            package_family_name: app_info.package_family_name.clone(),
+            package_name: app_info.package_name.clone(),
+            package_full_name: app_info.package_full_name.clone(),
+            product_id,
+            display_name: app.clone(),
+            publisher: publisher.clone(),
+            version: version.clone(),
+        })
+    } else {
+        None
+    };
     progress::set(0.84, "Preparing the installer");
 
     let opts = setup::SetupOptions {
         app_name: app,
-        publisher: if app_info.publisher.is_empty() {
-            app_info.name.clone()
-        } else {
-            app_info.publisher.clone()
-        },
-        version: if app_info.version.is_empty() {
-            "1.0.0.0".to_string()
-        } else {
-            app_info.version.clone()
-        },
+        publisher,
+        version,
         scope,
         payload_dir: Some(payload),
         reg_keys: exported,
@@ -2617,12 +2711,17 @@ fn capture_app_inner(
         shortcuts,
         out_exe: out_exe.to_path_buf(),
         services,
-        install_folder: if loc.is_empty() { None } else { Some(loc) },
+        install_folder: if is_store || loc.is_empty() {
+            None
+        } else {
+            Some(loc)
+        },
         drivers,
         tasks,
         firewall,
         env: env_vars,
         msi: None,
+        store: store_data,
     };
     progress::check()?;
     progress::scope("Packing files into the setup", 0.88, 0.11, || {

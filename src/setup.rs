@@ -43,6 +43,8 @@ pub struct SetupOptions {
     pub firewall: Vec<FirewallRule>,
     pub env: Vec<EnvVar>,
     pub msi: Option<MsiProduct>,
+    /// Microsoft Store package metadata for Store captures.
+    pub store: Option<pusa_shared::StoreData>,
 }
 
 pub fn stub_bytes() -> &'static [u8] {
@@ -90,6 +92,16 @@ fn publisher(opts: &SetupOptions, app: &str) -> String {
 
 /// Decide where the installer should put files by default.
 fn directory_plan(opts: &SetupOptions, app: &str, admin: bool) -> (DirKind, String, String) {
+    if opts.store.is_some() {
+        // Store setups only keep the generated uninstaller and Apps & features
+        // entry in a small per-user management folder; the application itself
+        // is installed by Microsoft Store.
+        return (
+            DirKind::LocalAppData,
+            format!(r"Programs\PUSA\{}", app),
+            String::new(),
+        );
+    }
     let loc = opts
         .install_folder
         .as_deref()
@@ -270,6 +282,7 @@ fn manifest_from(opts: &SetupOptions, admin: bool) -> Manifest {
         firewall,
         env,
         msi,
+        store: opts.store.clone(),
     }
 }
 

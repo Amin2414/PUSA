@@ -1,6 +1,6 @@
 [package]
 name = "pusa-installer"
-version = "0.3.28"
+version = "0.3.29"
 edition = "2021"
 description = "Rust installer/uninstaller runtime embedded in PUSA setups"
 license = "MIT"
@@ -20,8 +20,14 @@ winapi = { version = "0.3", features = [
     "minwindef",
 ] }
 windows = { version = "0.58", features = [
+    "ApplicationModel",
+    "Foundation",
+    "Foundation_Collections",
+    "Management_Deployment",
+    "Storage",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",

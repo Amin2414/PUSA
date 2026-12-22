@@ -10,6 +10,7 @@ mod msi;
 mod registry;
 mod services;
 mod shortcuts;
+mod store;
 mod tasks;
 mod trace;
 mod ui;
@@ -248,6 +249,7 @@ fn install(
     already_elevated: bool,
     relaunch: bool,
 ) -> Result<(), String> {
+    let store_mode = manifest.store.is_some();
     let explicit_dir = dir_arg
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty());
@@ -259,8 +261,9 @@ fn install(
     // (`C:\Program Files\<App>`). OK accepts it; the second button opens the
     // folder picker to choose another location. The selected location always
     // gets PUSA's own app subfolder, so uninstalling cannot delete unrelated
-    // user files.
-    if !silent && explicit_dir.is_none() {
+    // user files. Store setups only need a small per-user management folder for
+    // the uninstaller and never ask for a program location.
+    if !store_mode && !silent && explicit_dir.is_none() {
         let location = default_location();
         let default_dir = location.join(app_subfolder(&manifest.app_name));
 
@@ -331,7 +334,12 @@ fn install(
     }
 
     let progress = ui::Progress::start(&manifest.app_name, silent);
-    progress.set_line(&format!("Installing to {}", dir.display()));
+    if let Some(store) = &manifest.store {
+        store::install_store(manifest, store, silent, &progress)?;
+        progress.set_line("Restoring captured data...");
+    } else {
+        progress.set_line(&format!("Installing to {}", dir.display()));
+    }
     trace::log(&format!("installing to {}", dir.display()));
     util::create_dir_all(&dir)?;
 
@@ -362,7 +370,14 @@ fn install(
     } else {
         progress.set_line("Writing registry entries...");
         trace::log("step: writing registry entries");
-        registry::apply(&manifest.reg_keys, &dir, &original_dir)?;
+        // Store setups restore per-user package keys; their captured values do
+        // not point at the small PUSA management folder, so do not retarget.
+        let registry_original = if store_mode {
+            dir.as_path()
+        } else {
+            original_dir.as_path()
+        };
+        registry::apply(&manifest.reg_keys, &dir, registry_original)?;
 
         progress.set_line("Registering services and drivers...");
         trace::log("step: registering services and drivers");
@@ -396,11 +411,18 @@ fn install(
         relaunch_installed(manifest, &dir);
     }
     if !silent {
-        ui::info(&format!(
-            "{} has been installed to:\n{}",
-            manifest.app_name,
-            dir.display()
-        ));
+        if manifest.store.is_some() {
+            ui::info(&format!(
+                "{} has been installed from Microsoft Store.\n\nCaptured app data and registry settings were restored.",
+                manifest.app_name
+            ));
+        } else {
+            ui::info(&format!(
+                "{} has been installed to:\n{}",
+                manifest.app_name,
+                dir.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -471,13 +493,15 @@ fn uninstall(manifest: &Manifest, silent: bool, already_elevated: bool) -> Resul
         return util::relaunch_elevated(&args);
     }
 
-    if !silent
-        && !ui::confirm(&format!(
-            "Uninstall {} from:\n{}?",
-            manifest.app_name,
-            dir.display()
-        ))
-    {
+    let confirm_text = if manifest.store.is_some() {
+        format!(
+            "Remove the PUSA setup for {}?\n\nCaptured app data and registry settings will be removed. The Microsoft Store app itself is left installed.",
+            manifest.app_name
+        )
+    } else {
+        format!("Uninstall {} from:\n{}?", manifest.app_name, dir.display())
+    };
+    if !silent && !ui::confirm(&confirm_text) {
         return Ok(());
     }
 
@@ -494,6 +518,12 @@ fn uninstall(manifest: &Manifest, silent: bool, already_elevated: bool) -> Resul
     shortcuts::remove(manifest, &dir);
     progress.set_line("Removing registry entries...");
     registry::remove_uninstall_entry(manifest);
+    if let Some(store) = &manifest.store {
+        progress.set_line("Removing restored app data...");
+        store::remove_package_data(&store.package_family_name)?;
+        progress.set_line("Removing restored registry settings...");
+        registry::remove_captured_keys(&manifest.reg_keys);
+    }
     if manifest.msi.is_some() {
         progress.set_line("Uninstalling Windows Installer package...");
         msi::uninstall(manifest);
@@ -684,6 +714,19 @@ fn appdata_target(kind: &str, rest: &Path) -> Option<PathBuf> {
         .target(kind, rest)
 }
 
+/// Manifest embedded in the generated uninstaller. Classic uninstallers drop
+/// the captured registry keys (they must not delete user settings); Store
+/// setups keep them so uninstall can remove the restored package keys.
+fn uninstaller_manifest(manifest: &Manifest, dir: &Path) -> Manifest {
+    let mut un = manifest.clone();
+    un.mode = InstallMode::Uninstall;
+    un.install_dir_override = Some(dir.to_string_lossy().to_string());
+    if un.store.is_none() {
+        un.reg_keys.clear();
+    }
+    un
+}
+
 fn write_uninstaller(manifest: &Manifest, dir: &Path) -> Result<(), String> {
     let self_path = std::env::current_exe().unwrap_or_default();
     let data =
@@ -695,10 +738,7 @@ fn write_uninstaller(manifest: &Manifest, dir: &Path) -> Result<(), String> {
     }
     let stub = &data[..stub_len];
 
-    let mut un = manifest.clone();
-    un.mode = InstallMode::Uninstall;
-    un.install_dir_override = Some(dir.to_string_lossy().to_string());
-    un.reg_keys.clear();
+    let un = uninstaller_manifest(manifest, dir);
     let json = serde_json::to_vec(&un)
         .map_err(|e| format!("Cannot serialise uninstaller manifest: {}", e))?;
     let package = build_package(stub, &json, &[]);
@@ -716,8 +756,71 @@ fn app_subfolder(app_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_subfolder, appdata_parts, is_appdata_path, ProfileDirs};
+    use super::{app_subfolder, appdata_parts, is_appdata_path, uninstaller_manifest, ProfileDirs};
+    use pusa_shared::{InstallMode, Manifest, RegKeyData, RegRoot, StoreData};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn store_uninstaller_keeps_registry_keys_but_classic_does_not() {
+        let key = RegKeyData {
+            root: RegRoot::Hkcu,
+            path: r"Software\Classes\Local Settings\Test".to_string(),
+            values: Vec::new(),
+        };
+        let store_manifest = Manifest {
+            app_name: "Store App".to_string(),
+            reg_keys: vec![key.clone()],
+            store: Some(StoreData {
+                package_family_name: "Publisher.App_abc".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let un = uninstaller_manifest(
+            &store_manifest,
+            Path::new(r"C:\Users\Amin\AppData\Local\Programs\PUSA\Store App"),
+        );
+        assert_eq!(un.mode, InstallMode::Uninstall);
+        assert_eq!(un.reg_keys.len(), 1);
+        assert_eq!(un.reg_keys[0].path, key.path);
+        assert!(un.store.is_some());
+        assert_eq!(
+            un.install_dir_override.as_deref(),
+            Some(r"C:\Users\Amin\AppData\Local\Programs\PUSA\Store App")
+        );
+
+        let classic_manifest = Manifest {
+            app_name: "Classic".to_string(),
+            reg_keys: vec![key],
+            ..Default::default()
+        };
+        let un = uninstaller_manifest(&classic_manifest, Path::new(r"C:\Apps\Classic"));
+        assert!(un.reg_keys.is_empty());
+        assert!(un.store.is_none());
+    }
+
+    #[test]
+    fn store_package_data_maps_into_localappdata_packages() {
+        let (kind, rest) = appdata_parts(Path::new(
+            "_pusa/appdata/Local/Packages/Publisher.App_abc/LocalState/settings.json",
+        ))
+        .unwrap();
+        assert_eq!(kind, "local");
+        assert_eq!(
+            rest,
+            Path::new("Packages/Publisher.App_abc/LocalState/settings.json")
+        );
+        let dirs = ProfileDirs {
+            localappdata: Some(PathBuf::from(r"C:\Users\Amin\AppData\Local")),
+            ..Default::default()
+        };
+        assert_eq!(
+            dirs.target(&kind, &rest),
+            Some(PathBuf::from(
+                r"C:\Users\Amin\AppData\Local\Packages\Publisher.App_abc\LocalState\settings.json"
+            ))
+        );
+    }
 
     #[test]
     fn app_folder_is_sanitized() {

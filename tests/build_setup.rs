@@ -197,8 +197,8 @@ fn restores_captured_appdata_into_the_user_profile() {
         "low"
     );
     assert!(
-        !install_dir.join("_pusa").join("appdata").exists(),
-        "AppData must not be extracted into the program folder"
+        !install_dir.join("_pusa").exists(),
+        "internal metadata folders must not be extracted into the program folder"
     );
 
     let status = std::process::Command::new(install_dir.join("Uninstall.exe"))
@@ -286,6 +286,159 @@ fn builds_a_store_setup_manifest_without_copying_program_files() {
     let mut text = String::new();
     std::io::Read::read_to_string(&mut file, &mut text).unwrap();
     assert_eq!(text, "{\"saved\":true}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn store_setup_replaces_stale_package_data_and_restores_captured_data() {
+    use pusa::pusa_shared::StoreData;
+
+    let installed = pusa::store::list_store_apps();
+    let preferred = [
+        "Microsoft.WindowsCalculator_8wekyb3d8bbwe",
+        "Microsoft.WindowsNotepad_8wekyb3d8bbwe",
+        "Microsoft.Paint_8wekyb3d8bbwe",
+        "Microsoft.ScreenSketch_8wekyb3d8bbwe",
+    ];
+    let pfn = preferred
+        .iter()
+        .find(|wanted| {
+            installed
+                .iter()
+                .any(|app| app.package_family_name.eq_ignore_ascii_case(wanted))
+        })
+        .map(|name| name.to_string())
+        .or_else(|| {
+            installed
+                .iter()
+                .find(|app| !app.package_family_name.trim().is_empty())
+                .map(|app| app.package_family_name.clone())
+        })
+        .expect("no installed Microsoft Store package is available for this test");
+
+    let root = std::env::temp_dir().join(format!("pusa_store_restore_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let payload = root.join("payload");
+    let captured = payload.join("_pusa/appdata/Local/Packages").join(&pfn);
+    fs::create_dir_all(captured.join("LocalState/sessions/captured")).unwrap();
+    fs::create_dir_all(captured.join("LocalCache/EBWebView/Default/Network")).unwrap();
+    fs::write(
+        captured.join("LocalState/sessions/captured/session.db"),
+        "captured-session",
+    )
+    .unwrap();
+    fs::write(
+        captured.join("LocalCache/EBWebView/Default/Network/Cookies"),
+        "captured-cookies",
+    )
+    .unwrap();
+
+    let fake_profile = root.join("profile");
+    let fake_roaming = fake_profile.join("AppData/Roaming");
+    let fake_local = fake_profile.join("AppData/Local");
+    let stale = fake_local.join("Packages").join(&pfn);
+    fs::create_dir_all(stale.join("LocalState/sessions/fresh")).unwrap();
+    fs::create_dir_all(stale.join("LocalCache/EBWebView/Default/Cache/Cache_Data")).unwrap();
+    fs::write(
+        stale.join("LocalState/sessions/fresh/fresh.db"),
+        "fresh-session",
+    )
+    .unwrap();
+    fs::write(
+        stale.join("LocalCache/EBWebView/Default/Cache/Cache_Data/f_000001"),
+        "stale-cache",
+    )
+    .unwrap();
+
+    let app_name = format!("PUSA Store Restore Test {}", std::process::id());
+    let out = root.join("StoreRestore_Setup.exe");
+    let opts = SetupOptions {
+        app_name: app_name.clone(),
+        publisher: "Pusa".to_string(),
+        version: "1.0.0.0".to_string(),
+        scope: "user".to_string(),
+        payload_dir: Some(payload),
+        main_exe_rel: None,
+        out_exe: out.clone(),
+        store: Some(StoreData {
+            package_family_name: pfn.clone(),
+            package_name: pfn.split('_').next().unwrap_or(&pfn).to_string(),
+            package_full_name: format!("{pfn}_1.0.0.0_x64__test"),
+            product_id: "9NKSQGP7F2NH".to_string(),
+            display_name: "Store Test App".to_string(),
+            publisher: "Example".to_string(),
+            version: "1.0.0.0".to_string(),
+        }),
+        ..Default::default()
+    };
+    let log: core::Log = Arc::new(|_| {});
+    setup::build_setup(opts, &log).expect("store restore build_setup failed");
+
+    let status = std::process::Command::new(&out)
+        .env("APPDATA", &fake_roaming)
+        .env("LOCALAPPDATA", &fake_local)
+        .env("USERPROFILE", &fake_profile)
+        .arg("/S")
+        .status()
+        .expect("cannot run the generated store setup");
+    assert!(
+        status.success(),
+        "silent store restore failed (see PUSA_Setup.log)"
+    );
+
+    let install_dir = fake_local.join("Programs").join("PUSA").join(&app_name);
+    assert!(!install_dir.join("_pusa").exists());
+    assert_eq!(
+        fs::read_to_string(stale.join("LocalState/sessions/captured/session.db")).unwrap(),
+        "captured-session"
+    );
+    assert_eq!(
+        fs::read_to_string(stale.join("LocalCache/EBWebView/Default/Network/Cookies")).unwrap(),
+        "captured-cookies"
+    );
+    assert!(
+        !stale.join("LocalState/sessions/fresh/fresh.db").exists(),
+        "freshly created session must not survive the restore"
+    );
+    assert!(
+        !stale.join("LocalCache/EBWebView/Default/Cache").exists(),
+        "freshly created cache must not survive the restore"
+    );
+
+    let status = std::process::Command::new(install_dir.join("Uninstall.exe"))
+        .env("APPDATA", &fake_roaming)
+        .env("LOCALAPPDATA", &fake_local)
+        .env("USERPROFILE", &fake_profile)
+        .arg("/S")
+        .status()
+        .expect("cannot run the store uninstaller");
+    assert!(status.success(), "silent store uninstall failed");
+
+    let mut removed = false;
+    for _ in 0..120 {
+        if !install_dir.exists() {
+            removed = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(
+        removed,
+        "store uninstaller did not remove the management folder"
+    );
+    assert!(
+        !stale
+            .join("LocalState/sessions/captured/session.db")
+            .exists(),
+        "store uninstaller must remove restored package data"
+    );
+    assert!(
+        !stale
+            .join("LocalCache/EBWebView/Default/Network/Cookies")
+            .exists(),
+        "store uninstaller must remove restored package data"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

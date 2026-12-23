@@ -23,9 +23,62 @@ use crate::core::Log;
 use crate::progress;
 
 /// Top-level folders inside `%LOCALAPPDATA%\Packages\<PFN>` that only hold
-/// volatile caches and are deliberately not captured: they can easily exceed
-/// 1 GB and Windows/apps rebuild them on demand.
-pub const PACKAGE_SKIP_DIRS: &[&str] = &["AC", "TempState", "LocalCache"];
+/// volatile scratch state and are deliberately not captured.
+pub const PACKAGE_SKIP_DIRS: &[&str] = &["AC", "TempState"];
+
+/// True when `rel` (relative to the package data folder) is volatile cache
+/// data that Windows or the app rebuilds on demand.
+///
+/// `LocalCache` itself is captured because WebView2 apps (for example
+/// WhatsApp) keep their cookies, login state and IndexedDB below
+/// `LocalCache\EBWebView`. Only known regenerable cache folders inside that
+/// profile are skipped, so a restored app opens its captured session instead
+/// of creating a fresh login.
+pub fn package_path_skipped(rel: &Path) -> bool {
+    let parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str().map(str::to_lowercase),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        return false;
+    }
+    if PACKAGE_SKIP_DIRS
+        .iter()
+        .any(|skip| skip.eq_ignore_ascii_case(&parts[0]))
+    {
+        return true;
+    }
+    if parts.len() >= 2 && parts[0] == "localcache" && parts[1] == "ebwebview" {
+        let rest: Vec<&str> = parts[2..].iter().map(String::as_str).collect();
+        const SKIPPED: &[&[&str]] = &[
+            &["grshadercache"],
+            &["shadercache"],
+            &["gpupersistentcache"],
+            &["component_crx_cache"],
+            &["extensions_crx_cache"],
+            &["crashpad"],
+            &["default", "cache"],
+            &["default", "code cache"],
+            &["default", "gpucache"],
+            &["default", "dawngraphitecache"],
+            &["default", "dawnwebgpucache"],
+            &["default", "autofillaimodelcache"],
+        ];
+        if SKIPPED.iter().any(|prefix| {
+            rest.len() >= prefix.len()
+                && rest
+                    .iter()
+                    .zip(prefix.iter())
+                    .all(|(value, expected)| value == expected)
+        }) {
+            return true;
+        }
+    }
+    false
+}
 
 const APP_CONTAINER_STORAGE: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Storage";
 const SYSTEM_APP_DATA: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
@@ -579,18 +632,9 @@ fn capture_package_data_from(
 
     let walker = walkdir::WalkDir::new(src)
         .into_iter()
-        .filter_entry(|entry| {
-            if entry.depth() == 1 {
-                if let Some(name) = entry.file_name().to_str() {
-                    if PACKAGE_SKIP_DIRS
-                        .iter()
-                        .any(|skip| skip.eq_ignore_ascii_case(name))
-                    {
-                        return false;
-                    }
-                }
-            }
-            true
+        .filter_entry(|entry| match entry.path().strip_prefix(src) {
+            Ok(rel) if !rel.as_os_str().is_empty() => !package_path_skipped(rel),
+            _ => true,
         });
     let mut copied = 0usize;
     let mut failures = 0usize;
@@ -709,12 +753,47 @@ WhatsApp 9NKSQGP7F2NH Unknown\r\n";
         for name in PACKAGE_SKIP_DIRS {
             assert!(name.eq_ignore_ascii_case(&name.to_lowercase()));
         }
-        assert!(PACKAGE_SKIP_DIRS.contains(&"LocalCache"));
         assert!(PACKAGE_SKIP_DIRS.contains(&"TempState"));
         assert!(PACKAGE_SKIP_DIRS.contains(&"AC"));
+        assert!(!PACKAGE_SKIP_DIRS.contains(&"LocalCache"));
         assert!(!PACKAGE_SKIP_DIRS.contains(&"LocalState"));
         assert!(!PACKAGE_SKIP_DIRS.contains(&"Settings"));
         assert!(!PACKAGE_SKIP_DIRS.contains(&"SystemAppData"));
+    }
+
+    #[test]
+    fn package_skip_rules_keep_webview_profile_and_drop_browser_caches() {
+        let keep = [
+            r"LocalCache\EBWebView\Default\Local Storage\leveldb\000003.log",
+            r"LocalCache\EBWebView\Default\Network\Cookies",
+            r"LocalCache\EBWebView\Default\IndexedDB\https_app.example_0.indexeddb.leveldb\000001.log",
+            r"LocalCache\EBWebView\Default\Service Worker\Database\000001.log",
+            r"LocalCache\EBWebView\Default\Session Storage\000003.log",
+            r"LocalCache\EBWebView\Default\Preferences",
+            r"LocalCache\Local\App\session.dat",
+            r"LocalState\sessions\abc\session.db",
+            r"Settings\settings.dat",
+            r"SystemAppData\data.bin",
+        ];
+        for path in keep {
+            assert!(!package_path_skipped(Path::new(path)), "must keep {path}");
+        }
+        let drop = [
+            r"AC\ac.bin",
+            r"TempState\tmp.bin",
+            r"LocalCache\EBWebView\Default\Cache\Cache_Data\f_000001",
+            r"LocalCache\EBWebView\Default\Code Cache\js\index",
+            r"LocalCache\EBWebView\Default\GPUCache\data_0",
+            r"LocalCache\EBWebView\Default\DawnGraphiteCache\data_0",
+            r"LocalCache\EBWebView\Default\DawnWebGPUCache\data_0",
+            r"LocalCache\EBWebView\GrShaderCache\data_0",
+            r"LocalCache\EBWebView\ShaderCache\data_0",
+            r"LocalCache\EBWebView\component_crx_cache\metadata.json",
+            r"LocalCache\EBWebView\Crashpad\reports\x.dmp",
+        ];
+        for path in drop {
+            assert!(package_path_skipped(Path::new(path)), "must skip {path}");
+        }
     }
 
     #[test]
@@ -724,7 +803,23 @@ WhatsApp 9NKSQGP7F2NH Unknown\r\n";
         let _ = fs::remove_dir_all(&root);
         let src = root.join("src");
         fs::create_dir_all(src.join("LocalState").join("sub")).unwrap();
-        fs::create_dir_all(src.join("LocalCache")).unwrap();
+        fs::create_dir_all(
+            src.join("LocalCache")
+                .join("EBWebView")
+                .join("Default")
+                .join("Local Storage")
+                .join("leveldb"),
+        )
+        .unwrap();
+        fs::create_dir_all(
+            src.join("LocalCache")
+                .join("EBWebView")
+                .join("Default")
+                .join("Cache")
+                .join("Cache_Data"),
+        )
+        .unwrap();
+        fs::create_dir_all(src.join("LocalCache").join("Other")).unwrap();
         fs::create_dir_all(src.join("TempState")).unwrap();
         fs::create_dir_all(src.join("AC")).unwrap();
         fs::create_dir_all(src.join("SystemAppData")).unwrap();
@@ -733,7 +828,31 @@ WhatsApp 9NKSQGP7F2NH Unknown\r\n";
             "kept",
         )
         .unwrap();
-        fs::write(src.join("LocalCache").join("cache.bin"), "dropped").unwrap();
+        fs::write(
+            src.join("LocalCache")
+                .join("EBWebView")
+                .join("Default")
+                .join("Local Storage")
+                .join("leveldb")
+                .join("000003.log"),
+            "webview",
+        )
+        .unwrap();
+        fs::write(
+            src.join("LocalCache")
+                .join("EBWebView")
+                .join("Default")
+                .join("Cache")
+                .join("Cache_Data")
+                .join("f_000001"),
+            "dropped",
+        )
+        .unwrap();
+        fs::write(
+            src.join("LocalCache").join("Other").join("state.dat"),
+            "kept",
+        )
+        .unwrap();
         fs::write(src.join("TempState").join("tmp.bin"), "dropped").unwrap();
         fs::write(src.join("AC").join("ac.bin"), "dropped").unwrap();
         fs::write(src.join("SystemAppData").join("data.bin"), "kept").unwrap();
@@ -747,7 +866,7 @@ WhatsApp 9NKSQGP7F2NH Unknown\r\n";
         let payload = root.join("payload");
         let log: Log = std::sync::Arc::new(|_| {});
         let copied = capture_package_data_from(&app, &src, &payload, &log).unwrap();
-        assert_eq!(copied, 2);
+        assert_eq!(copied, 4);
 
         let base = payload
             .join("_pusa")
@@ -760,10 +879,31 @@ WhatsApp 9NKSQGP7F2NH Unknown\r\n";
             "kept"
         );
         assert_eq!(
+            fs::read_to_string(
+                base.join("LocalCache")
+                    .join("EBWebView")
+                    .join("Default")
+                    .join("Local Storage")
+                    .join("leveldb")
+                    .join("000003.log")
+            )
+            .unwrap(),
+            "webview"
+        );
+        assert_eq!(
+            fs::read_to_string(base.join("LocalCache").join("Other").join("state.dat")).unwrap(),
+            "kept"
+        );
+        assert_eq!(
             fs::read_to_string(base.join("SystemAppData").join("data.bin")).unwrap(),
             "kept"
         );
-        assert!(!base.join("LocalCache").exists());
+        assert!(!base
+            .join("LocalCache")
+            .join("EBWebView")
+            .join("Default")
+            .join("Cache")
+            .exists());
         assert!(!base.join("TempState").exists());
         assert!(!base.join("AC").exists());
         let _ = fs::remove_dir_all(&root);

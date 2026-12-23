@@ -20,7 +20,7 @@ pub const FOOTER_LEN: usize = 48;
 /// Marker embedded in the installer stub. PUSA searches for it when refreshing
 /// uninstallers written by older PUSA versions, so an up-to-date uninstaller is
 /// not rewritten on every launch. Bump it whenever the cleanup logic changes.
-pub const STUB_CLEANUP_MARKER: &[u8; 16] = b"PUSA-STUB-REV-04";
+pub const STUB_CLEANUP_MARKER: &[u8; 16] = b"PUSA-STUB-REV-05";
 
 /// Where the default installation directory lives.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -359,6 +359,20 @@ fn install(
     // the user picked instead of the recorded default.
     let original_dir = manifest.default_install_dir();
 
+    if let Some(store) = &manifest.store {
+        if zip_has_store_package_data(zip_bytes, &store.package_family_name) {
+            progress.set_line("Closing the app and restoring captured data...");
+            trace::log("step: clearing existing Microsoft Store package data before restore");
+            store::terminate_package_processes(&store.package_family_name);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            store::clear_package_data(&store.package_family_name)?;
+        } else {
+            trace::log(
+                "setup payload has no captured package data; existing app data is left in place",
+            );
+        }
+    }
+
     progress.set_line("Extracting files...");
     trace::log("step: extracting files");
     extract_zip(zip_bytes, &dir, &progress)?;
@@ -579,6 +593,14 @@ fn extract_zip(zip_bytes: &[u8], dir: &Path, progress: &ui::Progress) -> Result<
             .enclosed_name()
             .ok_or_else(|| format!("Illegal payload path: {}", entry.name()))?;
         let appdata = appdata_parts(&rel);
+        if entry.is_dir() && appdata.is_none() && is_internal_pusa_dir(&rel) {
+            // Internal metadata folders (`_pusa`, `_pusa/tasks`, ...) are
+            // created on demand when their files are extracted. Never leave
+            // an empty `_pusa` folder in a Store setup's management folder or
+            // the application's install folder.
+            progress.set_done(i as u64 + 1, total);
+            continue;
+        }
         if appdata.is_none() && is_appdata_path(&rel) {
             // Folder entry for `_pusa/appdata` or one of its roots. Files
             // below it create the matching folders in the user profile, so
@@ -625,6 +647,52 @@ fn extract_zip(zip_bytes: &[u8], dir: &Path, progress: &ui::Progress) -> Result<
         ));
     }
     Ok(())
+}
+
+fn is_internal_pusa_dir(rel: &Path) -> bool {
+    rel.components()
+        .next()
+        .and_then(|c| c.as_os_str().to_str())
+        .map_or(false, |first| first.eq_ignore_ascii_case("_pusa"))
+}
+
+/// True when the payload actually restores captured data for this Store
+/// package. Setups built without AppData must not clear the user's existing
+/// package data before extracting an empty payload.
+fn zip_has_store_package_data(zip_bytes: &[u8], package_family_name: &str) -> bool {
+    let pfn = package_family_name.trim();
+    if pfn.is_empty() {
+        return false;
+    }
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(zip_bytes)) else {
+        return false;
+    };
+    for i in 0..archive.len() {
+        let Ok(entry) = archive.by_index_raw(i) else {
+            continue;
+        };
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let Some((kind, rest)) = appdata_parts(&rel) else {
+            continue;
+        };
+        if kind != "local" {
+            continue;
+        }
+        let mut parts = rest.components();
+        let first = parts.next().and_then(|c| c.as_os_str().to_str());
+        let second = parts.next().and_then(|c| c.as_os_str().to_str());
+        if first.map_or(false, |s| s.eq_ignore_ascii_case("Packages"))
+            && second.map_or(false, |s| s.eq_ignore_ascii_case(pfn))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_appdata_path(rel: &Path) -> bool {
@@ -756,7 +824,10 @@ fn app_subfolder(app_name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{app_subfolder, appdata_parts, is_appdata_path, uninstaller_manifest, ProfileDirs};
+    use super::{
+        app_subfolder, appdata_parts, is_appdata_path, is_internal_pusa_dir, uninstaller_manifest,
+        zip_has_store_package_data, ProfileDirs,
+    };
     use pusa_shared::{InstallMode, Manifest, RegKeyData, RegRoot, StoreData};
     use std::path::{Path, PathBuf};
 
@@ -882,5 +953,37 @@ mod tests {
             ))
         );
         assert!(dirs.target("unknown", Path::new("App/data.bin")).is_none());
+    }
+
+    #[test]
+    fn internal_pusa_directories_are_recognised() {
+        assert!(is_internal_pusa_dir(Path::new("_pusa")));
+        assert!(is_internal_pusa_dir(Path::new("_pusa/tasks")));
+        assert!(is_internal_pusa_dir(Path::new("_PUSA/appdata")));
+        assert!(!is_internal_pusa_dir(Path::new("App/_pusa")));
+    }
+
+    #[test]
+    fn detects_store_package_data_in_payload() {
+        use std::io::Write;
+        let mut bytes = Vec::new();
+        {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
+            let options = zip::write::SimpleFileOptions::default();
+            writer
+                .add_directory("_pusa/appdata/Local/Packages/Publisher.App_abc/", options)
+                .unwrap();
+            writer
+                .start_file(
+                    "_pusa/appdata/Local/Packages/Publisher.App_abc/LocalState/settings.json",
+                    options,
+                )
+                .unwrap();
+            writer.write_all(b"{}").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(zip_has_store_package_data(&bytes, "Publisher.App_abc"));
+        assert!(!zip_has_store_package_data(&bytes, "Publisher.Other_abc"));
+        assert!(!zip_has_store_package_data(&bytes, ""));
     }
 }

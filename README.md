@@ -527,7 +527,11 @@ folder is protected and managed by Windows. Instead PUSA:
   `winget search --source msstore`;
 - captures the per-user package data under `%LOCALAPPDATA%\Packages\<PFN>`
   into `_pusa\appdata\Local\Packages\<PFN>` when **Also capture AppData** is
-  enabled, skipping the volatile `LocalCache`, `TempState` and `AC` folders;
+  enabled. Only volatile scratch folders (`AC`, `TempState`) and regenerable
+  WebView2 browser caches (`Cache`, `Code Cache`, `GPUCache`, shader and
+  component caches) are skipped; `LocalCache\EBWebView` cookies, Local Storage,
+  IndexedDB and Service Worker state are kept so restored apps keep their
+  signed-in session;
 - captures the package's per-user registry keys (AppContainer Storage and
   SystemAppData) when **Auto-detect & capture registry keys** is enabled, and
   never touches shared protocol-handler keys under `HKCU\Software\Classes`.
@@ -540,14 +544,18 @@ and shortcuts. The generated setup stores only the uninstaller and the
 When run, a Store setup first checks whether the package is already registered
 for the current user. If not, it installs it with
 `winget install --source msstore` (using the product ID, or the exact display
-name when no ID was resolved) and waits until Windows registers the package. If
-`winget` fails, the interactive setup opens the Microsoft Store page by product
-ID or package family name and continues automatically once the package appears;
-silent mode reports a clear error instead. After the app is available, the
-setup restores the captured package data and registry keys. The uninstaller
-removes the restored package data and captured HKCU registry keys, removes the
-PUSA Apps & features entry and leaves the Store app itself installed; it never
-touches `WindowsApps`.
+name when no ID was resolved), logs winget output to `PUSA_Setup.log`, shows
+elapsed progress and continues as soon as Windows registers the package even if
+winget itself lingers. If `winget` fails or times out, the interactive setup
+opens the Microsoft Store page by product ID or package family name and
+continues automatically once the package appears; silent mode reports a clear
+error instead. After the app is available, the setup closes the running Store
+app, clears stale data from any fresh install while preserving the package
+folders' Windows ACLs, restores the captured package data and registry keys,
+and does not leave an empty `_pusa` folder in the management directory. The
+uninstaller removes the restored package data and captured HKCU registry keys,
+removes the PUSA Apps & features entry and leaves the Store app itself
+installed; it never touches `WindowsApps`.
 
 Old setups and manifests without Store metadata remain readable; the `store`
 field is optional and defaults to none. Restoring a Store app from a `.psbu`

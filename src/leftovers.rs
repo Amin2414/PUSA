@@ -485,6 +485,33 @@ pub fn is_protected_appdata_name(name: &str) -> bool {
     is_protected(name, PROTECTED_APPDATA) || is_vendor(name)
 }
 
+/// Machine-wide folders under `C:\ProgramData` that belong to Windows
+/// servicing/updates or to the Windows Installer database and must never be
+/// offered for deletion. Combined with the AppData rules (`Microsoft`,
+/// `Package Cache`, `Start Menu`, hardware vendors and so on).
+const PROTECTED_PROGRAMDATA: &[&str] = &[
+    "packagecache",
+    "softwaredistribution",
+    "usoprivate",
+    "usoshared",
+    "whesvc",
+    "fnp",
+    "boostinterprocess",
+    "ssh",
+    "flexnet",
+];
+
+pub fn is_protected_programdata_name(name: &str) -> bool {
+    if is_protected_appdata_name(name) {
+        return true;
+    }
+    // Installer registry backups are named `regid.<version>.<vendor>`.
+    if normalize(name).starts_with("regid") {
+        return true;
+    }
+    is_protected(name, PROTECTED_PROGRAMDATA)
+}
+
 fn is_vendor(name: &str) -> bool {
     let n = normalize(name);
     if n.is_empty() {
@@ -1386,12 +1413,13 @@ fn is_reparse_point(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-fn scan_appdata_root(
+fn scan_folder_root(
     index: &InstalledIndex,
     traces: &mut Vec<AppTrace>,
     seen: &mut HashSet<String>,
     base: &Path,
     group: &str,
+    protected: fn(&str) -> bool,
 ) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
@@ -1416,7 +1444,7 @@ fn scan_appdata_root(
             continue;
         }
         let group = group.to_string();
-        if is_protected_appdata_name(&name) {
+        if protected(&name) {
             traces.push(AppTrace {
                 kind: TraceKind::AppData,
                 status: TraceStatus::Protected,
@@ -1454,6 +1482,32 @@ fn scan_appdata_root(
             });
         }
     }
+}
+
+fn scan_appdata_root(
+    index: &InstalledIndex,
+    traces: &mut Vec<AppTrace>,
+    seen: &mut HashSet<String>,
+    base: &Path,
+    group: &str,
+) {
+    scan_folder_root(index, traces, seen, base, group, is_protected_appdata_name);
+}
+
+fn scan_programdata_root(
+    index: &InstalledIndex,
+    traces: &mut Vec<AppTrace>,
+    seen: &mut HashSet<String>,
+    base: &Path,
+) {
+    scan_folder_root(
+        index,
+        traces,
+        seen,
+        base,
+        "ProgramData",
+        is_protected_programdata_name,
+    );
 }
 
 // --------------------------------------------------------------- services
@@ -1682,6 +1736,18 @@ pub fn scan(log: &Log) -> Result<Report, String> {
             let base = Path::new(&profile).join("AppData").join("LocalLow");
             if base.is_dir() {
                 scan_appdata_root(&index, &mut traces, &mut seen, &base, "LocalLow");
+            }
+        }
+    }
+
+    // Machine-wide application data (for example Firefox's
+    // `ProgramData\Mozilla-<GUID>` update/uninstall folder). Windows service
+    // and Installer folders are marked protected by the scanner.
+    if let Ok(base) = env::var("ProgramData") {
+        if !base.trim().is_empty() {
+            let base = PathBuf::from(base);
+            if base.is_dir() {
+                scan_programdata_root(&index, &mut traces, &mut seen, &base);
             }
         }
     }
@@ -2084,6 +2150,92 @@ mod tests {
         assert!(is_protected_appdata_name("HP"));
         assert!(is_protected_appdata_name("Sun"));
         assert!(!is_protected_appdata_name("SomeGameStudio"));
+        assert!(is_protected_programdata_name("Microsoft"));
+        assert!(is_protected_programdata_name("Package Cache"));
+        assert!(is_protected_programdata_name("SoftwareDistribution"));
+        assert!(is_protected_programdata_name("USOPrivate"));
+        assert!(is_protected_programdata_name("USOShared"));
+        assert!(is_protected_programdata_name("regid.1986-12.com.adobe"));
+        assert!(is_protected_programdata_name("Realtek"));
+        assert!(!is_protected_programdata_name(
+            "Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38"
+        ));
+    }
+
+    #[test]
+    fn programdata_folders_are_matched_or_reported_as_leftovers() {
+        let root =
+            std::env::temp_dir().join(format!("pusa_programdata_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let pd = root.join("ProgramData");
+        let apps_root = root.join("apps");
+        let adobe_dir = apps_root.join("Adobe Acrobat");
+        let firefox_dir = apps_root.join("Mozilla Firefox");
+        for dir in [&adobe_dir, &firefox_dir] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let mozilla = "Mozilla-1de4eec8-1241-4177-a864-e594e8d1fb38";
+        for name in [
+            mozilla,
+            "Microsoft",
+            "Package Cache",
+            "SoftwareDistribution",
+            "USOPrivate",
+            "regid.1986-12.com.adobe",
+            "Adobe",
+        ] {
+            fs::create_dir_all(pd.join(name)).unwrap();
+        }
+        let installed = app(
+            "Adobe Acrobat Reader",
+            "Adobe Inc.",
+            &adobe_dir.to_string_lossy(),
+        );
+        let index = InstalledIndex::build(&[installed]);
+        let mut traces = Vec::new();
+        let mut seen = HashSet::new();
+        scan_programdata_root(&index, &mut traces, &mut seen, &pd);
+
+        let by_name = |name: &str| {
+            traces
+                .iter()
+                .find(|trace| trace.app == name)
+                .unwrap_or_else(|| panic!("missing trace for {name}"))
+        };
+        let firefox = by_name(mozilla);
+        assert_eq!(firefox.status, TraceStatus::Leftover);
+        assert!(firefox.cleanable);
+        assert_eq!(firefox.group, "ProgramData");
+        assert_eq!(firefox.location, pd.join(mozilla).to_string_lossy());
+        let adobe = by_name("Adobe Acrobat Reader");
+        assert_eq!(adobe.status, TraceStatus::Installed);
+        assert!(!adobe.cleanable);
+        for name in [
+            "Microsoft",
+            "Package Cache",
+            "SoftwareDistribution",
+            "USOPrivate",
+            "regid.1986-12.com.adobe",
+        ] {
+            assert_eq!(by_name(name).status, TraceStatus::Protected, "{name}");
+            assert!(!by_name(name).cleanable, "{name}");
+        }
+
+        // Once Firefox is installed its ProgramData folder is no longer a
+        // leftover.
+        let firefox_installed = app("Mozilla Firefox", "Mozilla", &firefox_dir.to_string_lossy());
+        let index = InstalledIndex::build(&[firefox_installed]);
+        let mut traces = Vec::new();
+        let mut seen = HashSet::new();
+        scan_programdata_root(&index, &mut traces, &mut seen, &pd);
+        let firefox = traces
+            .iter()
+            .find(|trace| trace.location == pd.join(mozilla).to_string_lossy())
+            .unwrap();
+        assert_eq!(firefox.status, TraceStatus::Installed);
+        assert_eq!(firefox.app, "Mozilla Firefox");
+        assert!(!firefox.cleanable);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

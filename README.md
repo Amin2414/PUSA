@@ -398,9 +398,10 @@ explainable indicators rather than a malware verdict.
 
 The **Registry, AppData & services** tab lists uninstall entries, top-level keys
 under `HKCU\Software`, `HKLM\SOFTWARE` and `HKLM\SOFTWARE\WOW6432Node`,
-the top-level folders under `Roaming`, `Local` and `LocalLow`, and the Windows
-services registered under `HKLM\SYSTEM\CurrentControlSet\Services`. Every item
-is matched against the applications Windows still lists and still has on disk:
+the top-level folders under `Roaming`, `Local`, `LocalLow` and `ProgramData`,
+and the Windows services registered under `HKLM\SYSTEM\CurrentControlSet\Services`.
+Every item is matched against the applications Windows still lists and still
+has on disk:
 
 - **Installed** — belongs to an installed application. Matching also follows
   registry values that point into an installed application's folder, and keys
@@ -414,8 +415,10 @@ is matched against the applications Windows still lists and still has on disk:
   cleanup, including when the folder itself is empty.
 - **Protected** — Windows components, `SystemComponent` MSI entries, hardware
   vendor keys/folders/services, values that point into Windows- or
-  Microsoft-owned locations, wording such as `AppDataLow`, and well-known
-  toolchain caches. These are never offered for cleanup.
+  Microsoft-owned locations, wording such as `AppDataLow`, well-known
+  toolchain caches and Windows servicing/Installer folders under `ProgramData`
+  (`Microsoft`, `Package Cache`, `SoftwareDistribution`, `USOPrivate`,
+  `USOShared`, `regid.*` and similar). These are never offered for cleanup.
 
 The list can be filtered to leftovers, installed apps or everything, and
 searched by name, kind or path. The **Open location** button on each row opens

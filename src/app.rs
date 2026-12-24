@@ -555,6 +555,7 @@ impl PusaApp {
         let theme = preferences.theme;
         install_segoe_ui_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, theme);
+        theme::apply_animations(&cc.egui_ctx, preferences.animations);
         cc.egui_ctx.all_styles_mut(|style| {
             style.spacing.item_spacing = egui::vec2(6.0, 6.0);
         });
@@ -912,13 +913,20 @@ impl PusaApp {
     /// Settings panel: appearance and performance. Every change is written to
     /// `ui-state.json` immediately, so the next launch starts with the same
     /// theme and animation choice. Closing (X or a click anywhere outside)
-    /// fades the panel out; the panel also animates while opening.
+    /// fades the panel out; the panel also animates while opening. With
+    /// animations off both opening and closing are instant.
     fn settings_window(&mut self, ctx: &egui::Context) {
-        let open = ctx.animate_bool_with_time(
-            egui::Id::unique("settings_panel_fade"),
-            self.settings_open,
-            0.16,
-        );
+        let open = if self.animations {
+            ctx.animate_bool_with_time(
+                egui::Id::unique("settings_panel_fade"),
+                self.settings_open,
+                0.16,
+            )
+        } else if self.settings_open {
+            1.0
+        } else {
+            0.0
+        };
         if open <= 0.001 {
             self.settings_rect = None;
             return;
@@ -982,7 +990,7 @@ impl PusaApp {
                                 let hint_key = self.current_hint_key();
                                 let scroll_h = (ctx.content_rect().height() - 150.0).max(180.0);
                                 egui::ScrollArea::vertical()
-                                    .id_salt("settings_scroll")
+                                    .id_salt("settings_scroll").animated(self.animations)
                                     .max_height(scroll_h)
                                     .auto_shrink([false, true])
                                     .show(ui, |ui| {
@@ -1040,6 +1048,8 @@ impl PusaApp {
                                             .changed()
                                         {
                                             changed = true;
+                                            theme::apply_animations(ctx, self.animations);
+                                            ctx.clear_animations();
                                             if !self.animations {
                                                 self.finish_animations();
                                             }
@@ -1440,6 +1450,7 @@ impl PusaApp {
         self.list_anim_phase = 0;
         self.log_wipe = false;
         self.log_display = self.log_text.clone();
+        self.log_galley = None;
     }
 
     /// Primary action for the current tab, placed on the right side of the log
@@ -1468,8 +1479,13 @@ impl PusaApp {
         if clear_response.clicked() {
             self.tab_logs[self.current.index()].clear();
             self.log_text.clear();
-            self.log_wipe = true;
             self.log_galley = None;
+            if self.animations {
+                self.log_wipe = true;
+            } else {
+                self.log_display.clear();
+                self.log_wipe = false;
+            }
         }
 
         // Refresh rescans the current tab. The installed-app list is the base
@@ -1805,6 +1821,7 @@ impl PusaApp {
         if !self.animations {
             if self.log_display != self.log_text {
                 self.log_display.clone_from(&self.log_text);
+                self.log_galley = None;
             }
             self.log_wipe = false;
             return;
@@ -3625,7 +3642,7 @@ impl PusaApp {
                 let dark = self.theme.is_dark();
 
                 egui::ScrollArea::vertical()
-                    .id_salt("protection_scroll")
+                    .id_salt("protection_scroll").animated(self.animations)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // ---- Scan results ----
@@ -3722,7 +3739,7 @@ impl PusaApp {
                             } else {
                                 ui.separator();
                                 egui::ScrollArea::vertical()
-                                    .id_salt("protection_findings_list")
+                                    .id_salt("protection_findings_list").animated(self.animations)
                                     .max_height(180.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -3902,7 +3919,7 @@ impl PusaApp {
                                 );
                             } else {
                                 egui::ScrollArea::vertical()
-                                    .id_salt("protection_alerts_list")
+                                    .id_salt("protection_alerts_list").animated(self.animations)
                                     .max_height(170.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -4009,7 +4026,7 @@ impl PusaApp {
                                 );
                             } else {
                                 egui::ScrollArea::vertical()
-                                    .id_salt("protection_quarantine_list")
+                                    .id_salt("protection_quarantine_list").animated(self.animations)
                                     .max_height(140.0)
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -4423,6 +4440,7 @@ impl PusaApp {
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .id_salt("protection_inspect_body")
+                        .animated(self.animations)
                         .max_height(460.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -4972,7 +4990,7 @@ impl PusaApp {
                         // it draws all rows itself. Idle lists are virtualised:
                         // only the visible rows (and their icons) are built.
                         let scroll = egui::ScrollArea::vertical()
-                            .id_salt("app_list")
+                            .id_salt("app_list").animated(self.animations)
                             .auto_shrink([false, false])
                             .max_height(ui.available_height());
                         if self.list_anim_start.is_some() {
@@ -4998,7 +5016,7 @@ impl PusaApp {
                     egui::Layout::top_down(egui::Align::Min),
                     |ui| {
                         egui::ScrollArea::vertical()
-                            .id_salt("capture_details_scroll")
+                            .id_salt("capture_details_scroll").animated(self.animations)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 self.section_frame().show(ui, |ui| {
@@ -5262,6 +5280,7 @@ impl PusaApp {
         let viewport_h = ui.available_height();
         egui::ScrollArea::vertical()
             .id_salt("backup_scroll")
+            .animated(self.animations)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let content_top = ui.cursor().min.y;
@@ -5376,6 +5395,7 @@ impl PusaApp {
                                 let list_h = ui.available_height().max(40.0);
                                 egui::ScrollArea::vertical()
                                     .id_salt("backup_app_list")
+                                    .animated(self.animations)
                                     .max_height(list_h)
                                     .auto_shrink([false, false])
                                     .show_rows(ui, 22.0, rows.len(), |ui, range| {
@@ -5549,7 +5569,7 @@ impl PusaApp {
             })
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
-                    .id_salt("restore_scroll")
+                    .id_salt("restore_scroll").animated(self.animations)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         self.headline(ui, crate::i18n::tr("Restore from a backup"));
@@ -5609,7 +5629,7 @@ impl PusaApp {
                                     ui.label(crate::i18n::trf("{} selected", &[&self.imp_selected.len().to_string()]));
                                 });
                                 egui::ScrollArea::vertical()
-                                    .id_salt("restore_app_list")
+                                    .id_salt("restore_app_list").animated(self.animations)
                                     .max_height(210.0)
                                     .auto_shrink([false, true])
                                     .show_rows(ui, 22.0, rows.len(), |ui, range| {
@@ -5817,6 +5837,7 @@ impl PusaApp {
                     let list_h = ui.available_height().max(60.0);
                     egui::ScrollArea::vertical()
                         .id_salt("leftovers_list")
+                        .animated(self.animations)
                         .max_height(list_h)
                         .auto_shrink([false, false])
                         .show_rows(ui, 22.0, rows.len(), |ui, range| {
@@ -6020,7 +6041,7 @@ impl PusaApp {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let list_h = ui.available_height().max(60.0);
                     egui::ScrollArea::vertical()
-                        .id_salt("autoruns_list")
+                        .id_salt("autoruns_list").animated(self.animations)
                         .max_height(list_h)
                         .auto_shrink([false, false])
                         .show_rows(ui, 40.0, rows.len(), |ui, range| {
@@ -7228,7 +7249,7 @@ impl eframe::App for PusaApp {
                                                         });
                                                         let log_height = ui.available_height();
                                                         egui::ScrollArea::vertical()
-                                                            .id_salt("log_scroll")
+                                                            .id_salt("log_scroll").animated(self.animations)
                                                             .auto_shrink([false, false])
                                                             .stick_to_bottom(true)
                                                             .max_height(log_height)
@@ -7260,7 +7281,7 @@ impl eframe::App for PusaApp {
                                                     // pointer.
                                                     let pane_h = ui.available_height();
                                                     egui::ScrollArea::vertical()
-                                                        .id_salt("action_scroll")
+                                                        .id_salt("action_scroll").animated(self.animations)
                                                         .auto_shrink([false, false])
                                                         .max_height(pane_h)
                                                         .show(ui, |ui| {
@@ -7551,13 +7572,22 @@ fn animated_button_with(
     let hovered =
         enabled && pointer.is_some_and(|pos| previous_rect.is_some_and(|rect| rect.contains(pos)));
     let pressed = hovered && ctx.input(|i| i.pointer.primary_down());
+    let animate = ctx.global_style().animation_time > 0.0;
     let hover_t = if enabled {
-        ctx.animate_bool(id.with("hover_fade"), hovered)
+        if animate {
+            ctx.animate_bool(id.with("hover_fade"), hovered)
+        } else {
+            f32::from(hovered)
+        }
     } else {
         0.0
     };
     let press_t = if enabled {
-        ctx.animate_bool(id.with("press_fade"), pressed)
+        if animate {
+            ctx.animate_bool(id.with("press_fade"), pressed)
+        } else {
+            f32::from(pressed)
+        }
     } else {
         0.0
     };

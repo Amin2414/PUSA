@@ -321,8 +321,12 @@ the old list rows squeeze upward one by one before the fresh rows grow back
 from the top, while the log erases like a held Backspace key and then types the
 new content in.
 **Clear log** uses the same backspace animation. Content fades and slides in
-when the app opens, and switching tabs slides the new panel into place. The
-log panel is per-tab and each tab keeps its own log buffer, so returning to a
+when the app opens, and switching tabs slides the new panel into place. Turning
+**Enable animations** off in **Settings > Performance** removes every one of
+these transitions: the Settings panel opens and closes instantly, the log
+updates and clears without erasing or typing, list refreshes and programmatic
+scrolling jump straight to their targets, and buttons highlight without fading.
+The log panel is per-tab and each tab keeps its own log buffer, so returning to a
 tab rebuilds its saved output instead of showing an empty panel or another
 tab's lines. The installed-app list
 keeps a fixed width while scrolling and can be widened or narrowed by dragging

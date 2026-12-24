@@ -63,6 +63,20 @@ pub fn apply(ctx: &egui::Context, theme: ThemeKind) {
     });
 }
 
+/// Enable or disable every egui-driven transition. With animations off the
+/// animation time is zero (so fades and delayed highlights resolve in one
+/// frame) and programmatic scrolling jumps straight to its target.
+pub fn apply_animations(ctx: &egui::Context, enabled: bool) {
+    ctx.all_styles_mut(|style| {
+        style.animation_time = if enabled { 0.2 } else { 0.0 };
+        style.scroll_animation = if enabled {
+            egui::style::ScrollAnimation::default()
+        } else {
+            egui::style::ScrollAnimation::none()
+        };
+    });
+}
+
 struct Palette {
     dark: bool,
     panel: Color32,
@@ -278,5 +292,38 @@ mod tests {
         for theme in ThemeKind::ALL {
             assert_eq!(theme.is_dark(), palette(theme).dark, "{:?}", theme);
         }
+    }
+
+    #[test]
+    fn animation_setting_disables_egui_transitions() {
+        let ctx = egui::Context::default();
+        apply(&ctx, ThemeKind::Light);
+        apply_animations(&ctx, false);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let style = ctx.style_of(theme);
+            assert_eq!(style.animation_time, 0.0, "{theme:?}");
+            assert!(style.scroll_animation.points_per_second.is_infinite());
+            assert_eq!(style.scroll_animation.duration.min, 0.0);
+            assert_eq!(style.scroll_animation.duration.max, 0.0);
+        }
+
+        apply_animations(&ctx, true);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let style = ctx.style_of(theme);
+            assert_eq!(style.animation_time, 0.2, "{theme:?}");
+            assert_eq!(style.scroll_animation.points_per_second, 1000.0);
+            assert_eq!(style.scroll_animation.duration.min, 0.1);
+            assert_eq!(style.scroll_animation.duration.max, 0.3);
+        }
+    }
+
+    #[test]
+    fn disabled_animation_time_switches_egui_bool_immediately() {
+        let ctx = egui::Context::default();
+        apply_animations(&ctx, false);
+        let id = egui::Id::unique("disabled_bool");
+        assert_eq!(ctx.animate_bool(id, false), 0.0);
+        assert_eq!(ctx.animate_bool(id, true), 1.0);
+        assert_eq!(ctx.animate_bool(id, false), 0.0);
     }
 }

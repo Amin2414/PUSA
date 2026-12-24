@@ -530,11 +530,14 @@ folder is protected and managed by Windows. Instead PUSA:
   `winget search --source msstore`;
 - captures the per-user package data under `%LOCALAPPDATA%\Packages\<PFN>`
   into `_pusa\appdata\Local\Packages\<PFN>` when **Also capture AppData** is
-  enabled. Only volatile scratch folders (`AC`, `TempState`) and regenerable
-  WebView2 browser caches (`Cache`, `Code Cache`, `GPUCache`, shader and
-  component caches) are skipped; `LocalCache\EBWebView` cookies, Local Storage,
-  IndexedDB and Service Worker state are kept so restored apps keep their
-  signed-in session;
+  enabled. Before reading the data PUSA closes processes running from the
+  package's installed folder so its databases are not held open; locked files
+  are retried after the close, and if any file is still locked the capture fails
+  with a clear message instead of silently producing an incomplete setup. Only
+  volatile scratch folders (`AC`, `TempState`) and regenerable WebView2 browser
+  caches (`Cache`, `Code Cache`, `GPUCache`, shader and component caches) are
+  skipped; `LocalCache\EBWebView` cookies, Local Storage, IndexedDB and Service
+  Worker state are kept so restored apps keep their signed-in session;
 - captures the package's per-user registry keys (AppContainer Storage and
   SystemAppData) when **Auto-detect & capture registry keys** is enabled, and
   never touches shared protocol-handler keys under `HKCU\Software\Classes`.

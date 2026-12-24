@@ -1,6 +1,7 @@
 //! Microsoft Store (packaged app) discovery, product-id resolution and
 //! per-user package data/registry capture.
 
+use std::collections::HashSet;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,13 @@ use windows::Management::Deployment::PackageManager;
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TokenUser, PSID, TOKEN_QUERY, TOKEN_USER};
-use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
 use winreg::enums::*;
 use winreg::RegKey;
 
@@ -587,6 +594,219 @@ pub fn package_data_dir(package_family_name: &str) -> Option<PathBuf> {
     )
 }
 
+/// Normalised comparison form for Windows paths: lowercase, backslashes and
+/// without a trailing separator.
+fn normalize_process_path(raw: &str) -> String {
+    raw.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_lowercase()
+}
+
+/// True when `exe` is the package folder itself or a file below it. A sibling
+/// folder sharing the same name prefix does not match.
+fn path_is_inside(exe: &str, dir: &str) -> bool {
+    let target = normalize_process_path(dir);
+    if target.len() <= 3 {
+        return false;
+    }
+    let exe = normalize_process_path(exe);
+    if exe.is_empty() {
+        return false;
+    }
+    exe == target || exe.starts_with(&(target + "\\"))
+}
+
+fn process_image_path(pid: u32) -> Option<String> {
+    if pid == 0 || pid == 4 {
+        return None;
+    }
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buffer = vec![0u16; 32768];
+        let mut length = buffer.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+        .is_ok();
+        let _ = CloseHandle(process);
+        if !ok || length == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buffer[..length as usize]))
+    }
+}
+
+struct ProcessEntry {
+    pid: u32,
+    name: String,
+    exe: String,
+}
+
+fn process_snapshot() -> Vec<ProcessEntry> {
+    let mut out = Vec::new();
+    let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
+        return out;
+    };
+    if snapshot.is_invalid() {
+        return out;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok();
+    while has_entry {
+        let pid = entry.th32ProcessID;
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
+        let exe = process_image_path(pid).unwrap_or_default();
+        if !exe.is_empty() {
+            out.push(ProcessEntry { pid, name, exe });
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) }.is_ok();
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    out
+}
+
+fn terminate_process(pid: u32) -> bool {
+    if pid == 0 || pid == 4 {
+        return false;
+    }
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_TERMINATE, false, pid) else {
+            return false;
+        };
+        let ok = TerminateProcess(process, 1).is_ok();
+        let _ = CloseHandle(process);
+        ok
+    }
+}
+
+/// Current and captured install folders for the Store package. The captured
+/// location is enough for normal captures; the WinRT lookup also covers a
+/// package that was updated after the application list was refreshed.
+fn package_install_locations(app: &AppInfo) -> Vec<String> {
+    let mut locations: Vec<String> = Vec::new();
+    let mut add = |value: &str| {
+        let path = value.trim().trim_matches('"');
+        if !path.is_empty() && !locations.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+            locations.push(path.to_string());
+        }
+    };
+    add(&app.install_location);
+    let pfn = app.package_family_name.trim();
+    if !pfn.is_empty() {
+        if let Some(sid) = current_user_sid() {
+            if let Ok(manager) = PackageManager::new() {
+                if let Ok(packages) = manager.FindPackagesByUserSecurityIdPackageFamilyName(
+                    &HSTRING::from(sid),
+                    &HSTRING::from(pfn),
+                ) {
+                    if let Ok(iter) = packages.First() {
+                        while iter.HasCurrent().unwrap_or(false) {
+                            if let Ok(package) = iter.Current() {
+                                if let Ok(folder) = package.InstalledLocation() {
+                                    if let Ok(path) = folder.Path() {
+                                        add(&path.to_string_lossy());
+                                    }
+                                }
+                            }
+                            if !iter.MoveNext().unwrap_or(false) {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    locations
+}
+
+/// Close processes running from the Store package's installed folder before
+/// reading its per-user data. Only process handles are touched; package files
+/// in `WindowsApps` are never modified.
+fn terminate_package_processes(app: &AppInfo, log: &Log) -> usize {
+    let locations = package_install_locations(app);
+    if locations.is_empty() {
+        return 0;
+    }
+    let snapshot = process_snapshot();
+    let self_pid = std::process::id();
+    let mut closed = 0usize;
+    let mut seen: HashSet<u32> = HashSet::new();
+    for location in &locations {
+        for proc in &snapshot {
+            if proc.pid == 0 || proc.pid == 4 || proc.pid == self_pid {
+                continue;
+            }
+            if !path_is_inside(&proc.exe, location) {
+                continue;
+            }
+            if !seen.insert(proc.pid) {
+                continue;
+            }
+            if terminate_process(proc.pid) {
+                closed += 1;
+                log(&format!(
+                    "Closed running Store process {} (PID {}) before capturing package data",
+                    proc.name, proc.pid
+                ));
+            }
+        }
+    }
+    closed
+}
+
+fn is_sharing_violation(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32) | Some(33))
+}
+
+/// Copy one package file, retrying brief sharing violations while the app
+/// exits. A Store app may also be restarted by a background-task trigger, so a
+/// long lock wait closes its package processes once more.
+fn copy_package_file(app: &AppInfo, src: &Path, dst: &Path, log: &Log) -> std::io::Result<()> {
+    const ATTEMPTS: usize = 15;
+    let mut last: Option<std::io::Error> = None;
+    for attempt in 0..ATTEMPTS {
+        match fs::copy(src, dst) {
+            Ok(_) => return Ok(()),
+            Err(error) => {
+                let retryable = is_sharing_violation(&error);
+                last = Some(error);
+                if !retryable || attempt + 1 == ATTEMPTS {
+                    break;
+                }
+                if attempt == 3 || attempt == 9 {
+                    let closed = terminate_package_processes(app, log);
+                    if closed > 0 {
+                        log(&format!(
+                            "Closed {} process(es) holding {}; retrying copy",
+                            closed,
+                            src.file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("a package file")
+                        ));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    let _ = fs::remove_file(dst);
+    Err(last.unwrap_or_else(|| std::io::Error::other("copy failed")))
+}
+
 /// Copy non-volatile data from `%LOCALAPPDATA%\Packages\<PFN>` into the
 /// payload as `_pusa\appdata\Local\Packages\<PFN>`. The installer's existing
 /// appdata mapping restores it into the installing user's profile.
@@ -604,6 +824,15 @@ pub fn capture_package_data(app: &AppInfo, payload: &Path, log: &Log) -> Result<
             app.name
         ));
         return Ok(0);
+    }
+    let closed = terminate_package_processes(app, log);
+    if closed > 0 {
+        log(&format!(
+            "Closed {} running process(es) of {} so its package data is not locked.",
+            closed, app.name
+        ));
+        // Give the terminated processes a moment to release their file handles.
+        std::thread::sleep(Duration::from_millis(250));
     }
     capture_package_data_from(app, &src, payload, log)
 }
@@ -655,8 +884,8 @@ fn capture_package_data_from(
         if let Some(parent) = target.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        match fs::copy(entry.path(), &target) {
-            Ok(_) => copied += 1,
+        match copy_package_file(app, entry.path(), &target, log) {
+            Ok(()) => copied += 1,
             Err(e) => {
                 failures += 1;
                 if failures <= 10 {
@@ -676,6 +905,17 @@ fn capture_package_data_from(
         log(&format!(
             "WARNING: {} more package file(s) could not be copied.",
             failures - 10
+        ));
+    }
+    if failures > 0 {
+        let label = if app.name.trim().is_empty() {
+            pfn
+        } else {
+            app.name.as_str()
+        };
+        return Err(format!(
+            "Could not capture {} completely: {} Microsoft Store package data file(s) are still locked or unreadable. Close {} completely and capture again.",
+            label, failures, label
         ));
     }
     log(&format!(
@@ -963,5 +1203,119 @@ WhatsApp 9NKSQGP7F2NH Unknown\r\n";
         assert!(keys[1]
             .to_lowercase()
             .ends_with("systemappdata\\publisher.example_abc"));
+    }
+
+    #[test]
+    fn matches_process_paths_only_inside_the_package_folder() {
+        assert!(path_is_inside(
+            r"C:\Program Files\WindowsApps\Vendor.App_1\app\WhatsApp.Root.exe",
+            r"C:\Program Files\WindowsApps\Vendor.App_1"
+        ));
+        assert!(path_is_inside(
+            r"c:/program files/windowsapps/vendor.app_1/app.exe",
+            r"C:\Program Files\WindowsApps\Vendor.App_1\"
+        ));
+        assert!(!path_is_inside(
+            r"C:\Program Files\WindowsApps\Vendor.App_10\app.exe",
+            r"C:\Program Files\WindowsApps\Vendor.App_1"
+        ));
+        assert!(!path_is_inside(
+            r"C:\Program Files\WindowsApps\Vendor.App_1",
+            r"C:\"
+        ));
+    }
+
+    #[test]
+    fn retries_package_files_that_are_briefly_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("pusa_store_lock_retry_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let settings = src.join("Settings");
+        fs::create_dir_all(&settings).unwrap();
+        let locked_path = settings.join("settings.dat");
+        fs::write(&locked_path, b"wa-state").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(250));
+            drop(held);
+        });
+
+        let app = AppInfo {
+            name: "WhatsApp".to_string(),
+            package_family_name: "Publisher.Example_abc".to_string(),
+            is_store: true,
+            ..Default::default()
+        };
+        let payload = root.join("payload");
+        let log: Log = std::sync::Arc::new(|_| {});
+        let copied = capture_package_data_from(&app, &src, &payload, &log).unwrap();
+        release.join().unwrap();
+        assert_eq!(copied, 1);
+
+        let target = payload
+            .join("_pusa")
+            .join("appdata")
+            .join("Local")
+            .join("Packages")
+            .join("Publisher.Example_abc")
+            .join("Settings")
+            .join("settings.dat");
+        assert_eq!(fs::read(&target).unwrap(), b"wa-state");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fails_capture_when_a_package_file_stays_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("pusa_store_lock_fail_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let settings = src.join("Settings");
+        fs::create_dir_all(&settings).unwrap();
+        let locked_path = settings.join("settings.dat");
+        fs::write(&locked_path, b"wa-state").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&locked_path)
+            .unwrap();
+
+        let app = AppInfo {
+            name: "WhatsApp".to_string(),
+            package_family_name: "Publisher.Example_abc".to_string(),
+            is_store: true,
+            ..Default::default()
+        };
+        let payload = root.join("payload");
+        let log: Log = std::sync::Arc::new(|_| {});
+        let error = capture_package_data_from(&app, &src, &payload, &log)
+            .expect_err("a persistently locked file must fail the capture");
+        drop(held);
+        assert!(error.contains("still locked"), "{error}");
+        assert!(
+            error.contains("1 Microsoft Store package data file"),
+            "{error}"
+        );
+        let target = payload
+            .join("_pusa")
+            .join("appdata")
+            .join("Local")
+            .join("Packages")
+            .join("Publisher.Example_abc")
+            .join("Settings")
+            .join("settings.dat");
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1049,8 +1049,8 @@ impl PusaApp {
                                         {
                                             changed = true;
                                             theme::apply_animations(ctx, self.animations);
-                                            ctx.clear_animations();
                                             if !self.animations {
+                                                ctx.clear_animations();
                                                 self.finish_animations();
                                             }
                                         }
@@ -7572,22 +7572,16 @@ fn animated_button_with(
     let hovered =
         enabled && pointer.is_some_and(|pos| previous_rect.is_some_and(|rect| rect.contains(pos)));
     let pressed = hovered && ctx.input(|i| i.pointer.primary_down());
-    let animate = ctx.global_style().animation_time > 0.0;
+    // With animations enabled this fades over `Style::animation_time` (0.2 s);
+    // with animations disabled the zero animation time makes `animate_bool`
+    // return the target immediately.
     let hover_t = if enabled {
-        if animate {
-            ctx.animate_bool(id.with("hover_fade"), hovered)
-        } else {
-            f32::from(hovered)
-        }
+        ctx.animate_bool(id.with("hover_fade"), hovered)
     } else {
         0.0
     };
     let press_t = if enabled {
-        if animate {
-            ctx.animate_bool(id.with("press_fade"), pressed)
-        } else {
-            f32::from(pressed)
-        }
+        ctx.animate_bool(id.with("press_fade"), pressed)
     } else {
         0.0
     };

@@ -326,6 +326,7 @@ when the app opens, and switching tabs slides the new panel into place. Turning
 these transitions: the Settings panel opens and closes instantly, the log
 updates and clears without erasing or typing, list refreshes and programmatic
 scrolling jump straight to their targets, and buttons highlight without fading.
+Turning **Enable animations** back on restores every transition immediately.
 The log panel is per-tab and each tab keeps its own log buffer, so returning to a
 tab rebuilds its saved output instead of showing an empty panel or another
 tab's lines. The installed-app list

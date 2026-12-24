@@ -308,12 +308,19 @@ mod tests {
         }
 
         apply_animations(&ctx, true);
+        let default = egui::Style::default();
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             let style = ctx.style_of(theme);
-            assert_eq!(style.animation_time, 0.2, "{theme:?}");
-            assert_eq!(style.scroll_animation.points_per_second, 1000.0);
-            assert_eq!(style.scroll_animation.duration.min, 0.1);
-            assert_eq!(style.scroll_animation.duration.max, 0.3);
+            assert_eq!(style.animation_time, default.animation_time, "{theme:?}");
+            assert_eq!(
+                style.scroll_animation, default.scroll_animation,
+                "{theme:?}"
+            );
+            assert_eq!(style.animation_time, 0.2);
+            assert_eq!(
+                style.scroll_animation,
+                egui::style::ScrollAnimation::default()
+            );
         }
     }
 
@@ -322,8 +329,54 @@ mod tests {
         let ctx = egui::Context::default();
         apply_animations(&ctx, false);
         let id = egui::Id::unique("disabled_bool");
-        assert_eq!(ctx.animate_bool(id, false), 0.0);
-        assert_eq!(ctx.animate_bool(id, true), 1.0);
-        assert_eq!(ctx.animate_bool(id, false), 0.0);
+        let frame = |time: f64, value: bool| {
+            let mut result = 0.0;
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    ..Default::default()
+                },
+                |ctx| {
+                    result = ctx.animate_bool(id, value);
+                },
+            );
+            output.textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(1.0, true), 1.0);
+        assert_eq!(frame(1.1, false), 0.0);
+        assert_eq!(frame(1.2, true), 1.0);
+    }
+
+    #[test]
+    fn enabled_animation_time_fades_buttons_gradually() {
+        let ctx = egui::Context::default();
+        apply(&ctx, ThemeKind::Light);
+        apply_animations(&ctx, true);
+        let id = egui::Id::unique("enabled_bool");
+        let frame = |time: f64, value: bool| {
+            let mut result = 0.0;
+            let mut output = ctx.run_pass(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    ..Default::default()
+                },
+                |ctx| {
+                    result = ctx.animate_bool(id, value);
+                },
+            );
+            output.textures_delta.clear();
+            result
+        };
+        assert_eq!(frame(1.0, true), 1.0);
+        let first = frame(1.1, false);
+        assert!(
+            first > 0.0 && first < 1.0,
+            "expected a gradual fade, got {first}"
+        );
+        let later = frame(1.2, false);
+        assert!(later < first, "expected the fade to continue, got {later}");
     }
 }

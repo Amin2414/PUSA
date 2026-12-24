@@ -91,6 +91,11 @@ pub struct Manifest {
     /// copying application files.
     #[serde(default)]
     pub store: Option<StoreData>,
+    /// Original classic-app uninstall/update identity captured from Windows.
+    /// Setups use it to keep the app's own updater/installer aware of the
+    /// restored installation instead of creating only a `PUSA <App>` entry.
+    #[serde(default)]
+    pub app_identity: Option<AppIdentity>,
 }
 
 impl Manifest {
@@ -342,6 +347,43 @@ pub struct StoreData {
     pub version: String,
 }
 
+/// Original classic-app uninstall and App Paths registration captured from
+/// Windows. The setup merges compatible fields into this identity when it
+/// installs, so the app's own updater or installer can still recognise the
+/// installation, while PUSA keeps its managed uninstaller for cleanup.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AppIdentity {
+    /// Hive of the original Uninstall entry: `HKLM` or `HKCU`.
+    #[serde(default)]
+    pub hive: String,
+    /// Subkey below the hive, e.g.
+    /// `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{GUID}`.
+    #[serde(default)]
+    pub uninstall_path: String,
+    /// Values stored in the original Uninstall entry.
+    #[serde(default)]
+    pub uninstall_values: Vec<RegValueData>,
+    /// Hive of the original App Paths registration: `HKLM` or `HKCU`.
+    #[serde(default)]
+    pub app_paths_hive: String,
+    /// Subkey below the hive, e.g.
+    /// `SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\app.exe`.
+    #[serde(default)]
+    pub app_paths_path: String,
+    /// Executable file name the original App Paths key was registered for.
+    #[serde(default)]
+    pub app_paths_exe: String,
+    /// Values stored in the original App Paths key.
+    #[serde(default)]
+    pub app_paths_values: Vec<RegValueData>,
+}
+
+impl AppIdentity {
+    pub fn is_empty(&self) -> bool {
+        self.uninstall_path.trim().is_empty() && self.app_paths_path.trim().is_empty()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Trailer {
     pub stub_len: u64,
@@ -481,6 +523,36 @@ mod tests {
         let old: Manifest = serde_json::from_slice(legacy).unwrap();
         assert!(!old.is_store());
         assert!(old.store.is_none());
+        assert!(old.app_identity.is_none());
+
+        let identity_manifest = Manifest {
+            app_name: "Classic".to_string(),
+            app_identity: Some(AppIdentity {
+                hive: "HKLM".to_string(),
+                uninstall_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Classic"
+                    .to_string(),
+                uninstall_values: vec![RegValueData {
+                    name: "DisplayVersion".to_string(),
+                    value: RegValueKind::Sz("3.2.1".to_string()),
+                }],
+                app_paths_hive: "HKLM".to_string(),
+                app_paths_path: r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\classic.exe"
+                    .to_string(),
+                app_paths_exe: "classic.exe".to_string(),
+                app_paths_values: vec![RegValueData {
+                    name: "Path".to_string(),
+                    value: RegValueKind::Sz(r"C:\Program Files\Classic".to_string()),
+                }],
+            }),
+            ..Default::default()
+        };
+        let identity_json = serde_json::to_vec(&identity_manifest).unwrap();
+        let parsed_identity: Manifest = serde_json::from_slice(&identity_json).unwrap();
+        let identity = parsed_identity.app_identity.expect("app identity missing");
+        assert_eq!(identity.hive, "HKLM");
+        assert_eq!(identity.app_paths_exe, "classic.exe");
+        assert_eq!(identity.uninstall_values.len(), 1);
+        assert_eq!(identity.app_paths_values.len(), 1);
     }
 
     #[test]

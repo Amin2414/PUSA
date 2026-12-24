@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod envvars;
+mod existing;
 mod firewall;
 mod msi;
 mod registry;
@@ -125,6 +126,12 @@ fn run() -> i32 {
     ));
 
     let silent = silent_setup(&args);
+    let data_only = args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--data-only") || a.eq_ignore_ascii_case("/DataOnly"));
+    let allow_downgrade = args.iter().any(|a| {
+        a.eq_ignore_ascii_case("--allow-downgrade") || a.eq_ignore_ascii_case("/AllowDowngrade")
+    });
     let relaunch = args.iter().any(|a| a == "--relaunch");
     let dir_arg = args.iter().find_map(|a| {
         a.strip_prefix("/D=")
@@ -133,19 +140,33 @@ fn run() -> i32 {
     });
     let already_elevated = args.iter().any(|a| a == "--elevated");
     trace::log(&format!(
-        "run: {} setup, {} folder, {}",
+        "run: {} setup, {} folder, {}, {}{}",
         if silent { "silent" } else { "interactive" },
         dir_arg.clone().unwrap_or_else(|| "<default>".to_string()),
         if already_elevated {
             "already elevated"
         } else {
             "not elevated"
+        },
+        if data_only { "data-only, " } else { "" },
+        if allow_downgrade {
+            "downgrade allowed"
+        } else {
+            "downgrades refused"
         }
     ));
 
+    if data_only && manifest.mode != InstallMode::Install {
+        report(
+            silent,
+            "Data-only mode can only be used with an install setup, not an uninstaller.",
+        );
+        return 1;
+    }
+
     ui::com_init();
 
-    if manifest.admin && !util::is_elevated() {
+    if manifest.admin && !data_only && !util::is_elevated() {
         if already_elevated {
             report(
                 silent,
@@ -163,6 +184,9 @@ fn run() -> i32 {
     }
 
     let result = match manifest.mode {
+        InstallMode::Install if data_only => {
+            install_data_only(&manifest, zip_bytes, silent, dir_arg)
+        }
         InstallMode::Install => install(
             &manifest,
             zip_bytes,
@@ -170,6 +194,7 @@ fn run() -> i32 {
             dir_arg,
             already_elevated,
             relaunch,
+            allow_downgrade,
         ),
         InstallMode::Uninstall => uninstall(&manifest, silent, already_elevated),
     };
@@ -248,6 +273,7 @@ fn install(
     dir_arg: Option<String>,
     already_elevated: bool,
     relaunch: bool,
+    allow_downgrade: bool,
 ) -> Result<(), String> {
     let store_mode = manifest.store.is_some();
     let explicit_dir = dir_arg
@@ -333,6 +359,96 @@ fn install(
         ));
     }
 
+    // Earlier we checked only for PUSA's own Uninstall.exe marker. The
+    // application may instead be installed officially (or by a previous PUSA
+    // version using the original identity). Detect it through Windows'
+    // Uninstall/App Paths registration before touching any files: a second
+    // copy in another folder would conflict with its updater, and restoring an
+    // older capture over a newer installation would silently downgrade it.
+    let mut overwrite_existing = dir.join("Uninstall.exe").is_file();
+    if !store_mode && manifest.msi.is_none() {
+        if let Some(found) = existing::find_existing_install(manifest) {
+            let target_has_app = !manifest.exe_rel.trim().is_empty()
+                && dir
+                    .join(manifest.exe_rel.trim().replace('/', "\\"))
+                    .is_file();
+            let existing_dir = found.install_dir.as_ref();
+            let existing_dir_is_dir = existing_dir.map_or(false, |folder| folder.is_dir());
+            let same_folder = existing_dir.map_or(false, |folder| {
+                existing_dir_is_dir && util::same_dir(folder, &dir)
+            }) || (existing_dir.is_none() && target_has_app);
+            if same_folder {
+                overwrite_existing = true;
+                if let Some(std::cmp::Ordering::Less) =
+                    existing::compare_versions(&manifest.version, &found.version)
+                {
+                    let text = format!(
+                        "{} {} is already installed in this folder, which is newer than the version in this setup ({}).\n\nRestoring the older version can downgrade the application and damage its data.\n\nRun the setup with --allow-downgrade (or /AllowDowngrade) to restore the older version anyway.",
+                        found.display_name, found.version, manifest.version
+                    );
+                    if allow_downgrade {
+                        trace::log(&format!(
+                            "downgrade allowed by command line: {} {} -> {}",
+                            found.display_name, found.version, manifest.version
+                        ));
+                    } else if silent {
+                        trace::log(&format!(
+                            "refused downgrade in silent mode: {} {} -> {}",
+                            found.display_name, found.version, manifest.version
+                        ));
+                        return Err(text);
+                    } else {
+                        trace::log(&format!(
+                            "interactive downgrade confirmation: {} {} -> {}",
+                            found.display_name, found.version, manifest.version
+                        ));
+                        let question = format!(
+                            "{}\n\nRestore the older version anyway? The recommended answer is No.",
+                            text.replace(
+                                "\n\nRun the setup with --allow-downgrade (or /AllowDowngrade) to restore the older version anyway.",
+                                ""
+                            )
+                        );
+                        if !ui::confirm_default_no(&question) {
+                            trace::log("downgrade declined by the user");
+                            return Ok(());
+                        }
+                    }
+                }
+            } else if let Some(folder) = existing_dir {
+                if existing_dir_is_dir {
+                    let text = format!(
+                        "{} is already installed in a different folder:\n{}\n\nThis setup would restore it to:\n{}\n\nPUSA will not create a second copy or take over the other installation's uninstall/update registration. Uninstall or move the existing installation first, or restore it to the folder shown above.",
+                        found.display_name,
+                        folder.display(),
+                        dir.display()
+                    );
+                    trace::log(&format!(
+                        "existing installation conflict: installed at {}, requested {}",
+                        folder.display(),
+                        dir.display()
+                    ));
+                    return Err(text);
+                }
+                trace::log(&format!(
+                    "ignoring stale uninstall registration for {} (folder no longer exists: {})",
+                    found.display_name,
+                    folder.display()
+                ));
+            } else if !target_has_app {
+                let text = format!(
+                    "An existing installation of {} was found, but its install folder could not be determined.\n\nPUSA will not create a second copy or overwrite its uninstall/update registration. Uninstall the existing installation first, or reinstall it in the folder where you want to restore it.",
+                    found.display_name
+                );
+                trace::log(&format!(
+                    "existing installation conflict: folder unknown for {}",
+                    found.display_name
+                ));
+                return Err(text);
+            }
+        }
+    }
+
     let progress = ui::Progress::start(&manifest.app_name, silent);
     if let Some(store) = &manifest.store {
         store::install_store(manifest, store, silent, &progress)?;
@@ -347,7 +463,7 @@ fn install(
     // (and its helpers) so the new files can replace the old ones. PUSA's own
     // updater launches this setup and then exits, but a user can also run the
     // new setup manually while the old version is still open.
-    if dir.join("Uninstall.exe").is_file() {
+    if overwrite_existing {
         trace::log("existing installation found; closing running processes");
         progress.set_line("Closing the running application...");
         util::terminate_processes_in(&dir);
@@ -437,6 +553,106 @@ fn install(
                 dir.display()
             ));
         }
+    }
+    Ok(())
+}
+
+/// Restore captured AppData and per-user settings over an already-installed
+/// classic application without touching program files, shortcuts, services,
+/// tasks, firewall rules, environment variables or uninstall/update entries.
+/// Runs without administrator rights, so it never triggers an elevation
+/// prompt even when the captured setup normally asks for one.
+fn install_data_only(
+    manifest: &Manifest,
+    zip_bytes: &[u8],
+    silent: bool,
+    dir_arg: Option<String>,
+) -> Result<(), String> {
+    if manifest.store.is_some() {
+        return Err(
+            "Data-only mode is only for classic desktop programs. Microsoft Store setups already restore only captured app data and user settings."
+                .to_string(),
+        );
+    }
+    if manifest.msi.is_some() {
+        return Err(
+            "Data-only mode is not available for Windows Installer packages. Install the official program first; setups built from its cached MSI reinstall it directly."
+                .to_string(),
+        );
+    }
+    let found = existing::find_existing_install(manifest).ok_or_else(|| {
+        format!(
+            "No existing installation of {} was found.\n\nData-only mode restores captured data over an installed program and does not install program files. Install the official application first.",
+            manifest.app_name
+        )
+    })?;
+    let install_dir = found
+        .install_dir
+        .clone()
+        .filter(|folder| folder.is_dir())
+        .ok_or_else(|| {
+            format!(
+                "An existing installation of {} was found, but its install folder could not be determined or no longer exists.\n\nData-only mode only restores data and will not install program files.",
+                manifest.app_name
+            )
+        })?;
+    if let Some(explicit) = dir_arg {
+        let requested = PathBuf::from(explicit);
+        if !util::same_dir(&requested, &install_dir) {
+            return Err(format!(
+                "Data-only mode restores data into the existing installation at:\n{}\n\nIt will not install program files into:\n{}",
+                install_dir.display(),
+                requested.display()
+            ));
+        }
+    }
+    trace::log(&format!(
+        "data-only restore into existing installation {} ({})",
+        install_dir.display(),
+        found.display_name
+    ));
+
+    if !silent {
+        let question = format!(
+            "Restore captured app data and per-user settings for {}?\n\nExisting installation:\n{}\n\nProgram files, shortcuts, services and the app's uninstall/update registration are left unchanged.",
+            manifest.app_name,
+            install_dir.display()
+        );
+        if !ui::confirm_default_no(&question) {
+            trace::log("data-only restore cancelled by the user");
+            return Ok(());
+        }
+    }
+
+    let progress =
+        ui::Progress::start(&format!("Restoring data for {}", manifest.app_name), silent);
+    progress.set_line("Closing running processes...");
+    util::terminate_processes_in(&install_dir);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+
+    progress.set_line("Restoring captured AppData...");
+    let data_files = extract_data_only(zip_bytes, &progress)?;
+
+    progress.set_line("Restoring per-user registry settings...");
+    let original_dir = manifest.default_install_dir();
+    let applied_keys = registry::apply_per_user(&manifest.reg_keys, &install_dir, &original_dir)?;
+    progress.finish();
+    trace::log(&format!(
+        "data-only restore complete: {} AppData file(s), {} registry key(s); program files and uninstall entry untouched",
+        data_files, applied_keys
+    ));
+    if data_files == 0 && applied_keys == 0 {
+        return Err(
+            "This setup contains no captured AppData or per-user registry settings to restore."
+                .to_string(),
+        );
+    }
+    if !silent {
+        ui::info(&format!(
+            "Restored captured app data and per-user settings for {}.\n\nExisting installation left unchanged:\n{}",
+            manifest.app_name,
+            install_dir.display()
+        ));
     }
     Ok(())
 }
@@ -647,6 +863,56 @@ fn extract_zip(zip_bytes: &[u8], dir: &Path, progress: &ui::Progress) -> Result<
         ));
     }
     Ok(())
+}
+
+/// Extract only `_pusa/appdata/...` entries into the current user's profile.
+/// Used by data-only restores: program files and every other payload entry
+/// (services, drivers, tasks, scripts, ...) are deliberately skipped.
+fn extract_data_only(zip_bytes: &[u8], progress: &ui::Progress) -> Result<u64, String> {
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("Cannot read embedded payload: {}", e))?;
+    let total = archive.len() as u64;
+    progress.set_total(total);
+    let mut files = 0u64;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| format!("Payload entry {} unreadable: {}", i, e))?;
+        let rel = entry
+            .enclosed_name()
+            .ok_or_else(|| format!("Illegal payload path: {}", entry.name()))?;
+        if let Some((kind, rest)) = appdata_parts(&rel) {
+            if let Some(target) = appdata_target(&kind, &rest) {
+                if entry.is_dir() {
+                    util::create_dir_all(&target)?;
+                } else {
+                    if let Some(parent) = target.parent() {
+                        util::create_dir_all(parent)?;
+                    }
+                    let mut file = fs::File::create(&target)
+                        .map_err(|e| format!("Cannot create {}: {}", target.display(), e))?;
+                    std::io::copy(&mut entry, &mut file)
+                        .map_err(|e| format!("Cannot write {}: {}", target.display(), e))?;
+                    let _ = file.flush();
+                    files += 1;
+                }
+            } else {
+                trace::log(&format!(
+                    "data-only: skipping AppData entry {} (profile folder not available)",
+                    rel.display()
+                ));
+            }
+        }
+        progress.set_done(i as u64 + 1, total);
+    }
+    if files > 0 {
+        trace::log(&format!(
+            "data-only: restored {} AppData file(s) into the user profile",
+            files
+        ));
+    }
+    Ok(files)
 }
 
 fn is_internal_pusa_dir(rel: &Path) -> bool {

@@ -45,6 +45,8 @@ pub struct SetupOptions {
     pub msi: Option<MsiProduct>,
     /// Microsoft Store package metadata for Store captures.
     pub store: Option<pusa_shared::StoreData>,
+    /// Original uninstall/App Paths identity captured from Windows.
+    pub app_identity: Option<pusa_shared::AppIdentity>,
 }
 
 pub fn stub_bytes() -> &'static [u8] {
@@ -283,6 +285,7 @@ fn manifest_from(opts: &SetupOptions, admin: bool) -> Manifest {
         env,
         msi,
         store: opts.store.clone(),
+        app_identity: opts.app_identity.clone(),
     }
 }
 
@@ -402,7 +405,13 @@ fn needs_admin(opts: &SetupOptions) -> bool {
     {
         return true;
     }
-    opts.reg_keys.iter().any(|k| k.root == RegRoot::Hklm)
+    if opts.reg_keys.iter().any(|k| k.root == RegRoot::Hklm) {
+        return true;
+    }
+    opts.app_identity.as_ref().map_or(false, |identity| {
+        identity.hive.eq_ignore_ascii_case("HKLM")
+            || identity.app_paths_hive.eq_ignore_ascii_case("HKLM")
+    })
 }
 
 /// Replace the stub's default icon with the grayscale PUSA icon. Every

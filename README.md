@@ -249,6 +249,40 @@ re-launches the setup elevated so the default works for per-user packages too.
 Silent installs without `/D` use the recorded default directory, so unattended
 restores keep the original path.
 
+Before changing any files, the setup checks Windows' Uninstall entries and App
+Paths registrations for an existing installation:
+
+- If the application is installed in the same folder, the setup closes its
+  running processes and updates the files in place.
+- If it is installed in a different folder, the setup refuses to create a
+  second copy that would compete for the same updater/uninstall identity. The
+  error names both folders; uninstall or move the existing installation, or
+  restore to its current folder. Silent mode fails with that message and a
+  non-zero exit code.
+- If the existing installation is newer than the captured version, restoring
+  the older files is refused as a downgrade. Silent installs need
+  `--allow-downgrade` (or `/AllowDowngrade`) to proceed; interactive installs
+  show a warning whose default button is **No**.
+
+Classic captures also record the application's original Uninstall key and App
+Paths values in the manifest. The setup reuses that key and executable identity
+and merges compatible official metadata (for example help/update URLs) with
+PUSA's own uninstaller, so the application's installer and updater still
+recognise the restored copy. A `PUSAUninstaller` marker lets maintenance refresh
+these identity-named entries, and the generated uninstaller removes them again.
+
+**Data-only restore** is available with `--data-only` or `/DataOnly` for a
+classic setup whose application is already installed (for example after an
+official update). It never requests administrator rights and never modifies
+program files, shortcuts, services, drivers, scheduled tasks, firewall rules,
+environment variables or the Uninstall/App Paths registration. It restores only
+captured `_pusa/appdata` files into the current user's profile and per-user HKCU
+settings that are actual application data (skipping `Software\Classes`,
+`App Paths`, Explorer integration, Uninstall entries and machine-wide HKLM
+keys). It writes no PUSA uninstaller or Apps & features entry. MSI and Microsoft
+Store setups keep their normal exact-install/Store flows; Store setups already
+restore only captured user data and registry settings.
+
 Every run appends its steps to `%TEMP%\PUSA_Setup.log` (setup header, payload
 sizes, chosen folder and one line per install stage) and any failure is both
 logged and shown in a message box; an unexpected crash also writes the panic
@@ -685,6 +719,14 @@ cargo test
 - `restores_captured_appdata_into_the_user_profile` builds a setup with
   `_pusa/appdata` payload entries and verifies they land in Roaming, Local and
   LocalLow, stay out of the install folder and survive uninstall.
+- `data_only_restores_appdata_and_user_settings_without_touching_install`
+  verifies `/DataOnly` restores captured AppData and HKCU settings over an
+  existing official installation without elevation, program-file changes, OS
+  integration, machine registry writes or a new uninstall entry.
+- `setup_refuses_existing_install_in_a_different_folder` and
+  `downgrade_is_refused_by_default_and_allowed_with_flag` cover update-folder
+  conflicts, default downgrade refusal, the explicit override, original
+  uninstall/App Paths identity merging and cleanup.
 - `backup_roundtrip_restores_an_application_offline` captures a throwaway app
   into a `.psbu`, deletes the source, restores it from the backup alone
   and uninstalls it again.

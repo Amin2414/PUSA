@@ -1917,6 +1917,142 @@ pub fn candidate_registry_keys(app_info: &AppInfo) -> Vec<String> {
     keys
 }
 
+/// Read every value of an existing registry key as serialisable manifest data.
+/// Returns `None` when the key does not exist.
+fn read_identity_values(hk: HKEY, path: &str) -> Option<Vec<RegValueData>> {
+    let key = open_key(hk, path)?;
+    let mut values: Vec<RegValueData> = key
+        .enum_values()
+        .flatten()
+        .filter_map(|(name, rv)| {
+            // Uninstall entries only carry small metadata strings/dwords. Skip
+            // unexpectedly large blobs instead of bloating every setup.
+            if rv.bytes.len() > 256 * 1024 {
+                return None;
+            }
+            Some(RegValueData {
+                name,
+                value: value_kind(&rv),
+            })
+        })
+        .collect();
+    values.sort_by(|a, b| a.name.cmp(&b.name));
+    Some(values)
+}
+
+fn split_hive_path(full: &str) -> Option<(String, String)> {
+    let text = full.trim().trim_start_matches('\\');
+    let (hive, rest) = text.split_once('\\')?;
+    let hive = hive.to_ascii_uppercase();
+    if hive != "HKLM" && hive != "HKCU" {
+        return None;
+    }
+    let path = rest.trim_start_matches('\\').trim_end_matches('\\');
+    if path.is_empty() {
+        return None;
+    }
+    Some((hive, path.to_string()))
+}
+
+fn identity_hive_key(hive: &str) -> Option<HKEY> {
+    if hive.eq_ignore_ascii_case("HKLM") {
+        Some(HKEY_LOCAL_MACHINE)
+    } else if hive.eq_ignore_ascii_case("HKCU") {
+        Some(HKEY_CURRENT_USER)
+    } else {
+        None
+    }
+}
+
+/// Capture the original classic application's uninstall and App Paths metadata
+/// so the built setup can preserve the app's update identity.
+fn capture_app_identity(
+    app_info: &AppInfo,
+    main_exe: Option<&str>,
+    log: &Log,
+) -> Option<pusa_shared::AppIdentity> {
+    if app_info.is_store {
+        return None;
+    }
+    let mut identity = pusa_shared::AppIdentity::default();
+
+    let uninstall_target = if !app_info.reg_path.trim().is_empty() {
+        split_hive_path(&app_info.reg_path)
+    } else if !app_info.uninstall_key.trim().is_empty() {
+        let hive = app_info.hive.trim().to_ascii_uppercase();
+        if hive == "HKLM" || hive == "HKCU" {
+            Some((
+                hive,
+                format!(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{}",
+                    app_info.uninstall_key.trim()
+                ),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if let Some((hive, path)) = uninstall_target {
+        if let Some(hk) = identity_hive_key(&hive) {
+            if let Some(values) = read_identity_values(hk, &path) {
+                identity.hive = hive;
+                identity.uninstall_path = path;
+                identity.uninstall_values = values;
+            }
+        }
+    }
+
+    let exe_name = main_exe
+        .and_then(|exe| Path::new(exe).file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !exe_name.trim().is_empty() {
+        for (hive, hk, base) in [
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            ),
+            (
+                "HKLM",
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths",
+            ),
+            (
+                "HKCU",
+                HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+            ),
+        ] {
+            let path = format!(r"{}\{}", base, exe_name);
+            if let Some(values) = read_identity_values(hk, &path) {
+                identity.app_paths_hive = hive.to_string();
+                identity.app_paths_path = path;
+                identity.app_paths_exe = exe_name.clone();
+                identity.app_paths_values = values;
+                break;
+            }
+        }
+    }
+
+    if identity.is_empty() {
+        return None;
+    }
+    log(&format!(
+        "Captured original uninstall/update identity: {} ({} uninstall value(s), {} App Paths value(s))",
+        if identity.uninstall_path.is_empty() {
+            identity.app_paths_path.as_str()
+        } else {
+            identity.uninstall_path.as_str()
+        },
+        identity.uninstall_values.len(),
+        identity.app_paths_values.len()
+    ));
+    Some(identity)
+}
+
 pub fn key_exists(full_path: &str) -> bool {
     let roots: [(&str, HKEY); 4] = [
         ("HKLM", HKEY_LOCAL_MACHINE),
@@ -2485,6 +2621,7 @@ fn capture_app_inner(
             None
         }
     });
+    let app_identity = capture_app_identity(app_info, main_exe.as_deref(), log);
 
     if include_appdata {
         let roots = appdata_roots();
@@ -2722,6 +2859,7 @@ fn capture_app_inner(
         env: env_vars,
         msi: None,
         store: store_data,
+        app_identity,
     };
     progress::check()?;
     progress::scope("Packing files into the setup", 0.88, 0.11, || {
@@ -3045,5 +3183,86 @@ mod tests {
         assert_eq!(included.len(), 2);
         assert!(root.join(&uncertain.info.file).is_file());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn captures_original_uninstall_and_app_paths_identity() {
+        let pid = std::process::id();
+        let base = format!(r"Software\PusaCaptureIdentityTest{pid}");
+        let uninstall_path = format!(r"{}\Uninstall\TestApp", base);
+        let exe_name = format!("PusaIdentityTest{pid}.exe");
+        let app_paths_path = format!(
+            r"Software\Microsoft\Windows\CurrentVersion\App Paths\{}",
+            exe_name
+        );
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let (uninstall_key, _) = hkcu.create_subkey(&uninstall_path).unwrap();
+        uninstall_key
+            .set_value("DisplayName", &"Pusa Identity Test")
+            .unwrap();
+        uninstall_key
+            .set_value("DisplayVersion", &"7.8.9.0")
+            .unwrap();
+        uninstall_key
+            .set_value("URLInfoAbout", &"https://identity.example/about")
+            .unwrap();
+        drop(uninstall_key);
+        let (app_paths_key, _) = hkcu.create_subkey(&app_paths_path).unwrap();
+        let main_exe = format!(r"C:\Test Apps\{}", exe_name);
+        app_paths_key.set_value("", &main_exe).unwrap();
+        app_paths_key.set_value("Path", &r"C:\Test Apps").unwrap();
+        drop(app_paths_key);
+
+        let info = AppInfo {
+            name: "Pusa Identity Test".to_string(),
+            hive: "HKCU".to_string(),
+            uninstall_key: "Fake".to_string(),
+            reg_path: format!("HKCU\\{}", uninstall_path),
+            ..Default::default()
+        };
+        let log: Log = std::sync::Arc::new(|_| {});
+        let identity = capture_app_identity(&info, Some(&main_exe), &log)
+            .expect("original identity was not captured");
+        assert_eq!(identity.hive, "HKCU");
+        assert_eq!(identity.uninstall_path, uninstall_path);
+        let version = identity
+            .uninstall_values
+            .iter()
+            .find(|value| value.name == "DisplayVersion")
+            .expect("DisplayVersion missing from identity");
+        assert!(matches!(&version.value, RegValueKind::Sz(v) if v == "7.8.9.0"));
+        let about = identity
+            .uninstall_values
+            .iter()
+            .find(|value| value.name == "URLInfoAbout")
+            .expect("URLInfoAbout missing from identity");
+        assert!(
+            matches!(&about.value, RegValueKind::Sz(v) if v == "https://identity.example/about")
+        );
+
+        assert_eq!(identity.app_paths_hive, "HKCU");
+        assert!(
+            identity
+                .app_paths_path
+                .eq_ignore_ascii_case(&app_paths_path),
+            "captured App Paths path {} did not match {}",
+            identity.app_paths_path,
+            app_paths_path
+        );
+        assert_eq!(identity.app_paths_exe, exe_name);
+        let path_value = identity
+            .app_paths_values
+            .iter()
+            .find(|value| value.name == "Path")
+            .expect("App Paths Path value missing");
+        assert!(matches!(&path_value.value, RegValueKind::Sz(v) if v == r"C:\Test Apps"));
+        assert!(identity
+            .app_paths_values
+            .iter()
+            .any(|value| value.name.is_empty()
+                && matches!(&value.value, RegValueKind::Sz(v) if v == &main_exe)));
+
+        let _ = hkcu.delete_subkey_all(&app_paths_path);
+        let _ = hkcu.delete_subkey_all(&base);
     }
 }

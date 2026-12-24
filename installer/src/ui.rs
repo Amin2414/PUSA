@@ -14,9 +14,9 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DialogBoxIndirectParamW, EndDialog, MessageBoxW, SendMessageW, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
-    DLGTEMPLATE, DS_CENTER, DS_MODALFRAME, DS_SETFONT, IDCANCEL, IDOK, IDYES, MB_ICONERROR,
-    MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK, MB_YESNO, WM_CLOSE, WM_COMMAND, WM_INITDIALOG,
-    WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    DLGTEMPLATE, DS_CENTER, DS_MODALFRAME, DS_SETFONT, IDCANCEL, IDOK, IDYES, MB_DEFBUTTON2,
+    MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_OK, MB_YESNO, WM_CLOSE,
+    WM_COMMAND, WM_INITDIALOG, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 const CLSID_PROGRESS_DIALOG: windows::core::GUID =
@@ -60,6 +60,16 @@ pub fn error(text: &str) {
 
 pub fn confirm(text: &str) -> bool {
     message(text, "PUSA Setup", MB_YESNO | MB_ICONQUESTION) == IDYES.0
+}
+
+/// Confirmation whose default button is No, for risky choices such as
+/// restoring an older version over a newer installation.
+pub fn confirm_default_no(text: &str) -> bool {
+    message(
+        text,
+        "PUSA Setup",
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+    ) == IDYES.0
 }
 
 /// Result of the install-location confirmation dialog.

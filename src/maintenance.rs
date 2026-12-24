@@ -46,19 +46,27 @@ pub fn refresh_uninstallers(log: &Log) -> usize {
             continue;
         };
         for key_name in uninstall.enum_keys().flatten() {
-            if !key_name.to_lowercase().starts_with("pusa ") {
-                continue;
-            }
             let Ok(key) = uninstall.open_subkey(&key_name) else {
                 continue;
             };
+            let marked = key
+                .get_value::<u32, _>("PUSAUninstaller")
+                .map(|value| value == 1)
+                .unwrap_or(false);
+            if !key_name.to_lowercase().starts_with("pusa ") && !marked {
+                continue;
+            }
             let Ok(command) = key.get_value::<String, _>("UninstallString") else {
                 continue;
             };
             let Some(exe) = uninstall_path(&command) else {
                 continue;
             };
-            let display = key_name.strip_prefix("PUSA ").unwrap_or(&key_name);
+            let display = key
+                .get_value::<String, _>("DisplayName")
+                .ok()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| key_name.clone());
             match refresh_one(&exe) {
                 Ok(true) => {
                     repaired += 1;

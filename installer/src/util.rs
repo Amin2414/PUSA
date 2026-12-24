@@ -43,7 +43,7 @@ pub fn is_elevated() -> bool {
 /// captured from a per-user folder, so the generated uninstaller must request
 /// elevation as well instead of silently failing to delete its own files.
 pub fn needs_admin(dir: &Path) -> bool {
-    let target = normalise(dir);
+    let target = normalised_path(dir);
     if target.is_empty() {
         return false;
     }
@@ -57,13 +57,13 @@ pub fn needs_admin(dir: &Path) -> bool {
         "ProgramData",
     ] {
         if let Ok(value) = std::env::var(name) {
-            if inside(&normalise(Path::new(&value))) {
+            if inside(&normalised_path(Path::new(&value))) {
                 return true;
             }
         }
     }
     if let Ok(windir) = std::env::var("SystemRoot") {
-        if inside(&normalise(Path::new(&windir))) {
+        if inside(&normalised_path(Path::new(&windir))) {
             return true;
         }
     }
@@ -174,11 +174,25 @@ pub fn delete_self_later(path: &Path) {
 
 /// Normalise a path for comparison: absolute, lowercase, without a trailing
 /// separator or the `\\?\` verbatim prefix.
-fn normalise(path: &Path) -> String {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+pub fn normalised_path(path: &Path) -> String {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| {
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .and_then(|parent| fs::canonicalize(parent).ok());
+        match (parent, path.file_name()) {
+            (Some(parent), Some(name)) => parent.join(name),
+            _ => path.to_path_buf(),
+        }
+    });
     let text = canonical.to_string_lossy();
     let text = text.strip_prefix("\\\\?\\").unwrap_or(&text);
     text.trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+pub fn same_dir(left: &Path, right: &Path) -> bool {
+    let a = normalised_path(left);
+    !a.is_empty() && a == normalised_path(right)
 }
 
 /// True when `dir` is one of the places Windows owns (a drive root, a user
@@ -194,7 +208,7 @@ pub fn is_protected_dir(dir: &Path) -> bool {
         return true;
     }
 
-    let target = normalise(dir);
+    let target = normalised_path(dir);
     if target.is_empty() {
         return true;
     }
@@ -224,7 +238,7 @@ pub fn is_protected_dir(dir: &Path) -> bool {
     ];
     for name in vars {
         if let Ok(value) = std::env::var(name) {
-            if same_or_parent(&normalise(Path::new(&value))) {
+            if same_or_parent(&normalised_path(Path::new(&value))) {
                 return true;
             }
         }
@@ -252,14 +266,14 @@ pub fn is_protected_dir(dir: &Path) -> bool {
         }
     }
     for path in known {
-        if same_or_parent(&normalise(&path)) {
+        if same_or_parent(&normalised_path(&path)) {
             return true;
         }
     }
 
     // Anything inside the Windows directory is off-limits too.
     if let Ok(windir) = std::env::var("SystemRoot") {
-        let windir = normalise(Path::new(&windir));
+        let windir = normalised_path(Path::new(&windir));
         if !windir.is_empty() && (target == windir || target.starts_with(&(windir.clone() + "\\")))
         {
             return true;
@@ -285,7 +299,7 @@ pub fn terminate_processes_in(dir: &Path) {
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
 
-    let target = normalise(dir);
+    let target = normalised_path(dir);
     if target.is_empty() {
         return;
     }
@@ -323,7 +337,7 @@ pub fn terminate_processes_in(dir: &Path) {
                 }
                 .is_ok()
                 {
-                    let exe = normalise(Path::new(&String::from_utf16_lossy(
+                    let exe = normalised_path(Path::new(&String::from_utf16_lossy(
                         &buffer[..length as usize],
                     )));
                     if !exe.is_empty()

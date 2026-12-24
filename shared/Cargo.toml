@@ -1,6 +1,6 @@
 [package]
 name = "pusa-shared"
-version = "0.3.32"
+version = "0.3.33"
 edition = "2021"
 description = "Shared installer manifest types for PUSA"
 license = "MIT"

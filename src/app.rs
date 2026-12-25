@@ -105,6 +105,66 @@ enum TraceFilter {
     Installed,
 }
 
+impl TraceFilter {
+    /// Display order of the radio buttons, used to pick the slide direction
+    /// when the filter changes.
+    fn order(self) -> usize {
+        match self {
+            Self::Leftovers => 0,
+            Self::Installed => 1,
+            Self::All => 2,
+        }
+    }
+}
+
+/// Fade-and-slide transition for switching between inner tabs or filters.
+/// Mirrors the main tab transition; with animations disabled it resolves
+/// immediately.
+#[derive(Clone, Copy, Debug)]
+struct SwapAnim {
+    start: Option<f64>,
+    dir: f32,
+}
+
+impl SwapAnim {
+    const IDLE: Self = Self {
+        start: None,
+        dir: 1.0,
+    };
+
+    fn trigger(&mut self, animations: bool, now: f64, dir: f32) {
+        if animations {
+            self.start = Some(now);
+            self.dir = dir;
+        } else {
+            self.start = None;
+        }
+    }
+
+    fn finish(&mut self) {
+        self.start = None;
+    }
+
+    /// Opacity and slide offset for the entering pane.
+    fn sample(&mut self, ctx: &egui::Context, animations: bool, now: f64) -> (f32, egui::Vec2) {
+        if !animations {
+            self.start = None;
+            return (1.0, egui::Vec2::ZERO);
+        }
+        let Some(start) = self.start else {
+            return (1.0, egui::Vec2::ZERO);
+        };
+        let t = (((now - start) / TAB_ANIM_SECS) as f32).clamp(0.0, 1.0);
+        if t >= 1.0 {
+            self.start = None;
+            return (1.0, egui::Vec2::ZERO);
+        }
+        ctx.request_repaint();
+        let eased = ease_out_cubic(t);
+        (eased, egui::vec2((1.0 - eased) * 18.0 * self.dir, 0.0))
+    }
+}
+
 /// One of the six workflow features. Tabs can be reordered, hidden and sorted
 /// by use, so the UI works with feature identities rather than fixed indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -330,6 +390,12 @@ pub struct PusaApp {
     prot_inspect_report: Option<protection::InspectionReport>,
     tab_anim_start: Option<f64>,
     tab_anim_dir: f32,
+    /// Inner tab transitions: Capture vs Backup, the capture app filter,
+    /// the backup scope selector and the leftovers filter.
+    capture_subtab_anim: SwapAnim,
+    capture_filter_anim: SwapAnim,
+    backup_scope_anim: SwapAnim,
+    leftover_filter_anim: SwapAnim,
     opened_at: Option<f64>,
     // Tab 1
     t1_in: String,
@@ -660,6 +726,10 @@ impl PusaApp {
             prot_inspect_report: None,
             tab_anim_start: None,
             tab_anim_dir: 1.0,
+            capture_subtab_anim: SwapAnim::IDLE,
+            capture_filter_anim: SwapAnim::IDLE,
+            backup_scope_anim: SwapAnim::IDLE,
+            leftover_filter_anim: SwapAnim::IDLE,
             opened_at: None,
             t1_in: String::new(),
             t1_app: String::new(),
@@ -907,6 +977,7 @@ impl PusaApp {
             .insert(HintKey::SettingsButton, response.rect);
         if response.clicked() {
             self.settings_open = !self.settings_open;
+            ui.ctx().request_repaint();
         }
     }
 
@@ -917,10 +988,11 @@ impl PusaApp {
     /// animations off both opening and closing are instant.
     fn settings_window(&mut self, ctx: &egui::Context) {
         let open = if self.animations {
-            ctx.animate_bool_with_time(
+            ctx.animate_bool_with_time_and_easing(
                 egui::Id::unique("settings_panel_fade"),
                 self.settings_open,
-                0.16,
+                SETTINGS_ANIM_SECS,
+                egui::emath::easing::cubic_in_out,
             )
         } else if self.settings_open {
             1.0
@@ -937,6 +1009,7 @@ impl PusaApp {
         let mut tabs_changed = false;
         let area = egui::Area::new(egui::Id::unique("settings_area"))
             .order(egui::Order::Foreground)
+            .fade_in(false)
             .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 64.0))
             .show(ctx, |ui| {
                 let window_fill = ui.visuals().window_fill;
@@ -1343,6 +1416,9 @@ impl PusaApp {
         }
         if close {
             self.settings_open = false;
+            // Start the fade-out continuation on the next frame immediately;
+            // waiting for unrelated input would make closing stutter.
+            ctx.request_repaint();
         }
         if changed {
             self.save_settings();
@@ -1446,6 +1522,10 @@ impl PusaApp {
     fn finish_animations(&mut self) {
         self.opened_at = None;
         self.tab_anim_start = None;
+        self.capture_subtab_anim.finish();
+        self.capture_filter_anim.finish();
+        self.backup_scope_anim.finish();
+        self.leftover_filter_anim.finish();
         self.list_anim_start = None;
         self.list_anim_phase = 0;
         self.log_wipe = false;
@@ -4832,6 +4912,7 @@ impl PusaApp {
     }
 
     fn tab2(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
         egui::Frame::NONE
             .inner_margin(egui::Margin {
                 left: 22,
@@ -4846,6 +4927,7 @@ impl PusaApp {
                      applications into a single .psbu backup file.",
                 ));
                 ui.add_space(4.0);
+                let was_backup = self.t2_backup;
                 ui.horizontal(|ui| {
                     if animated_button(
                         ui,
@@ -4882,16 +4964,35 @@ impl PusaApp {
                         }
                     }
                 });
-                ui.separator();
-                if self.t2_backup {
-                    self.backup_view(ui);
-                } else {
-                    self.capture_view(ui);
+                if self.t2_backup != was_backup {
+                    self.capture_subtab_anim.trigger(
+                        self.animations,
+                        now,
+                        if self.t2_backup { 1.0 } else { -1.0 },
+                    );
                 }
+                ui.separator();
+                let (subtab_opacity, subtab_offset) =
+                    self.capture_subtab_anim
+                        .sample(ui.ctx(), self.animations, now);
+                ui.scope(|ui| {
+                    ui.set_opacity(subtab_opacity);
+                    ui.with_visual_transform(
+                        egui::emath::TSTransform::from_translation(subtab_offset),
+                        |ui| {
+                            if self.t2_backup {
+                                self.backup_view(ui);
+                            } else {
+                                self.capture_view(ui);
+                            }
+                        },
+                    );
+                });
             });
     }
 
     fn capture_view(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
         egui::Frame::NONE
             .inner_margin(egui::Margin {
                 left: 16,
@@ -4955,11 +5056,19 @@ impl PusaApp {
                                     ],
                                 ));
                             }
+                            self.capture_filter_anim.trigger(
+                                self.animations,
+                                now,
+                                if self.show_all_apps { 1.0 } else { -1.0 },
+                            );
                         }
                     });
                 });
                 ui.add_space(4.0);
 
+                let (filter_opacity, filter_offset) =
+                    self.capture_filter_anim
+                        .sample(ui.ctx(), self.animations, now);
                 let available = ui.available_height();
                 // Left: installed applications list. A resizable panel keeps the list
                 // width fixed while scrolling, and still lets the user drag the edge.
@@ -4974,40 +5083,54 @@ impl PusaApp {
                         bottom: 8,
                     }))
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(crate::i18n::tr("Installed applications")).strong(),
-                        );
-                        ui.separator();
-                        let row_h = LIST_ROW_HEIGHT;
-                        let now = ui.input(|i| i.time);
-                        let total = self.filtered.len();
-                        if self.apps_loading {
-                            ui.label(crate::i18n::tr("Scanning installed applications..."));
-                        } else if total == 0 {
-                            ui.label(crate::i18n::tr("No applications match the filter."));
-                        }
-                        // The refresh animation needs every row's own height, so
-                        // it draws all rows itself. Idle lists are virtualised:
-                        // only the visible rows (and their icons) are built.
-                        let scroll = egui::ScrollArea::vertical()
-                            .id_salt("app_list").animated(self.animations)
-                            .auto_shrink([false, false])
-                            .max_height(ui.available_height());
-                        if self.list_anim_start.is_some() {
-                            scroll.show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                for row in 0..total {
-                                    self.app_row(ui, row, total, now);
-                                }
-                            });
-                        } else {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            scroll.show_rows(ui, row_h, total, |ui, range| {
-                                for row in range {
-                                    self.app_row(ui, row, total, now);
-                                }
-                            });
-                        }
+                        ui.scope(|ui| {
+                            ui.set_opacity(filter_opacity);
+                            ui.with_visual_transform(
+                                egui::emath::TSTransform::from_translation(filter_offset),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::tr("Installed applications"))
+                                            .strong(),
+                                    );
+                                    ui.separator();
+                                    let row_h = LIST_ROW_HEIGHT;
+                                    let now = ui.input(|i| i.time);
+                                    let total = self.filtered.len();
+                                    if self.apps_loading {
+                                        ui.label(crate::i18n::tr(
+                                            "Scanning installed applications...",
+                                        ));
+                                    } else if total == 0 {
+                                        ui.label(crate::i18n::tr(
+                                            "No applications match the filter.",
+                                        ));
+                                    }
+                                    // The refresh animation needs every row's own height, so
+                                    // it draws all rows itself. Idle lists are virtualised:
+                                    // only the visible rows (and their icons) are built.
+                                    let scroll = egui::ScrollArea::vertical()
+                                        .id_salt("app_list")
+                                        .animated(self.animations)
+                                        .auto_shrink([false, false])
+                                        .max_height(ui.available_height());
+                                    if self.list_anim_start.is_some() {
+                                        scroll.show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 0.0;
+                                            for row in 0..total {
+                                                self.app_row(ui, row, total, now);
+                                            }
+                                        });
+                                    } else {
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+                                        scroll.show_rows(ui, row_h, total, |ui, range| {
+                                            for row in range {
+                                                self.app_row(ui, row, total, now);
+                                            }
+                                        });
+                                    }
+                                },
+                            );
+                        });
                     });
 
                 // Right: selected app and capture options.
@@ -5273,6 +5396,7 @@ impl PusaApp {
     }
 
     fn backup_view(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
         // Height the tab can show without scrolling. The applications list
         // grows into every free point of it instead of stopping at a fixed
         // height; in a short window the outer scroll area takes over so the
@@ -5292,6 +5416,7 @@ impl PusaApp {
                 ui.add_space(6.0);
 
                 let candidates = self.backup_candidates();
+                let before_all = self.b3_all;
                 ui.horizontal(|ui| {
                     ui.radio_value(
                         &mut self.b3_all,
@@ -5304,6 +5429,13 @@ impl PusaApp {
                         crate::i18n::tr("Selected applications"),
                     );
                 });
+                if self.b3_all != before_all {
+                    self.backup_scope_anim.trigger(
+                        self.animations,
+                        now,
+                        if self.b3_all { -1.0 } else { 1.0 },
+                    );
+                }
                 ui.add_space(6.0);
 
                 let query = if self.b3_all {
@@ -5337,166 +5469,201 @@ impl PusaApp {
                 // Leave room for the two gaps and the separator between the
                 // list and the options column.
                 let list_w = (full_w - options_w - 44.0).max(160.0);
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(list_w, list_area_h),
-                        egui::Layout::top_down(egui::Align::Min),
+                let (scope_opacity, scope_offset) =
+                    self.backup_scope_anim
+                        .sample(ui.ctx(), self.animations, now);
+                ui.scope(|ui| {
+                    ui.set_opacity(scope_opacity);
+                    ui.with_visual_transform(
+                        egui::emath::TSTransform::from_translation(scope_offset),
                         |ui| {
-                            ui.set_min_width(list_w);
-                            ui.set_min_height(list_area_h);
-                            ui.set_max_height(list_area_h);
-                            self.section_frame().show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(crate::i18n::tr("Applications")).strong(),
-                                );
-                                if !self.b3_all {
-                                    ui.horizontal(|ui| {
-                                        ui.label(crate::i18n::tr("Search:"));
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.b3_search)
-                                                .desired_width(180.0)
-                                                .hint_text(crate::i18n::tr("name or publisher")),
-                                        );
-                                        if animated_button(
-                                            ui,
-                                            true,
-                                            None,
-                                            egui::Button::new(crate::i18n::tr("Select all")),
-                                        )
-                                        .clicked()
-                                        {
-                                            self.b3_selected = candidates.iter().copied().collect();
-                                        }
-                                        if animated_button(
-                                            ui,
-                                            true,
-                                            None,
-                                            egui::Button::new(crate::i18n::tr("Select none")),
-                                        )
-                                        .clicked()
-                                        {
-                                            self.b3_selected.clear();
-                                        }
-                                        ui.label(crate::i18n::trf(
-                                            "{} selected",
-                                            &[&self.b3_selected.len().to_string()],
-                                        ));
-                                    });
-                                } else {
-                                    ui.label(
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(list_w, list_area_h),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(list_w);
+                                        ui.set_min_height(list_area_h);
+                                        ui.set_max_height(list_area_h);
+                                        self.section_frame().show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(crate::i18n::tr(
+                                                    "Applications",
+                                                ))
+                                                .strong(),
+                                            );
+                                            if !self.b3_all {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(crate::i18n::tr("Search:"));
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut self.b3_search,
+                                                        )
+                                                        .desired_width(180.0)
+                                                        .hint_text(crate::i18n::tr(
+                                                            "name or publisher",
+                                                        )),
+                                                    );
+                                                    if animated_button(
+                                                        ui,
+                                                        true,
+                                                        None,
+                                                        egui::Button::new(crate::i18n::tr(
+                                                            "Select all",
+                                                        )),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.b3_selected =
+                                                            candidates.iter().copied().collect();
+                                                    }
+                                                    if animated_button(
+                                                        ui,
+                                                        true,
+                                                        None,
+                                                        egui::Button::new(crate::i18n::tr(
+                                                            "Select none",
+                                                        )),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.b3_selected.clear();
+                                                    }
+                                                    ui.label(crate::i18n::trf(
+                                                        "{} selected",
+                                                        &[&self.b3_selected.len().to_string()],
+                                                    ));
+                                                });
+                                            } else {
+                                                ui.label(
                                         egui::RichText::new(crate::i18n::trf(
                                             "All {} installed applications will be included.",
                                             &[&candidates.len().to_string()],
                                         ))
                                         .color(ui.visuals().weak_text_color()),
                                     );
-                                }
-                                ui.separator();
-                                let list_h = ui.available_height().max(40.0);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("backup_app_list")
-                                    .animated(self.animations)
-                                    .max_height(list_h)
-                                    .auto_shrink([false, false])
-                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
-                                        if rows.is_empty() {
-                                            ui.label(crate::i18n::tr(
-                                                "No applications match the search.",
-                                            ));
-                                            return;
-                                        }
-                                        ui.spacing_mut().item_spacing.y = 0.0;
-                                        for i in range {
-                                            let (idx, label, publisher) = &rows[i];
-                                            let key = app_icon_key(&self.apps[*idx]);
-                                            if !self.icons.contains_key(&key)
-                                                && !self.icon_pending.contains(&key)
-                                            {
-                                                let app = self.apps[*idx].clone();
-                                                self.ensure_icon(&key, &app);
                                             }
-                                            ui.allocate_ui_with_layout(
-                                                egui::vec2(ui.available_width(), 22.0),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    if let Some(tex) = self.icons.get(&key) {
-                                                        ui.add(egui::Image::new(
+                                            ui.separator();
+                                            let list_h = ui.available_height().max(40.0);
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("backup_app_list")
+                                                .animated(self.animations)
+                                                .max_height(list_h)
+                                                .auto_shrink([false, false])
+                                                .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                                                    if rows.is_empty() {
+                                                        ui.label(crate::i18n::tr(
+                                                            "No applications match the search.",
+                                                        ));
+                                                        return;
+                                                    }
+                                                    ui.spacing_mut().item_spacing.y = 0.0;
+                                                    for i in range {
+                                                        let (idx, label, publisher) = &rows[i];
+                                                        let key = app_icon_key(&self.apps[*idx]);
+                                                        if !self.icons.contains_key(&key)
+                                                            && !self.icon_pending.contains(&key)
+                                                        {
+                                                            let app = self.apps[*idx].clone();
+                                                            self.ensure_icon(&key, &app);
+                                                        }
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(ui.available_width(), 22.0),
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                if let Some(tex) =
+                                                                    self.icons.get(&key)
+                                                                {
+                                                                    ui.add(egui::Image::new(
                                                             egui::load::SizedTexture::new(
                                                                 tex.id(),
                                                                 egui::vec2(16.0, 16.0),
                                                             ),
                                                         ));
-                                                    }
-                                                    if self.b3_all {
-                                                        ui.label(label).on_hover_text(
-                                                            if publisher.is_empty() {
-                                                                label.as_str()
-                                                            } else {
-                                                                publisher.as_str()
+                                                                }
+                                                                if self.b3_all {
+                                                                    ui.label(label).on_hover_text(
+                                                                        if publisher.is_empty() {
+                                                                            label.as_str()
+                                                                        } else {
+                                                                            publisher.as_str()
+                                                                        },
+                                                                    );
+                                                                } else {
+                                                                    let mut checked = self
+                                                                        .b3_selected
+                                                                        .contains(idx);
+                                                                    let response = ui
+                                                                        .checkbox(
+                                                                            &mut checked,
+                                                                            label,
+                                                                        )
+                                                                        .on_hover_text(
+                                                                            if publisher.is_empty()
+                                                                            {
+                                                                                label.as_str()
+                                                                            } else {
+                                                                                publisher.as_str()
+                                                                            },
+                                                                        );
+                                                                    if response.changed() {
+                                                                        if checked {
+                                                                            self.b3_selected
+                                                                                .insert(*idx);
+                                                                        } else {
+                                                                            self.b3_selected
+                                                                                .remove(idx);
+                                                                        }
+                                                                    }
+                                                                }
                                                             },
                                                         );
-                                                    } else {
-                                                        let mut checked =
-                                                            self.b3_selected.contains(idx);
-                                                        let response = ui
-                                                            .checkbox(&mut checked, label)
-                                                            .on_hover_text(
-                                                                if publisher.is_empty() {
-                                                                    label.as_str()
-                                                                } else {
-                                                                    publisher.as_str()
-                                                                },
-                                                            );
-                                                        if response.changed() {
-                                                            if checked {
-                                                                self.b3_selected.insert(*idx);
-                                                            } else {
-                                                                self.b3_selected.remove(idx);
-                                                            }
-                                                        }
                                                     }
-                                                },
-                                            );
-                                        }
-                                    });
-                            });
-                        },
-                    );
-                    ui.add_space(10.0);
-                    // A plain horizontal separator would stretch to the whole
-                    // remaining viewport height inside the scroll area, which
-                    // makes the tab scroll for no reason. Draw a fixed-height
-                    // rule beside the list instead.
-                    let (sep_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(1.0, list_area_h), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        sep_rect,
-                        0.0,
-                        ui.visuals().widgets.noninteractive.bg_stroke.color,
-                    );
-                    ui.add_space(10.0);
-                    let options_w = ui.available_width().min(options_w);
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(options_w, 0.0),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            ui.set_min_width(options_w);
-                            self.section_frame().show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new(crate::i18n::tr("Backup contents"))
-                                        .strong(),
+                                                });
+                                        });
+                                    },
                                 );
-                                ui.checkbox(
+                                ui.add_space(10.0);
+                                // A plain horizontal separator would stretch to the whole
+                                // remaining viewport height inside the scroll area, which
+                                // makes the tab scroll for no reason. Draw a fixed-height
+                                // rule beside the list instead.
+                                let (sep_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(1.0, list_area_h),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(
+                                    sep_rect,
+                                    0.0,
+                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                );
+                                ui.add_space(10.0);
+                                let options_w = ui.available_width().min(options_w);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(options_w, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(options_w);
+                                        self.section_frame().show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(crate::i18n::tr(
+                                                    "Backup contents",
+                                                ))
+                                                .strong(),
+                                            );
+                                            ui.checkbox(
                                     &mut self.b3_appdata,
                                     crate::i18n::tr(
                                         "Include AppData (application settings and user data)",
                                     ),
                                 );
-                                ui.checkbox(
-                                    &mut self.b3_reg,
-                                    crate::i18n::tr("Include registry data"),
-                                );
-                                ui.checkbox(
+                                            ui.checkbox(
+                                                &mut self.b3_reg,
+                                                crate::i18n::tr("Include registry data"),
+                                            );
+                                            ui.checkbox(
                                     &mut self.b3_tasks,
                                     crate::i18n::tr("Include related Task Scheduler tasks"),
                                 )
@@ -5504,54 +5671,68 @@ impl PusaApp {
                                     "Off by default. PUSA asks before including a task it \
                                      cannot confidently link to the app.",
                                 ));
-                                ui.separator();
-                                ui.label(
+                                            ui.separator();
+                                            ui.label(
                                     egui::RichText::new(crate::i18n::tr(
                                         "AppData stores settings and user data; registry stores \
                                          the keys apps use.",
                                     ))
                                     .color(ui.visuals().weak_text_color()),
                                 );
-                            });
-                            ui.add_space(2.0);
-                            self.section_frame().show(ui, |ui| {
-                                ui.label(egui::RichText::new(crate::i18n::tr("Output")).strong());
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.b3_out).desired_width(
-                                            (ui.available_width() - 84.0).max(120.0),
-                                        ),
-                                    );
-                                    if animated_button(
-                                        ui,
-                                        true,
-                                        None,
-                                        egui::Button::new(crate::i18n::tr("Browse...")),
-                                    )
-                                    .clicked()
-                                    {
-                                        let file_name = Path::new(self.b3_out.trim())
-                                            .file_name()
-                                            .map(|n| n.to_string_lossy().to_string())
-                                            .unwrap_or_else(|| {
-                                                format!("PUSA-backup.{}", backup::BACKUP_EXT)
-                                            });
-                                        let mut dialog = rfd::FileDialog::new()
-                                            .set_title(crate::i18n::tr("Save the PUSA backup file"))
-                                            .set_file_name(file_name)
-                                            .add_filter(
-                                                crate::i18n::tr("PUSA backup"),
-                                                &[backup::BACKUP_EXT],
+                                        });
+                                        ui.add_space(2.0);
+                                        self.section_frame().show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(crate::i18n::tr("Output"))
+                                                    .strong(),
                                             );
-                                        if let Some(dir) = self.picker_dir() {
-                                            dialog = dialog.set_directory(dir);
-                                        }
-                                        if let Some(path) = dialog.save_file() {
-                                            self.remember_dir(&path);
-                                            self.b3_out = path.to_string_lossy().to_string();
-                                        }
-                                    }
-                                });
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.b3_out)
+                                                        .desired_width(
+                                                            (ui.available_width() - 84.0)
+                                                                .max(120.0),
+                                                        ),
+                                                );
+                                                if animated_button(
+                                                    ui,
+                                                    true,
+                                                    None,
+                                                    egui::Button::new(crate::i18n::tr("Browse...")),
+                                                )
+                                                .clicked()
+                                                {
+                                                    let file_name = Path::new(self.b3_out.trim())
+                                                        .file_name()
+                                                        .map(|n| n.to_string_lossy().to_string())
+                                                        .unwrap_or_else(|| {
+                                                            format!(
+                                                                "PUSA-backup.{}",
+                                                                backup::BACKUP_EXT
+                                                            )
+                                                        });
+                                                    let mut dialog = rfd::FileDialog::new()
+                                                        .set_title(crate::i18n::tr(
+                                                            "Save the PUSA backup file",
+                                                        ))
+                                                        .set_file_name(file_name)
+                                                        .add_filter(
+                                                            crate::i18n::tr("PUSA backup"),
+                                                            &[backup::BACKUP_EXT],
+                                                        );
+                                                    if let Some(dir) = self.picker_dir() {
+                                                        dialog = dialog.set_directory(dir);
+                                                    }
+                                                    if let Some(path) = dialog.save_file() {
+                                                        self.remember_dir(&path);
+                                                        self.b3_out =
+                                                            path.to_string_lossy().to_string();
+                                                    }
+                                                }
+                                            });
+                                        });
+                                    },
+                                );
                             });
                         },
                     );
@@ -5679,6 +5860,7 @@ impl PusaApp {
     }
 
     fn leftovers_tab(&mut self, ui: &mut egui::Ui) {
+        let now = ui.input(|i| i.time);
         egui::Frame::NONE
             .inner_margin(egui::Margin {
                 left: 22,
@@ -5738,6 +5920,7 @@ impl PusaApp {
                     }
                 });
 
+                let before_filter = self.leftover_filter;
                 ui.horizontal(|ui| {
                     ui.label(crate::i18n::tr("Show:"));
                     ui.radio_value(
@@ -5762,6 +5945,14 @@ impl PusaApp {
                             .hint_text(crate::i18n::tr("filter by name, key or folder")),
                     );
                 });
+                if self.leftover_filter != before_filter {
+                    let dir = if self.leftover_filter.order() >= before_filter.order() {
+                        1.0
+                    } else {
+                        -1.0
+                    };
+                    self.leftover_filter_anim.trigger(self.animations, now, dir);
+                }
                 ui.add_space(4.0);
 
                 // Keep the filtered index cached: filtering and lower-casing
@@ -5796,56 +5987,73 @@ impl PusaApp {
                 }
 
                 let mut open_errors: Vec<String> = Vec::new();
+                let (leftover_opacity, leftover_offset) =
+                    self.leftover_filter_anim
+                        .sample(ui.ctx(), self.animations, now);
                 let rows = &self.leftover_rows;
                 let traces = &self.leftovers;
                 let frame = self.section_frame();
                 let selected = &mut self.leftovers_selected;
                 let dark = self.theme.is_dark();
                 frame.show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        for (width, label) in [
-                            (64.0, crate::i18n::tr("Status")),
-                            (58.0, crate::i18n::tr("Kind")),
-                            (170.0, crate::i18n::tr("Application / key")),
-                        ] {
-                            table_cell(
-                                ui,
-                                width,
-                                18.0,
-                                egui::RichText::new(label).small().strong(),
-                            );
-                        }
-                        ui.label(
-                            egui::RichText::new(crate::i18n::tr("Location"))
-                                .small()
-                                .strong(),
+                    ui.scope(|ui| {
+                        ui.set_opacity(leftover_opacity);
+                        ui.with_visual_transform(
+                            egui::emath::TSTransform::from_translation(leftover_offset),
+                            |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.add_space(22.0);
+                                    for (width, label) in [
+                                        (64.0, crate::i18n::tr("Status")),
+                                        (58.0, crate::i18n::tr("Kind")),
+                                        (170.0, crate::i18n::tr("Application / key")),
+                                    ] {
+                                        table_cell(
+                                            ui,
+                                            width,
+                                            18.0,
+                                            egui::RichText::new(label).small().strong(),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(crate::i18n::tr("Location"))
+                                            .small()
+                                            .strong(),
+                                    );
+                                });
+                                if rows.is_empty() {
+                                    ui.label(crate::i18n::tr("No entries match this filter."));
+                                    return;
+                                }
+                                ui.separator();
+                                // `show_rows` measures the row pitch before running its
+                                // closure, so the vertical spacing must already be zero
+                                // here. Setting it inside the closure made the scroll math
+                                // assume 28 px rows while rows were 22 px high, which made
+                                // wheel scrolling stick and jump.
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let list_h = ui.available_height().max(60.0);
+                                egui::ScrollArea::vertical()
+                                    .id_salt("leftovers_list")
+                                    .animated(self.animations)
+                                    .max_height(list_h)
+                                    .auto_shrink([false, false])
+                                    .show_rows(ui, 22.0, rows.len(), |ui, range| {
+                                        for i in range {
+                                            let trace = &traces[rows[i]];
+                                            Self::leftover_row(
+                                                ui,
+                                                trace,
+                                                selected,
+                                                dark,
+                                                &mut open_errors,
+                                            );
+                                        }
+                                    });
+                            },
                         );
                     });
-                    if rows.is_empty() {
-                        ui.label(crate::i18n::tr("No entries match this filter."));
-                        return;
-                    }
-                    ui.separator();
-                    // `show_rows` measures the row pitch before running its
-                    // closure, so the vertical spacing must already be zero
-                    // here. Setting it inside the closure made the scroll math
-                    // assume 28 px rows while rows were 22 px high, which made
-                    // wheel scrolling stick and jump.
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let list_h = ui.available_height().max(60.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("leftovers_list")
-                        .animated(self.animations)
-                        .max_height(list_h)
-                        .auto_shrink([false, false])
-                        .show_rows(ui, 22.0, rows.len(), |ui, range| {
-                            for i in range {
-                                let trace = &traces[rows[i]];
-                                Self::leftover_row(ui, trace, selected, dark, &mut open_errors);
-                            }
-                        });
                 });
                 for error in open_errors {
                     self.write_log(&crate::i18n::trf("ERROR: {}", &[&error.to_string()]));
@@ -7439,6 +7647,8 @@ impl Drop for PusaApp {
 
 const OPEN_ANIM_SECS: f64 = 0.40;
 const TAB_ANIM_SECS: f64 = 0.22;
+/// Settings panel fade/slide duration; smooth at both ends.
+const SETTINGS_ANIM_SECS: f32 = 0.20;
 /// Height of one installed-application row before animation scaling.
 const LIST_ROW_HEIGHT: f32 = 22.0;
 /// The log panel shapes at most this many trailing lines; older output stays
@@ -8190,6 +8400,43 @@ mod tests {
         for key in settings::DEFAULT_TAB_ORDER {
             assert!(Feature::from_key(key).is_some(), "unknown key {key}");
         }
+    }
+
+    #[test]
+    fn sub_tab_animation_fades_and_slides_then_settles() {
+        let ctx = egui::Context::default();
+        let mut anim = SwapAnim::IDLE;
+        anim.trigger(true, 10.0, -1.0);
+        let (opacity, offset) = anim.sample(&ctx, true, 10.0);
+        assert_eq!(opacity, 0.0);
+        assert_eq!(offset, egui::vec2(-18.0, 0.0));
+
+        let (opacity, offset) = anim.sample(&ctx, true, 10.11);
+        assert!(opacity > 0.8 && opacity < 1.0, "{opacity}");
+        assert!(offset.x < 0.0 && offset.x > -18.0, "{offset:?}");
+
+        let (opacity, offset) = anim.sample(&ctx, true, 10.22);
+        assert_eq!((opacity, offset), (1.0, egui::Vec2::ZERO));
+        assert!(anim.start.is_none());
+    }
+
+    #[test]
+    fn sub_tab_animation_is_instant_with_animations_off() {
+        let ctx = egui::Context::default();
+        let mut anim = SwapAnim::IDLE;
+        anim.trigger(false, 10.0, 1.0);
+        assert_eq!(anim.sample(&ctx, false, 10.0), (1.0, egui::Vec2::ZERO));
+
+        // Turning animations off mid-transition snaps the pane immediately.
+        anim.trigger(true, 10.0, 1.0);
+        anim.finish();
+        assert_eq!(anim.sample(&ctx, false, 10.01), (1.0, egui::Vec2::ZERO));
+    }
+
+    #[test]
+    fn leftover_filters_have_a_display_order_for_slide_direction() {
+        assert!(TraceFilter::Leftovers.order() < TraceFilter::Installed.order());
+        assert!(TraceFilter::Installed.order() < TraceFilter::All.order());
     }
 
     #[test]
